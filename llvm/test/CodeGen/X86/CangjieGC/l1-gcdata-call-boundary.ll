@@ -3,7 +3,7 @@
 ; RUN: FileCheck %s --check-prefix=LOWER < %t.ll
 ; RUN: opt -passes='function(early-cse<memssa>,gvn,loop-mssa(licm)),verify' -S %t.ll | FileCheck %s --check-prefix=OPT
 ; RUN: llc --cangjie-pipeline -enable-gc-fast-path=false -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=ASM
-; RUN: sed '/^  call void @ordinary()/d; /^  %sp = call token/d' %s > %t.nocall.ll
+; RUN: sed '/^  call void @ordinary()/d; /^  [%]sp = call token/d' %s > %t.nocall.ll
 ; RUN: llc --cangjie-pipeline -enable-gc-fast-path=false -print-after=cj-barrier-lowering -filter-print-funcs=probe -o /dev/null %t.nocall.ll 2>&1 | FileCheck %s --check-prefix=NO-CALL
 target triple = "x86_64-unknown-linux-gnu"
 
