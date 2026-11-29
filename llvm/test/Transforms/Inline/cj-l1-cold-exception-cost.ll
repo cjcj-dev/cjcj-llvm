@@ -2,6 +2,12 @@
 ; RUN: sed 's/i32 2000/i32 1/' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/declare void @observe()/declare void @observe() returns_twice/' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
 ; RUN: opt -passes='cgscc(inline)' -inline-threshold=15 -S %s | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^define i32 @caller/s/ gc "cangjie"//' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^define i32 @get/s/ gc "cangjie"//' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^  br i1/s/, !prof !0//' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=RARE
+; RUN: sed '/^  br i1/s/label %throw/label %forward/; /^throw:/i forward:\n  br label %throw' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^  br i1/s/label %ok/label %other/; /^ok:/i other:\n  %hot = icmp eq i32 %v, 42\n  br i1 %hot, label %ok, label %throw, !prof !0' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^  br i1/c\  switch i32 %v, label %ok [i32 0, label %throw], !prof !1' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=RARE
 ;
 ; Same callee and hot path in each arm. The no-return exception block must
 ; still be visited for legality, even when its contribution to cost is small.
@@ -51,3 +57,4 @@ define i32 @caller(i32 %x) gc "cangjie" {
   ret i32 %r
 }
 !0 = !{!"branch_weights", i32 1, i32 2000}
+!1 = !{!"branch_weights", i32 2000, i32 1}
