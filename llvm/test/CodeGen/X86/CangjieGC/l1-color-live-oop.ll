@@ -1,4 +1,4 @@
-; REQUIRES: system-linux, native, target=x86_64{{.*}}
+; REQUIRES: native, x86_64-linux
 ; RUN: split-file %s %t
 ; RUN: llc --cangjie-pipeline -verify-machineinstrs -filetype=obj %t/paint.ll -o %t/paint.o
 ; RUN: llvm-mc -triple=x86_64-unknown-linux-gnu -filetype=obj %t/start.s -o %t/start.o
