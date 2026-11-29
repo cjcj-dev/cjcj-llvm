@@ -36,6 +36,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
+#include <limits>
 #include <queue>
 
 using namespace llvm;
@@ -208,40 +209,54 @@ private:
 
 class StackOperand {
 public:
+  struct StackSlotAccess {
+    int FI;
+    int ByteOffset;
+    Register Reg;
+    bool IsDead = false;
+  };
+
+  static int getAnySlotOffset() { return std::numeric_limits<int>::min(); }
+
   const Triple &Target;
 
   StackOperand(const Triple &Target) : Target(Target) {}
 
   // Returns the number of bytes offset from the loaded stack address.
-  int getLoadStackOffset(MachineInstr &MI) {
+  // SlotInfo.second is normalized to byte offsets on both X86 and AArch64 so
+  // StackPointerAnalysis, StackLives, filterGCPointer, and STATEPOINT
+  // IndirectMemRefOp frame-index elimination all share one uniform unit.
+  int getLoadStackOffset(const MachineInstr &MI) const {
     if (Target.isX86()) {
       // x86: $r0 = MOV64rm %stack, 1, $noreg, 8, $noreg
       return MI.getOperand(4).getImm();
     } else if (Target.isAArch64()) {
-      // aarch64: $x0 = LDRXui %stack, 1
-      return MI.getOperand(2).getImm();
+      // aarch64: $x0 = LDRXui %stack, 1 (scaled by 8 bytes)
+      return MI.getOperand(2).getImm() * 8;
     }
     Check(false, "Incorrect target type");
     return -1;
   }
 
   // Returns the number of bytes offset from the stored stack address.
-  int getStoreStackOffset(MachineInstr &MI) {
+  int getStoreStackOffset(const MachineInstr &MI) const {
     if (Target.isX86()) {
       // x86: MOV64mr %stack, 1, $noreg, 24, $noreg, $rbx
       return MI.getOperand(3).getImm();
     } else if (Target.isAArch64()) {
-      // aarch64: STRXui $x20, %stack, 3
-      return MI.getOperand(2).getImm();
+      // aarch64: STRXui $x20, %stack, 3 (scaled by 8 bytes)
+      return MI.getOperand(2).getImm() * 8;
     }
     Check(false, "Incorrect target type");
     return -1;
   }
 
   // The destination register is operand 0 for both x86 and aarch64.
-  Register getLoadReg(MachineInstr &MI) { return MI.getOperand(0).getReg(); }
+  Register getLoadReg(const MachineInstr &MI) const {
+    return MI.getOperand(0).getReg();
+  }
 
-  Register getStoreReg(MachineInstr &MI) {
+  Register getStoreReg(const MachineInstr &MI) const {
     if (Target.isX86()) {
       // x86: MOV64mr %stack, 1, $noreg, 24, $noreg, $rbx
       return MI.getOperand(5).getReg();
@@ -266,6 +281,212 @@ public:
         return 8;
     }
     return ReportedBytes;
+  }
+
+  static bool isKnownNonPointerX86Load(StringRef OpcName) {
+    return OpcName.startswith("MOV8rm") || OpcName.startswith("MOV16rm") ||
+           OpcName.startswith("MOV32rm") || OpcName.startswith("MOVZX") ||
+           OpcName.startswith("MOVSX") || OpcName.startswith("MOVSSrm") ||
+           OpcName.startswith("MOVAPSrm") || OpcName.startswith("MOVUPSrm") ||
+           OpcName.startswith("MOVAPDrm") || OpcName.startswith("MOVUPDrm") ||
+           OpcName.startswith("MOVDQArm") || OpcName.startswith("MOVDQUrm");
+  }
+
+  static bool isKnownNonPointerAArch64Load(StringRef OpcName) {
+    return OpcName == "LDPWi" || OpcName == "LDNPWi" || OpcName == "LDPQi" ||
+           OpcName == "LDNPQi" || OpcName == "LDPDi" || OpcName == "LDNPDi" ||
+           OpcName == "LDPSi" || OpcName == "LDNPSi" || OpcName == "LDRWui" ||
+           OpcName == "LDRHui" || OpcName == "LDRBui" || OpcName == "LDRQui" ||
+           OpcName == "LDRSui" || OpcName == "LDRDui" || OpcName == "LDURWi" ||
+           OpcName == "LDURHi" || OpcName == "LDURBi" || OpcName == "LDURQi" ||
+           OpcName == "LDURSi" || OpcName == "LDURDi";
+  }
+
+  // Decode 8-byte stack-slot loads uniformly for both forward SP propagation
+  // and backward liveness: covers zero-offset loads (isLoadFromStackSlot),
+  // non-zero offset MOV64rm / CMOV64rm / LDRXui / LDURXi, AArch64 pair loads
+  // LDPXi / LDNPXi (both lanes), and records any unrecognized FI load in
+  // UnknownLoadFIs so backward liveness conservatively preserves active slots.
+  void decodeStackLoads(const TargetInstrInfo *TII, const MachineInstr &MI,
+                        SmallVectorImpl<StackSlotAccess> &Loads,
+                        SmallVectorImpl<int> &UnknownLoadFIs,
+                        bool IncludeFoldedMemOps = true) const {
+    if (!MI.mayLoad() || MI.isDebugOrPseudoInstr() ||
+        isStatepointOpcode(MI.getOpcode()))
+      return;
+
+    int FI = 0;
+    unsigned MemBytes = 0;
+    if (TII->isLoadFromStackSlot(MI, FI, MemBytes)) {
+      if (getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
+        Loads.push_back({FI, getLoadStackOffset(MI), getLoadReg(MI),
+                         MI.getOperand(0).isDead()});
+      }
+      return;
+    }
+
+    SmallVector<int, 2> LoadFIs;
+    auto AddFI = [&](int Idx) {
+      if (!llvm::is_contained(LoadFIs, Idx))
+        LoadFIs.push_back(Idx);
+    };
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isFI())
+        AddFI(MO.getIndex());
+    }
+    for (const MachineMemOperand *MMO : MI.memoperands()) {
+      if (!MMO->isLoad())
+        continue;
+      if (const auto *FPSV = dyn_cast_or_null<FixedStackPseudoSourceValue>(
+              MMO->getPseudoValue())) {
+        AddFI(FPSV->getFrameIndex());
+      }
+    }
+    if (LoadFIs.empty())
+      return;
+
+    StringRef OpcName = TII->getName(MI.getOpcode());
+    for (int LoadFI : LoadFIs) {
+      if (Target.isX86()) {
+        if (OpcName == "MOV64rm" && MI.getNumOperands() >= 6 &&
+            MI.getOperand(0).isReg() && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == LoadFI &&
+            MI.getOperand(2).isImm() && MI.getOperand(2).getImm() == 1 &&
+            MI.getOperand(3).isReg() && MI.getOperand(3).getReg() == 0 &&
+            MI.getOperand(4).isImm() && MI.getOperand(5).isReg() &&
+            MI.getOperand(5).getReg() == 0) {
+          Loads.push_back({LoadFI, static_cast<int>(MI.getOperand(4).getImm()),
+                           MI.getOperand(0).getReg(),
+                           MI.getOperand(0).isDead()});
+          continue;
+        }
+        if (IncludeFoldedMemOps && OpcName == "CMOV64rm" &&
+            MI.getNumOperands() >= 7 && MI.getOperand(0).isReg() &&
+            MI.getOperand(2).isFI() && MI.getOperand(2).getIndex() == LoadFI &&
+            MI.getOperand(3).isImm() && MI.getOperand(3).getImm() == 1 &&
+            MI.getOperand(4).isReg() && MI.getOperand(4).getReg() == 0 &&
+            MI.getOperand(5).isImm() && MI.getOperand(6).isReg() &&
+            MI.getOperand(6).getReg() == 0) {
+          Loads.push_back({LoadFI, static_cast<int>(MI.getOperand(5).getImm()),
+                           MI.getOperand(0).getReg(),
+                           MI.getOperand(0).isDead()});
+          continue;
+        }
+        if (isKnownNonPointerX86Load(OpcName)) {
+          bool MatchedConst = false;
+          for (unsigned Idx = 0; Idx + 4 < MI.getNumOperands(); ++Idx) {
+            if (MI.getOperand(Idx).isFI() &&
+                MI.getOperand(Idx).getIndex() == LoadFI &&
+                MI.getOperand(Idx + 1).isImm() &&
+                MI.getOperand(Idx + 1).getImm() == 1 &&
+                MI.getOperand(Idx + 2).isReg() &&
+                MI.getOperand(Idx + 2).getReg() == 0 &&
+                MI.getOperand(Idx + 3).isImm() &&
+                MI.getOperand(Idx + 4).isReg() &&
+                MI.getOperand(Idx + 4).getReg() == 0) {
+              MatchedConst = true;
+              break;
+            }
+          }
+          if (MatchedConst)
+            continue;
+        }
+      } else if (Target.isAArch64()) {
+        if ((OpcName == "LDPXi" || OpcName == "LDNPXi") &&
+            MI.getNumOperands() >= 4 && MI.getOperand(0).isReg() &&
+            MI.getOperand(1).isReg() && MI.getOperand(2).isFI() &&
+            MI.getOperand(2).getIndex() == LoadFI && MI.getOperand(3).isImm()) {
+          int BaseByteOff = static_cast<int>(MI.getOperand(3).getImm()) * 8;
+          Loads.push_back({LoadFI, BaseByteOff, MI.getOperand(0).getReg(),
+                           MI.getOperand(0).isDead()});
+          Loads.push_back({LoadFI, BaseByteOff + 8, MI.getOperand(1).getReg(),
+                           MI.getOperand(1).isDead()});
+          continue;
+        }
+        if (OpcName == "LDRXui" && MI.getNumOperands() >= 3 &&
+            MI.getOperand(0).isReg() && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == LoadFI && MI.getOperand(2).isImm()) {
+          Loads.push_back({LoadFI,
+                           static_cast<int>(MI.getOperand(2).getImm()) * 8,
+                           MI.getOperand(0).getReg(),
+                           MI.getOperand(0).isDead()});
+          continue;
+        }
+        if (OpcName == "LDURXi" && MI.getNumOperands() >= 3 &&
+            MI.getOperand(0).isReg() && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == LoadFI && MI.getOperand(2).isImm()) {
+          Loads.push_back({LoadFI, static_cast<int>(MI.getOperand(2).getImm()),
+                           MI.getOperand(0).getReg(),
+                           MI.getOperand(0).isDead()});
+          continue;
+        }
+        if (isKnownNonPointerAArch64Load(OpcName))
+          continue;
+      }
+      UnknownLoadFIs.push_back(LoadFI);
+    }
+  }
+
+  // Decode exact 8-byte stack-slot stores (zero-offset, non-zero offset
+  // MOV64mr/STRXui/STURXi, and AArch64 STPXi/STNPXi pairs) for StackLives.
+  void decodeExact8ByteStackStores(
+      const TargetInstrInfo *TII, const MachineInstr &MI,
+      SmallVectorImpl<StackSlotAccess> &Stores) const {
+    if (!MI.mayStore() || MI.isDebugOrPseudoInstr() ||
+        isStatepointOpcode(MI.getOpcode()))
+      return;
+
+    int FI = 0;
+    unsigned MemBytes = 0;
+    if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
+      if (getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
+        Stores.push_back({FI, getStoreStackOffset(MI), getStoreReg(MI), false});
+      }
+      return;
+    }
+
+    StringRef OpcName = TII->getName(MI.getOpcode());
+    if (Target.isX86()) {
+      if ((OpcName == "MOV64mr" || OpcName == "MOV64mi32") &&
+          MI.getNumOperands() >= 6 && MI.getOperand(0).isFI() &&
+          MI.getOperand(1).isImm() && MI.getOperand(1).getImm() == 1 &&
+          MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == 0 &&
+          MI.getOperand(3).isImm() && MI.getOperand(4).isReg() &&
+          MI.getOperand(4).getReg() == 0) {
+        Register SrcReg =
+            MI.getOperand(5).isReg() ? MI.getOperand(5).getReg() : Register();
+        Stores.push_back({MI.getOperand(0).getIndex(),
+                          static_cast<int>(MI.getOperand(3).getImm()), SrcReg,
+                          false});
+      }
+    } else if (Target.isAArch64()) {
+      if ((OpcName == "STPXi" || OpcName == "STNPXi") &&
+          MI.getNumOperands() >= 4 && MI.getOperand(2).isFI() &&
+          MI.getOperand(3).isImm()) {
+        int StoreFI = MI.getOperand(2).getIndex();
+        int BaseByteOff = static_cast<int>(MI.getOperand(3).getImm()) * 8;
+        Register R0 =
+            MI.getOperand(0).isReg() ? MI.getOperand(0).getReg() : Register();
+        Register R1 =
+            MI.getOperand(1).isReg() ? MI.getOperand(1).getReg() : Register();
+        Stores.push_back({StoreFI, BaseByteOff, R0, false});
+        Stores.push_back({StoreFI, BaseByteOff + 8, R1, false});
+      } else if (OpcName == "STRXui" && MI.getNumOperands() >= 3 &&
+                 MI.getOperand(1).isFI() && MI.getOperand(2).isImm()) {
+        Register R0 =
+            MI.getOperand(0).isReg() ? MI.getOperand(0).getReg() : Register();
+        Stores.push_back({MI.getOperand(1).getIndex(),
+                          static_cast<int>(MI.getOperand(2).getImm()) * 8, R0,
+                          false});
+      } else if (OpcName == "STURXi" && MI.getNumOperands() >= 3 &&
+                 MI.getOperand(1).isFI() && MI.getOperand(2).isImm()) {
+        Register R0 =
+            MI.getOperand(0).isReg() ? MI.getOperand(0).getReg() : Register();
+        Stores.push_back({MI.getOperand(1).getIndex(),
+                          static_cast<int>(MI.getOperand(2).getImm()), R0,
+                          false});
+      }
+    }
   }
 };
 
@@ -380,25 +601,30 @@ public:
 
       int FI = 0;
       unsigned MemBytes = 0;
-      Register ProducedSPReg;
+      SmallSet<Register, 2> ProducedSPRegs;
       if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
         MemBytes = getCorrectedStackSlotBytes(TII, MI, MemBytes);
-        int Imm = getStoreStackOffset(MI);
-        int StoreByteOff = Target.isX86() ? Imm : Imm * 8;
+        int StoreByteOff = getStoreStackOffset(MI);
         eraseOverlappingSlots(FI, StoreByteOff, MemBytes, Tmp);
         if (MemBytes == 8 && Tmp.contains(getSPData(getStoreReg(MI)))) {
-          Tmp.insert(getSPData(FI, Imm, false));
+          Tmp.insert(getSPData(FI, StoreByteOff, false));
         }
       } else if (MI.mayStore()) {
         handleGeneralStackStore(MI, Tmp);
-      } else if (TII->isLoadFromStackSlot(MI, FI, MemBytes) &&
-                 getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
-        int Imm = getLoadStackOffset(MI);
-        if (Tmp.contains(getSPData(FI, Imm, false))) {
-          Register DstReg = getLoadReg(MI);
-          if (!MI.getOperand(0).isDead()) {
-            ProducedSPReg = DstReg;
-            Tmp.insert(getSPData(ProducedSPReg));
+      } else if (isConditionalSelectSP(MI, Tmp, ProducedSPRegs)) {
+        for (Register DstReg : ProducedSPRegs) {
+          Tmp.insert(getSPData(DstReg));
+        }
+      } else if (MI.mayLoad()) {
+        SmallVector<StackSlotAccess, 2> Loads;
+        SmallVector<int, 2> UnknownLoadFIs;
+        decodeStackLoads(TII, MI, Loads, UnknownLoadFIs,
+                         /*IncludeFoldedMemOps=*/false);
+        for (const StackSlotAccess &L : Loads) {
+          if (!L.IsDead && L.Reg != 0 &&
+              Tmp.contains(getSPData(L.FI, L.ByteOffset, false))) {
+            ProducedSPRegs.insert(L.Reg);
+            Tmp.insert(getSPData(L.Reg));
           }
         }
       } else if (TII->isLEA64r(MI) || TII->isADDXri(MI) || TII->isADDXrr(MI) ||
@@ -407,15 +633,15 @@ public:
         MachineOperand &SrcMO = MI.getOperand(1);
         if (SrcMO.isFI()) {
           if (!RegMO.isDead()) {
-            ProducedSPReg = RegMO.getReg();
-            Tmp.insert(getSPData(ProducedSPReg));
+            ProducedSPRegs.insert(RegMO.getReg());
+            Tmp.insert(getSPData(RegMO.getReg()));
           }
         } else {
           assert(SrcMO.isReg() && "Incorrect MI operand!");
           if (SrcMO.getReg() != 0 && Tmp.contains(getSPData(SrcMO.getReg()))) {
             if (!RegMO.isDead()) {
-              ProducedSPReg = RegMO.getReg();
-              Tmp.insert(getSPData(ProducedSPReg));
+              ProducedSPRegs.insert(RegMO.getReg());
+              Tmp.insert(getSPData(RegMO.getReg()));
             }
           }
         }
@@ -426,19 +652,13 @@ public:
         if (DstMO.isReg() && SrcMO.isReg() && !SrcMO.isUndef() &&
             SrcMO.getReg() != 0 && Tmp.contains(getSPData(SrcMO.getReg()))) {
           if (!DstMO.isDead()) {
-            ProducedSPReg = DstMO.getReg();
-            Tmp.insert(getSPData(ProducedSPReg));
+            ProducedSPRegs.insert(DstMO.getReg());
+            Tmp.insert(getSPData(DstMO.getReg()));
           }
-        }
-      } else if (isConditionalSelectSP(MI, Tmp, ProducedSPReg)) {
-        if (MI.getOperand(0).isDead()) {
-          ProducedSPReg = Register();
-        } else {
-          Tmp.insert(getSPData(ProducedSPReg));
         }
       }
 
-      removeDeadReg(MI, Tmp, ProducedSPReg);
+      removeDeadReg(MI, Tmp, ProducedSPRegs);
     }
   }
 
@@ -519,7 +739,7 @@ private:
   }
 
   bool isConditionalSelectSP(MachineInstr &MI, SetVector<SPType *> &Tmp,
-                             Register &OutReg) {
+                             SmallSet<Register, 2> &OutRegs) {
     if (MI.getNumOperands() < 3 || !MI.getOperand(0).isReg())
       return false;
     StringRef OpcName = TII->getName(MI.getOpcode());
@@ -535,9 +755,11 @@ private:
         bool Src2IsSP = !MI.getOperand(2).isUndef() && Src2 != 0 &&
                         Tmp.contains(getSPData(Src2));
         if (Src1IsSP || Src2IsSP) {
-          OutReg = MI.getOperand(0).getReg();
+          if (!MI.getOperand(0).isDead())
+            OutRegs.insert(MI.getOperand(0).getReg());
           return true;
         }
+        return true; // Handled as conditional select (neither input is SP)
       } else if (OpcName == "CMOV64rm" && MI.getNumOperands() >= 7) {
         // $dst = CMOV64rm $src1(tied-def 0), base, scale, idx, disp, seg, cond
         bool Src1IsSP = MI.getOperand(1).isReg() &&
@@ -554,9 +776,10 @@ private:
           MemIsSP = Tmp.contains(getSPData(FI, Disp, false));
         }
         if (Src1IsSP || MemIsSP) {
-          OutReg = MI.getOperand(0).getReg();
-          return true;
+          if (!MI.getOperand(0).isDead())
+            OutRegs.insert(MI.getOperand(0).getReg());
         }
+        return true; // Handled as conditional select (do not fall through to mayLoad)
       }
     } else if (Target.isAArch64()) {
       if (OpcName == "CSELXr") {
@@ -570,22 +793,23 @@ private:
         bool Src2IsSP = !MI.getOperand(2).isUndef() && Src2 != 0 &&
                         Tmp.contains(getSPData(Src2));
         if (Src1IsSP || Src2IsSP) {
-          OutReg = MI.getOperand(0).getReg();
-          return true;
+          if (!MI.getOperand(0).isDead())
+            OutRegs.insert(MI.getOperand(0).getReg());
         }
+        return true;
       }
     }
     return false;
   }
 
   void eraseOverlappingRegs(Register Reg, SetVector<SPType *> &Tmp,
-                            Register PreserveReg = Register()) {
+                            const SmallSet<Register, 2> &PreserveRegs) {
     Tmp.remove_if([&](SPType *SP) {
       auto *RegSP = dyn_cast<RegSPType>(SP);
       if (!RegSP)
         return false;
       Register CurReg = RegSP->getReg();
-      if (PreserveReg && CurReg == PreserveReg)
+      if (PreserveRegs.count(CurReg))
         return false;
       return TRI->regsOverlap(Reg, CurReg);
     });
@@ -600,7 +824,7 @@ private:
       SlotInfo SI = SlotSP->getSlot();
       if (SI.first != FI)
         return false;
-      int SlotByteOff = Target.isX86() ? SI.second : SI.second * 8;
+      int SlotByteOff = SI.second;
       return SlotByteOff < StoreByteOff + static_cast<int>(MemBytes) &&
              StoreByteOff < SlotByteOff + 8;
     });
@@ -657,49 +881,67 @@ private:
       return;
 
     StringRef OpcName = TII->getName(MI.getOpcode());
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    auto ClearUnknownScalarSpillOnly = [&](int StoreFI) {
+      // Only clear an entire FI when offset/width cannot be statically decoded
+      // AND StoreFI is a single scalar spill slot (<= 8B). Multi-field struct /
+      // aliased objects must not be blind-cleared across untouched pointer
+      // fields.
+      if (MFI.isSpillSlotObjectIndex(StoreFI) &&
+          MFI.getObjectSize(StoreFI) <= 8)
+        eraseAllSlotsInFI(StoreFI, Tmp);
+    };
     for (int StoreFI : StoreFIs) {
       // 1. Target-exact operand decoding for direct FI + constant offset stores.
+      bool HasDynamicIndex = false;
       if (Target.isX86()) {
         bool MatchedAddr = false;
         for (unsigned Idx = 0; Idx + 4 < MI.getNumOperands(); ++Idx) {
           if (MI.getOperand(Idx).isFI() &&
               MI.getOperand(Idx).getIndex() == StoreFI &&
               MI.getOperand(Idx + 1).isImm() &&
-              MI.getOperand(Idx + 1).getImm() == 1 &&
               MI.getOperand(Idx + 2).isReg() &&
-              MI.getOperand(Idx + 2).getReg() == 0 &&
               MI.getOperand(Idx + 3).isImm() &&
-              MI.getOperand(Idx + 4).isReg() &&
-              MI.getOperand(Idx + 4).getReg() == 0) {
-            MatchedAddr = true;
-            int Disp = MI.getOperand(Idx + 3).getImm();
-            // Non-zero displacement 8-byte SP store (e.g. struct alloca field).
-            if (OpcName == "MOV64mr" && Idx + 5 < MI.getNumOperands() &&
-                MI.getOperand(Idx + 5).isReg() &&
-                !MI.getOperand(Idx + 5).isUndef() &&
-                Tmp.contains(getSPData(MI.getOperand(Idx + 5).getReg()))) {
-              eraseOverlappingSlots(StoreFI, Disp, 8, Tmp);
-              Tmp.insert(getSPData(StoreFI, Disp, false));
-              break;
+              MI.getOperand(Idx + 4).isReg()) {
+            if (MI.getOperand(Idx + 1).getImm() == 1 &&
+                MI.getOperand(Idx + 2).getReg() == 0 &&
+                MI.getOperand(Idx + 4).getReg() == 0) {
+              MatchedAddr = true;
+              int Disp = MI.getOperand(Idx + 3).getImm();
+              // Non-zero displacement 8-byte SP store (e.g. struct alloca field).
+              if (OpcName == "MOV64mr" && Idx + 5 < MI.getNumOperands() &&
+                  MI.getOperand(Idx + 5).isReg() &&
+                  !MI.getOperand(Idx + 5).isUndef() &&
+                  Tmp.contains(getSPData(MI.getOperand(Idx + 5).getReg()))) {
+                eraseOverlappingSlots(StoreFI, Disp, 8, Tmp);
+                Tmp.insert(getSPData(StoreFI, Disp, false));
+                break;
+              }
+              unsigned StoreBytes = 0;
+              if (MI.hasOneMemOperand()) {
+                const MachineMemOperand *MMO = *MI.memoperands_begin();
+                uint64_t Size = MMO->getSize();
+                if (MMO->isStore() && Size > 0 && Size <= 64)
+                  StoreBytes = static_cast<unsigned>(Size);
+              }
+              if (StoreBytes == 0)
+                StoreBytes = inferX86StoreWidth(OpcName);
+              if (StoreBytes > 0)
+                eraseOverlappingSlots(StoreFI, Disp, StoreBytes, Tmp);
+              else
+                ClearUnknownScalarSpillOnly(StoreFI);
+            } else {
+              HasDynamicIndex = true;
             }
-            unsigned StoreBytes = 0;
-            if (MI.hasOneMemOperand()) {
-              const MachineMemOperand *MMO = *MI.memoperands_begin();
-              uint64_t Size = MMO->getSize();
-              if (MMO->isStore() && Size > 0 && Size <= 64)
-                StoreBytes = static_cast<unsigned>(Size);
-            }
-            if (StoreBytes == 0)
-              StoreBytes = inferX86StoreWidth(OpcName);
-            if (StoreBytes > 0)
-              eraseOverlappingSlots(StoreFI, Disp, StoreBytes, Tmp);
-            else
-              eraseAllSlotsInFI(StoreFI, Tmp);
             break;
           }
         }
         if (MatchedAddr)
           continue;
+        if (HasDynamicIndex) {
+          ClearUnknownScalarSpillOnly(StoreFI);
+          continue;
+        }
       } else if (Target.isAArch64()) {
         // Pair stores: STPXi/STPWi/STPDi/STPSi/STPQi/STNP* ($Rt1, $Rt2, FI, Imm)
         if (MI.getNumOperands() >= 4 && MI.getOperand(2).isFI() &&
@@ -719,12 +961,17 @@ private:
             StoreBytes = 32;
           }
           if (StoreBytes > 0) {
-            eraseOverlappingSlots(StoreFI, Imm * static_cast<int>(Scale),
-                                  StoreBytes, Tmp);
-            if ((OpcName == "STPXi" || OpcName == "STNPXi") && Imm == 0 &&
-                MI.getOperand(0).isReg() && !MI.getOperand(0).isUndef() &&
-                Tmp.contains(getSPData(MI.getOperand(0).getReg()))) {
-              Tmp.insert(getSPData(StoreFI, 0, false));
+            int BaseByteOff = Imm * static_cast<int>(Scale);
+            eraseOverlappingSlots(StoreFI, BaseByteOff, StoreBytes, Tmp);
+            if (OpcName == "STPXi" || OpcName == "STNPXi") {
+              if (MI.getOperand(0).isReg() && !MI.getOperand(0).isUndef() &&
+                  Tmp.contains(getSPData(MI.getOperand(0).getReg()))) {
+                Tmp.insert(getSPData(StoreFI, BaseByteOff, false));
+              }
+              if (MI.getOperand(1).isReg() && !MI.getOperand(1).isUndef() &&
+                  Tmp.contains(getSPData(MI.getOperand(1).getReg()))) {
+                Tmp.insert(getSPData(StoreFI, BaseByteOff + 8, false));
+              }
             }
             continue;
           }
@@ -766,15 +1013,19 @@ private:
             StoreBytes = 1;
           }
           if (StoreBytes > 0) {
-            eraseOverlappingSlots(StoreFI, Imm * static_cast<int>(Scale),
-                                  StoreBytes, Tmp);
-            if (OpcName == "STURXi" && Imm == 0 && MI.getOperand(0).isReg() &&
-                !MI.getOperand(0).isUndef() &&
+            int ByteOff = Imm * static_cast<int>(Scale);
+            eraseOverlappingSlots(StoreFI, ByteOff, StoreBytes, Tmp);
+            if ((OpcName == "STRXui" || OpcName == "STURXi") &&
+                MI.getOperand(0).isReg() && !MI.getOperand(0).isUndef() &&
                 Tmp.contains(getSPData(MI.getOperand(0).getReg()))) {
-              Tmp.insert(getSPData(StoreFI, 0, false));
+              Tmp.insert(getSPData(StoreFI, ByteOff, false));
             }
             continue;
           }
+        }
+        if (OpcName.contains("roX") || OpcName.contains("roW")) {
+          ClearUnknownScalarSpillOnly(StoreFI);
+          continue;
         }
       }
 
@@ -793,15 +1044,15 @@ private:
           }
         }
       }
-      // 3. Conservative fallback: unknown offset/width store touching StoreFI
-      //    clears all tracked slots in that FI without affecting other FIs.
+      // 3. Conservative fallback only for single scalar spill slots (<= 8B).
       if (!HandledByMMO)
-        eraseAllSlotsInFI(StoreFI, Tmp);
+        ClearUnknownScalarSpillOnly(StoreFI);
     }
   }
 
   void removeDeadReg(MachineInstr &MI, SetVector<SPType *> &Tmp,
-                     Register ProducedSPReg = Register()) {
+                     const SmallSet<Register, 2> &ProducedSPRegs =
+                         SmallSet<Register, 2>()) {
     const bool IsStatepoint = isStatepointOpcode(MI.getOpcode());
     SmallSet<Register, 8> PreservedTiedDefs;
     if (IsStatepoint) {
@@ -842,11 +1093,11 @@ private:
       if (MO.isDef()) {
         if (PreservedTiedDefs.count(MOReg))
           continue;
-        eraseOverlappingRegs(MOReg, Tmp, ProducedSPReg);
+        eraseOverlappingRegs(MOReg, Tmp, ProducedSPRegs);
       } else if (MO.isKill()) {
         if (PreservedTiedDefs.count(MOReg))
           continue;
-        eraseOverlappingRegs(MOReg, Tmp, ProducedSPReg);
+        eraseOverlappingRegs(MOReg, Tmp, ProducedSPRegs);
       }
     }
   }
@@ -893,25 +1144,23 @@ public:
 
   void computeStackKillSet(MachineBasicBlock *MBB) {
     for (auto &MI : *MBB) {
-      int FI;
-      unsigned MemBytes;
-      if (TII->isStoreToStackSlot(MI, FI, MemBytes) &&
-          getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
+      SmallVector<StackSlotAccess, 2> Stores;
+      decodeExact8ByteStackStores(TII, MI, Stores);
+      for (const StackSlotAccess &S : Stores) {
+        int FI = S.FI;
         if (MFI.getObjectAllocation(FI))
           continue;
 
         if (MFI.isFixedObjectIndex(FI)) {
           if (isPointerByFixedObject(FI)) {
-            int Imm = getStoreStackOffset(MI);
-            insertLiveSet(KillSet[MBB], FI, Imm);
+            insertLiveSet(KillSet[MBB], FI, S.ByteOffset);
           }
           continue;
         }
 
         if (MFI.isSpillSlotObjectIndex(FI)) {
           // The spill is a define point of the stack pointer.
-          int Imm = getStoreStackOffset(MI);
-          insertLiveSet(KillSet[MBB], FI, Imm);
+          insertLiveSet(KillSet[MBB], FI, S.ByteOffset);
           continue;
         }
         assert((MFI.isStatepointSpillSlotObjectIndex(FI) ||
@@ -925,62 +1174,79 @@ public:
   // block backwards: `LiveTmp` holds the stack pointers that are live after
   // `MI`, and is updated to the stack pointers that are live before it.
   void computeStackLiveStep(MachineInstr &MI, SetVector<SlotInfo> &LiveTmp) {
-    int FI;
-    unsigned MemBytes;
-
-    if (TII->isLoadFromStackSlot(MI, FI, MemBytes) &&
-        getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
-      int Imm = getLoadStackOffset(MI);
-      const AllocaInst *AI = MFI.getObjectAllocation(FI);
-      if (AI != nullptr) {
-        assert(MFI.isAliasedObjectIndex(FI));
-        if (isPointerByLocalStack(AI, Imm)) {
-          insertLiveSet(LiveTmp, FI, Imm);
-        }
-        return;
-      }
-      if (MFI.isFixedObjectIndex(FI)) {
-        if (isPointerByFixedObject(FI)) {
-          insertLiveSet(LiveTmp, FI, Imm);
-        }
-        return;
-      }
-      if (MFI.isSpillSlotObjectIndex(FI)) {
-        // The reload is a use point of the stack pointer.
-        insertLiveSet(LiveTmp, FI, Imm);
-        return;
-      }
-      assert((MFI.isStatepointSpillSlotObjectIndex(FI) ||
-              MFI.isNonGCRootStackObjectIndex(FI)) &&
-             "Unknown stack type");
+    if (MI.isDebugOrPseudoInstr() || isStatepointOpcode(MI.getOpcode()))
       return;
+
+    if (MI.mayLoad()) {
+      SmallVector<StackSlotAccess, 2> Loads;
+      SmallVector<int, 2> UnknownLoadFIs;
+      decodeStackLoads(TII, MI, Loads, UnknownLoadFIs);
+      for (const StackSlotAccess &L : Loads) {
+        int FI = L.FI;
+        int ByteOff = L.ByteOffset;
+        const AllocaInst *AI = MFI.getObjectAllocation(FI);
+        if (AI != nullptr) {
+          assert(MFI.isAliasedObjectIndex(FI));
+          if (isPointerByLocalStack(AI, ByteOff)) {
+            insertLiveSet(LiveTmp, FI, ByteOff);
+          }
+          continue;
+        }
+        if (MFI.isFixedObjectIndex(FI)) {
+          if (isPointerByFixedObject(FI)) {
+            insertLiveSet(LiveTmp, FI, ByteOff);
+          }
+          continue;
+        }
+        if (MFI.isSpillSlotObjectIndex(FI)) {
+          // The reload is a use point of the stack pointer.
+          insertLiveSet(LiveTmp, FI, ByteOff);
+          continue;
+        }
+        assert((MFI.isStatepointSpillSlotObjectIndex(FI) ||
+                MFI.isNonGCRootStackObjectIndex(FI)) &&
+               "Unknown stack type");
+      }
+      for (int UFI : UnknownLoadFIs) {
+        if (MFI.getObjectAllocation(UFI) != nullptr ||
+            MFI.isSpillSlotObjectIndex(UFI) ||
+            (MFI.isFixedObjectIndex(UFI) && isPointerByFixedObject(UFI))) {
+          insertLiveSet(LiveTmp, UFI, getAnySlotOffset());
+        }
+      }
+      if (!Loads.empty() || !UnknownLoadFIs.empty())
+        return;
     }
 
-    if (TII->isStoreToStackSlot(MI, FI, MemBytes) &&
-        getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
-      int Imm = getStoreStackOffset(MI);
-      const AllocaInst *AI = MFI.getObjectAllocation(FI);
-      if (AI != nullptr) {
-        assert(MFI.isAliasedObjectIndex(FI));
-        if (isPointerByLocalStack(AI, Imm)) {
-          insertLiveSet(LiveTmp, FI, Imm);
+    if (MI.mayStore()) {
+      SmallVector<StackSlotAccess, 2> Stores;
+      decodeExact8ByteStackStores(TII, MI, Stores);
+      for (const StackSlotAccess &S : Stores) {
+        int FI = S.FI;
+        int ByteOff = S.ByteOffset;
+        const AllocaInst *AI = MFI.getObjectAllocation(FI);
+        if (AI != nullptr) {
+          assert(MFI.isAliasedObjectIndex(FI));
+          if (isPointerByLocalStack(AI, ByteOff)) {
+            insertLiveSet(LiveTmp, FI, ByteOff);
+          }
+          continue;
         }
-        return;
-      }
-      if (MFI.isFixedObjectIndex(FI)) {
-        if (isPointerByFixedObject(FI)) {
-          insertLiveSet(LiveTmp, FI, Imm);
+        if (MFI.isFixedObjectIndex(FI)) {
+          if (isPointerByFixedObject(FI)) {
+            insertLiveSet(LiveTmp, FI, ByteOff);
+          }
+          continue;
         }
-        return;
+        if (MFI.isSpillSlotObjectIndex(FI)) {
+          // The spill is a define point of the stack pointer.
+          removeLiveSet(LiveTmp, FI, ByteOff);
+          continue;
+        }
+        assert((MFI.isStatepointSpillSlotObjectIndex(FI) ||
+                MFI.isNonGCRootStackObjectIndex(FI)) &&
+               "Unknown stack type");
       }
-      if (MFI.isSpillSlotObjectIndex(FI)) {
-        // The spill is a define point of the stack pointer.
-        removeLiveSet(LiveTmp, FI, Imm);
-        return;
-      }
-      assert((MFI.isStatepointSpillSlotObjectIndex(FI) ||
-              MFI.isNonGCRootStackObjectIndex(FI)) &&
-             "Unknown stack type");
     }
   }
 
@@ -1051,8 +1317,10 @@ public:
   void snapshotStatepointLiveness(MachineInstr &MI,
                                   const SetVector<SlotInfo> &LiveTmp,
                                   StatepointLives &LiveData) {
-    LiveData[&MI].Slots.remove_if(
-        [&](SlotInfo V) { return !LiveTmp.contains(V); });
+    LiveData[&MI].Slots.remove_if([&](SlotInfo V) {
+      return !LiveTmp.contains(V) &&
+             !LiveTmp.contains(std::make_pair(V.first, getAnySlotOffset()));
+    });
   }
 
   /// Compute the live stack pointer set of every statepoint of the function.
@@ -1175,14 +1443,17 @@ private:
     return false;
   }
 
-  bool isPointerByLocalStack(const AllocaInst *AI, int Imm) {
-    int Offset = Target.isX86() ? Imm : Imm * 8; // 8: pointer size.
+  bool isPointerByLocalStack(const AllocaInst *AI, int ByteOffset) {
+    if (ByteOffset < 0 ||
+        static_cast<uint64_t>(ByteOffset) >=
+            DL.getTypeAllocSize(AI->getAllocatedType()).getFixedSize())
+      return false;
     if (auto *ST = dyn_cast<StructType>(AI->getAllocatedType())) {
-      return isPointerInStruct(ST, Offset);
+      return isPointerInStruct(ST, ByteOffset);
     } else if (auto *AT = dyn_cast<ArrayType>(AI->getAllocatedType())) {
-      return isPointerInArray(AT, Offset);
+      return isPointerInArray(AT, ByteOffset);
     } else if (AI->getAllocatedType()->isPointerTy()) {
-      return true;
+      return ByteOffset == 0;
     }
     return false;
   }

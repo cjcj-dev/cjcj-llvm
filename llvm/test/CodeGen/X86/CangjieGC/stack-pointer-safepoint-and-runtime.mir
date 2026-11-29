@@ -93,6 +93,27 @@
     ret i64 0
   }
 
+  define i64 @nonzero_offset_sp_survives_poll_and_reloads(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @cmov64rm_keeps_slot_live_before_poll(i64* %p, i64 %val) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @unknown_offset_store_preserves_struct_fi_clears_scalar_spill(i64* %p, i64 %idx, i32 %val) gc "cangjie" {
+  entry:
+    %s = alloca { i64*, i64 }, align 8
+    ret i64 0
+  }
+
+  define i64 @unknown_load_preserves_tracked_slot_liveness(i64* %p, i64 %idx) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
   attributes #0 = { "cj-runtime" }
   attributes #1 = { "gc-safepoint" }
   attributes #2 = { "gc-leaf-function" }
@@ -510,5 +531,107 @@ body:             |
     STATEPOINT 0, 0, 0, @custom_poll_attr, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp
     renamable $rax = MOV64rm killed renamable $rcx, 1, $noreg, 0, $noreg
     renamable $rax = ADD64rm killed renamable $rax, killed renamable $rbx, 1, $noreg, 0, $noreg, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            nonzero_offset_sp_survives_poll_and_reloads
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 16, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; SP stored only at [FI+8], polled, then reloaded only via MOV64rm [FI+8],
+    ; then polled again: first STATEPOINT must keep (%stack.0, 8) live, and
+    ; second STATEPOINT must propagate the reloaded SP in $rcx.
+    ; CHECK-LABEL: name: nonzero_offset_sp_survives_poll_and_reloads
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0, 8, csr_64_mostregs
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rcx, csr_64_mostregs
+    MOV64mr %stack.0, 1, $noreg, 8, $noreg, killed renamable $rdi :: (store (s64) into %stack.0 + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rcx = MOV64rm %stack.0, 1, $noreg, 8, $noreg :: (load (s64) from %stack.0 + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm killed renamable $rcx, 1, $noreg, 0, $noreg
+    RET 0, $rax
+...
+---
+name:            cmov64rm_keeps_slot_live_before_poll
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$rsi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $rsi
+
+    ; SP stored at [FI+0], polled BEFORE CMOV64rm [FI+0] (the only reload of
+    ; %stack.0), then polled again: first STATEPOINT must record %stack.0, and
+    ; second STATEPOINT must record the conditionally selected $rcx.
+    ; CHECK-LABEL: name: cmov64rm_keeps_slot_live_before_poll
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 8, %stack.0, 0, csr_64_mostregs
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rcx, csr_64_mostregs
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.0)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rcx = COPY $rsi
+    TEST64rr killed renamable $rsi, $rsi, implicit-def $eflags
+    renamable $rcx = CMOV64rm killed renamable $rcx, %stack.0, 1, $noreg, 0, $noreg, 4, implicit killed $eflags :: (load (s64) from %stack.0)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm killed renamable $rcx, 1, $noreg, 0, $noreg
+    RET 0, $rax
+...
+---
+name:            unknown_offset_store_preserves_struct_fi_clears_scalar_spill
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$rsi', virtual-reg: '' }
+  - { reg: '$edx', virtual-reg: '' }
+stack:
+  - { id: 0, name: s, type: default, size: 16, alignment: 8 }
+  - { id: 1, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $rsi, $edx
+
+    ; Dynamic indexed store to multi-field struct alloca %stack.0 must NOT
+    ; blind-clear untouched pointer field (%stack.0, 0); the same unknown-offset
+    ; store to scalar 8B spill slot %stack.1 conservatively clears %stack.1.
+    ; CHECK-LABEL: name: unknown_offset_store_preserves_struct_fi_clears_scalar_spill
+    ; CHECK: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0.s, 0, csr_64
+    MOV64mr %stack.0.s, 1, $noreg, 0, $noreg, $rdi :: (store (s64) into %ir.s)
+    MOV64mr %stack.1, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.1)
+    MOV32mr %stack.0.s, 4, $rsi, 0, $noreg, $edx :: (store unknown-size into %ir.s)
+    MOV32mr %stack.1, 4, killed renamable $rsi, 0, $noreg, killed renamable $edx :: (store unknown-size into %stack.1)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    renamable $rax = MOV64rm %stack.0.s, 1, $noreg, 0, $noreg :: (load (s64) from %ir.s)
+    renamable $rax = MOV64rm killed renamable $rax, 1, $noreg, 0, $noreg
+    renamable $rcx = MOV64rm %stack.1, 1, $noreg, 0, $noreg :: (load (s64) from %stack.1)
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rcx, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            unknown_load_preserves_tracked_slot_liveness
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$rsi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 16, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $rsi
+
+    ; An unknown-offset indexed load touching %stack.0 after the poll must
+    ; conservatively preserve tracked (%stack.0, 0) in StackLives.
+    ; CHECK-LABEL: name: unknown_load_preserves_tracked_slot_liveness
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0, 0, csr_64_mostregs
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.0)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm %stack.0, 1, killed renamable $rsi, 0, $noreg :: (load unknown-size from %stack.0)
     RET 0, $rax
 ...

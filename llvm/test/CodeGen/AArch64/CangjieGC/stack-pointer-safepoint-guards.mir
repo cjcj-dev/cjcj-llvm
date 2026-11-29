@@ -40,6 +40,16 @@
     ret i64 0
   }
 
+  define i64 @stpxi_second_lane_and_ldpxi_reload(i64* %p, i64 %v) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @strxui_ldrxui_nonzero_offset_survives_poll(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
   attributes #0 = { "cj-runtime" }
   attributes #1 = { "gc-safepoint" }
 ...
@@ -186,5 +196,55 @@ body:             |
     renamable $x1 = LDRXui %stack.1, 0 :: (load (s64) from %stack.1)
     renamable $x0 = LDRXui %stack.2, 0 :: (load (s64) from %stack.2)
     renamable $x0 = ADDXrr killed renamable $x0, killed renamable $x1
+    RET_ReallyLR implicit $x0
+...
+---
+name:            stpxi_second_lane_and_ldpxi_reload
+tracksRegLiveness: true
+liveins:
+  - { reg: '$x0', virtual-reg: '' }
+  - { reg: '$x1', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 16, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $x0, $x1
+
+    ; STPXi stores non-SP ($x1) at +0 and SP ($x0) in the SECOND lane at +8B.
+    ; First STATEPOINT must record (%stack.0, 8) in byte offset units; LDPXi
+    ; reloads lane 0 ($x4, non-SP) and lane 1 ($x5, SP); second STATEPOINT must
+    ; record only $x5 in SPRegs (not $x4).
+    ; CHECK-LABEL: name: stpxi_second_lane_and_ldpxi_reload
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0, 8, csr_aarch64_cangjiegc
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $x5, csr_aarch64_cangjiegc
+    STPXi killed renamable $x1, killed renamable $x0, %stack.0, 0 :: (store (s64) into %stack.0), (store (s64) into %stack.0 + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_cangjiegc, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
+    renamable $x4, renamable $x5 = LDPXi %stack.0, 0 :: (load (s64) from %stack.0), (load (s64) from %stack.0 + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_cangjiegc, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
+    renamable $x0 = LDRXui killed renamable $x5, 0
+    renamable $x0 = ADDXrr killed renamable $x0, killed renamable $x4
+    RET_ReallyLR implicit $x0
+...
+---
+name:            strxui_ldrxui_nonzero_offset_survives_poll
+tracksRegLiveness: true
+liveins:
+  - { reg: '$x0', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 16, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $x0
+
+    ; STRXui [FI+1] (+8B) -> poll -> LDRXui [FI+1] (+8B) -> poll: verifies
+    ; non-zero scaled offset byte normalization across forward and backward passes.
+    ; CHECK-LABEL: name: strxui_ldrxui_nonzero_offset_survives_poll
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0, 8, csr_aarch64_cangjiegc
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $x4, csr_aarch64_cangjiegc
+    STRXui killed renamable $x0, %stack.0, 1 :: (store (s64) into %stack.0 + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_cangjiegc, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
+    renamable $x4 = LDRXui %stack.0, 1 :: (load (s64) from %stack.0 + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_cangjiegc, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
+    renamable $x0 = LDRXui killed renamable $x4, 0
     RET_ReallyLR implicit $x0
 ...
