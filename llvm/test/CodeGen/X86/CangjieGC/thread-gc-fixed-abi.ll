@@ -10,7 +10,7 @@
 ; incorrect. Buffer-internal offsets remain runtime-provided.
 
 ; IR-LABEL: define i8 addrspace(1)* @read_fixed(
-; IR: %cj.gcdata = call i8* asm sideeffect {{.*}}(i64 96)
+; IR: %cj.gcdata = call i8* asm {{.*}}(i64 96,
 ; IR: [[MASKADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 8
 ; IR: [[MASKPTR:%.*]] = bitcast i8* [[MASKADDR]] to i64*
 ; IR: %cj.loadbadmask = load i64, i64* [[MASKPTR]]
@@ -28,7 +28,7 @@ define i8 addrspace(1)* @read_fixed(i8 addrspace(1)* %base, i8 addrspace(1)* add
 
 ; IR-LABEL: define void @store_fixed(
 ; IR: storeFast:
-; IR: %cj.gcdata = call i8* asm sideeffect {{.*}}(i64 96)
+; IR: %cj.gcdata = call i8* asm {{.*}}(i64 96,
 ; IR: [[BADADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 32
 ; IR: [[BADPTR:%.*]] = bitcast i8* [[BADADDR]] to i64*
 ; IR: %cj.storebadmask = load i64, i64* [[BADPTR]]
@@ -38,8 +38,11 @@ define i8 addrspace(1)* @read_fixed(i8 addrspace(1)* %base, i8 addrspace(1)* add
 ; IR: [[BUFPTR:%.*]] = bitcast i8* [[BUFADDR]] to i8**
 ; IR: %cj.store.buffer = load i8*, i8** [[BUFPTR]]
 ; IR: load i64, i64* @g_cjStoreBarrierBufferCurrentOffset
+; IR: storeSlow:
+; IR: call void @CJ_MCC_StoreBarrierOnHeapField(
+; IR: [[RELOAD:%.*]] = call i8* asm {{.*}}(i64 96,
 ; IR: storeFinish:
-; IR: [[GC:%.*]] = call i8* asm sideeffect {{.*}}(i64 96)
+; IR: [[GC:%.*]] = phi i8* {{.*}}[[RELOAD]]
 ; IR: [[GOODADDR:%.*]] = getelementptr i8, i8* [[GC]], i64 24
 ; IR: [[GOODPTR:%.*]] = bitcast i8* [[GOODADDR]] to i64*
 ; IR: %cj.storegoodmask = load i64, i64* [[GOODPTR]]
@@ -61,11 +64,11 @@ define void @store_fixed(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 add
 
 ; zStorePNull (z_x86_64.ad:180-185) must store the current good mask itself.
 ; IR-LABEL: define void @elided_null_fixed(
-; IR: %cj.gcdata = call i8* asm sideeffect {{.*}}(i64 96)
+; IR: %cj.gcdata = call i8* asm {{.*}}(i64 96,
 ; IR-NEXT: [[NULLADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 24
 ; IR-NEXT: [[NULLPTR:%.*]] = bitcast i8* [[NULLADDR]] to i64*
 ; IR-NEXT: %cj.storegoodmask = load i64, i64* [[NULLPTR]]
-; IR: store volatile i64 %cj.storegoodmask
+; IR: store atomic i64 %cj.storegoodmask, {{.*}} unordered
 ; IR-NEXT: ret void
 ; X86-LABEL: elided_null_fixed:
 ; X86: movq 96(%r15), [[GC:%r[a-z0-9]+]]
