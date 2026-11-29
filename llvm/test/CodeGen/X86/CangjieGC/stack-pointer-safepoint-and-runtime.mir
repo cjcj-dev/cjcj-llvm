@@ -1,0 +1,249 @@
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu --cangjie-pipeline \
+# RUN:   -run-pass=cangjie-stack-pointer-inserter -verify-machineinstrs -o - %s \
+# RUN:   | FileCheck %s
+#
+# Verify CJStackPointerInserter coverage and dataflow guards:
+# 1. "cj-runtime" statepoints record live callee-saved regs and stack slots.
+# 2. "gc-safepoint" / SafepointStub statepoints also record preserved
+#    caller-saved regs while excluding clobbered scratch regs ($rax).
+# 3. Guard A: MO.isRegMask() clears clobbered caller-saved regs across both
+#    ordinary statepoint calls and gc-leaf non-statepoint calls.
+# 4. Guard B: non-SP defs (including sub-register writes like $ecx/$dl and
+#    in-place deref/non-SP LEA/COPY/load) and non-SP stores to reused stack
+#    slots clear overwritten entries from the live stack-pointer set.
+
+--- |
+  target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+  target triple = "x86_64-unknown-linux-gnu"
+
+  declare void @CJ_MCC_NewObjectFast() #0
+  declare void @CJ_MCC_HandleSafepoint() #1
+  declare void @CJ_Safepoint_Stub()
+  declare void @normal_callee()
+  declare void @leaf_helper() #2
+
+  define i64 @runtime_call_records_slot_and_csr(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @safepoint_records_caller_saved_and_excludes_rax(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @safepoint_stub_records_caller_saved(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @regmask_clears_caller_saved_across_call(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @regmask_clears_caller_saved_across_leaf_call(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @non_sp_def_and_subreg_clears_reg(i64* %p, i64 %val) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @non_sp_store_clears_reused_slot(i64* %p, i64 %val) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  attributes #0 = { "cj-runtime" }
+  attributes #1 = { "gc-safepoint" }
+  attributes #2 = { "gc-leaf-function" }
+...
+---
+name:            runtime_call_records_slot_and_csr
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; CHECK-LABEL: name: runtime_call_records_slot_and_csr
+    ; CHECK: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 2, $rbx, 1, 8, %stack.0, 0, csr_64
+    renamable $rbx = COPY $rdi
+    renamable $rcx = COPY $rdi
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.0)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    renamable $rax = MOV64rm %stack.0, 1, $noreg, 0, $noreg :: (load (s64) from %stack.0)
+    renamable $rax = MOV64rm killed renamable $rax, 1, $noreg, 0, $noreg
+    renamable $rax = ADD64rm killed renamable $rax, killed renamable $rbx, 1, $noreg, 0, $noreg, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            safepoint_records_caller_saved_and_excludes_rax
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; CHECK-LABEL: name: safepoint_records_caller_saved_and_excludes_rax
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 3, $rbx, $rcx, 1, 8, %stack.0, 0, csr_64_mostregs
+    renamable $rbx = COPY $rdi
+    renamable $rcx = COPY $rdi
+    renamable $rax = COPY $rdi
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.0)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm %stack.0, 1, $noreg, 0, $noreg :: (load (s64) from %stack.0)
+    renamable $rax = MOV64rm killed renamable $rax, 1, $noreg, 0, $noreg
+    renamable $rax = ADD64rm killed renamable $rax, killed renamable $rcx, 1, $noreg, 0, $noreg, implicit-def dead $eflags
+    renamable $rax = ADD64rm killed renamable $rax, killed renamable $rbx, 1, $noreg, 0, $noreg, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            safepoint_stub_records_caller_saved
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; CHECK-LABEL: name: safepoint_stub_records_caller_saved
+    ; CHECK: STATEPOINT 4, 0, 0, @CJ_Safepoint_Stub, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 2, $rcx, $rbx, csr_64_mostregs
+    renamable $rcx = COPY $rdi
+    renamable $rbx = COPY killed $rdi
+    STATEPOINT 4, 0, 0, @CJ_Safepoint_Stub, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm killed renamable $rcx, 1, $noreg, 0, $noreg
+    renamable $rax = ADD64rm killed renamable $rax, killed renamable $rbx, 1, $noreg, 0, $noreg, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            regmask_clears_caller_saved_across_call
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; $rcx is NOT marked killed before @normal_callee, so only Guard A's
+    ; MO.isRegMask() clobber check removes $rcx (and $rdi) before the
+    ; subsequent gc-safepoint.
+    ; CHECK-LABEL: name: regmask_clears_caller_saved_across_call
+    ; CHECK: STATEPOINT 0, 0, 0, @normal_callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rbx, csr_64
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rbx, csr_64_mostregs
+    renamable $rcx = COPY $rdi
+    renamable $rbx = COPY $rdi
+    STATEPOINT 0, 0, 0, @normal_callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm killed renamable $rbx, 1, $noreg, 0, $noreg
+    RET 0, $rax
+...
+---
+name:            regmask_clears_caller_saved_across_leaf_call
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; Non-statepoint gc-leaf CALL also carries csr_64 and must clear $rcx/$rdi.
+    ; CHECK-LABEL: name: regmask_clears_caller_saved_across_leaf_call
+    ; CHECK: CALL64pcrel32 @leaf_helper, csr_64
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rbx, csr_64_mostregs
+    renamable $rcx = COPY $rdi
+    renamable $rbx = COPY $rdi
+    CALL64pcrel32 @leaf_helper, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm killed renamable $rbx, 1, $noreg, 0, $noreg
+    RET 0, $rax
+...
+---
+name:            non_sp_def_and_subreg_clears_reg
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$rsi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $rsi
+
+    ; Every overwritten register ($rcx via $ecx, $rdx via $dl, $r8 via in-place
+    ; deref load, $r9 via non-SP LEA, $r10 via non-SP COPY, $r11 via non-SP
+    ; stack-slot load) must be evicted; only untouched $rbx remains.
+    ; CHECK-LABEL: name: non_sp_def_and_subreg_clears_reg
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rbx, csr_64_mostregs
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, $rsi :: (store (s64) into %stack.0)
+    renamable $rcx = COPY $rdi
+    renamable $rdx = COPY $rdi
+    renamable $r8 = COPY $rdi
+    renamable $r9 = COPY $rdi
+    renamable $r10 = COPY $rdi
+    renamable $r11 = COPY $rdi
+    renamable $rbx = COPY killed $rdi
+    renamable $ecx = MOV32ri 42
+    renamable $dl = MOV8ri 1
+    renamable $r8 = MOV64rm $r8, 1, $noreg, 0, $noreg
+    renamable $r9 = LEA64r $rsi, 1, $noreg, 16, $noreg
+    renamable $r10 = COPY killed $rsi
+    renamable $r11 = MOV64rm %stack.0, 1, $noreg, 0, $noreg :: (load (s64) from %stack.0)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm killed renamable $rbx, 1, $noreg, 0, $noreg
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $r8, implicit-def dead $eflags
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $r9, implicit-def dead $eflags
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $r10, implicit-def dead $eflags
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $r11, implicit-def dead $eflags
+    renamable $eax = ADD32rr killed renamable $eax, killed renamable $ecx, implicit-def dead $eflags, implicit-def $rax
+    renamable $al = ADD8rr killed renamable $al, killed renamable $dl, implicit-def dead $eflags, implicit-def $rax
+    RET 0, $rax
+...
+---
+name:            non_sp_store_clears_reused_slot
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$rsi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+  - { id: 1, type: spill-slot, size: 8, alignment: 8 }
+  - { id: 2, type: spill-slot, size: 8, alignment: 8 }
+  - { id: 3, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $rsi
+
+    ; %stack.0 (64-bit non-SP store), %stack.1 (32-bit non-SP store), and
+    ; %stack.2 (immediate store) are all reloaded after the statepoint so
+    ; StackLives keeps them live; Guard B must clear all three, leaving only
+    ; %stack.3.
+    ; CHECK-LABEL: name: non_sp_store_clears_reused_slot
+    ; CHECK: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 8, %stack.3, 0, csr_64
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, $rdi :: (store (s64) into %stack.0)
+    MOV64mr %stack.1, 1, $noreg, 0, $noreg, $rdi :: (store (s64) into %stack.1)
+    MOV64mr %stack.2, 1, $noreg, 0, $noreg, $rdi :: (store (s64) into %stack.2)
+    MOV64mr %stack.3, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.3)
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, $rsi :: (store (s64) into %stack.0)
+    MOV32mr %stack.1, 1, $noreg, 0, $noreg, killed renamable $esi :: (store (s32) into %stack.1)
+    MOV64mi32 %stack.2, 1, $noreg, 0, $noreg, 0 :: (store (s64) into %stack.2)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    renamable $rax = MOV64rm %stack.3, 1, $noreg, 0, $noreg :: (load (s64) from %stack.3)
+    renamable $rax = MOV64rm killed renamable $rax, 1, $noreg, 0, $noreg
+    renamable $rcx = MOV64rm %stack.0, 1, $noreg, 0, $noreg :: (load (s64) from %stack.0)
+    renamable $rdx = MOV64rm %stack.1, 1, $noreg, 0, $noreg :: (load (s64) from %stack.1)
+    renamable $r8 = MOV64rm %stack.2, 1, $noreg, 0, $noreg :: (load (s64) from %stack.2)
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rcx, implicit-def dead $eflags
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rdx, implicit-def dead $eflags
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $r8, implicit-def dead $eflags
+    RET 0, $rax
+...

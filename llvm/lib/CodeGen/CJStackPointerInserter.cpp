@@ -29,6 +29,7 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -363,39 +364,72 @@ public:
 
       int FI = 0;
       unsigned MemBytes = 0;
-      if (TII->isStoreToStackSlot(MI, FI, MemBytes) && MemBytes == 8) {
-        Register SrcReg = getStoreReg(MI);
-        if (Tmp.contains(getSPData(SrcReg))) {
-          int Imm = getStoreStackOffset(MI);
+      Register ProducedSPReg;
+      if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
+        int Imm = getStoreStackOffset(MI);
+        int StoreByteOff = Target.isX86() ? Imm : Imm * 8;
+        if (MemBytes == 8 && Tmp.contains(getSPData(getStoreReg(MI)))) {
           Tmp.insert(getSPData(FI, Imm, false));
+        } else {
+          eraseOverlappingSlots(FI, StoreByteOff, MemBytes, Tmp);
         }
+      } else if (Target.isX86() && MI.mayStore() && !MI.mayLoad() &&
+                 MI.getNumOperands() >= 6 && MI.getOperand(0).isFI() &&
+                 MI.getOperand(1).isImm() && MI.getOperand(2).isReg() &&
+                 MI.getOperand(2).getReg() == 0 && MI.getOperand(3).isImm() &&
+                 MI.getOperand(4).isReg() && MI.getOperand(4).getReg() == 0 &&
+                 MI.getOperand(5).isImm()) {
+        // Immediate store directly to a stack slot (e.g. MOV64mi32/MOV32mi)
+        // overwrites any previously tracked stack pointer in that slot.
+        int StoreFI = MI.getOperand(0).getIndex();
+        int StoreByteOff = MI.getOperand(3).getImm();
+        unsigned StoreBytes = 8;
+        if (MI.hasOneMemOperand()) {
+          uint64_t Size = (*MI.memoperands_begin())->getSize();
+          if (Size > 0 && Size <= 64)
+            StoreBytes = static_cast<unsigned>(Size);
+        }
+        eraseOverlappingSlots(StoreFI, StoreByteOff, StoreBytes, Tmp);
       } else if (TII->isLoadFromStackSlot(MI, FI, MemBytes) && MemBytes == 8) {
         int Imm = getLoadStackOffset(MI);
         if (Tmp.contains(getSPData(FI, Imm, false))) {
           Register DstReg = getLoadReg(MI);
-          Tmp.insert(getSPData(DstReg));
+          if (!MI.getOperand(0).isDead()) {
+            ProducedSPReg = DstReg;
+            Tmp.insert(getSPData(ProducedSPReg));
+          }
         }
       } else if (TII->isLEA64r(MI) || TII->isADDXri(MI) || TII->isADDXrr(MI) ||
                  TII->isORRXri(MI)) {
         MachineOperand &RegMO = MI.getOperand(0);
         MachineOperand &SrcMO = MI.getOperand(1);
         if (SrcMO.isFI()) {
-          Tmp.insert(getSPData(RegMO.getReg()));
+          if (!RegMO.isDead()) {
+            ProducedSPReg = RegMO.getReg();
+            Tmp.insert(getSPData(ProducedSPReg));
+          }
         } else {
           assert(SrcMO.isReg() && "Incorrect MI operand!");
-          if (Tmp.contains(getSPData(SrcMO.getReg()))) {
-            Tmp.insert(getSPData(RegMO.getReg()));
+          if (SrcMO.getReg() != 0 && Tmp.contains(getSPData(SrcMO.getReg()))) {
+            if (!RegMO.isDead()) {
+              ProducedSPReg = RegMO.getReg();
+              Tmp.insert(getSPData(ProducedSPReg));
+            }
           }
         }
       } else if (MI.isCopy()) {
         // $r12 = COPY renamable $rbx
+        MachineOperand &DstMO = MI.getOperand(0);
         Register SrcReg = MI.getOperand(1).getReg();
-        if (Tmp.contains(getSPData(SrcReg))) {
-          Tmp.insert(getSPData(MI.getOperand(0).getReg()));
+        if (SrcReg != 0 && Tmp.contains(getSPData(SrcReg))) {
+          if (!DstMO.isDead()) {
+            ProducedSPReg = DstMO.getReg();
+            Tmp.insert(getSPData(ProducedSPReg));
+          }
         }
       }
 
-      removeDeadReg(MI, Tmp);
+      removeDeadReg(MI, Tmp, ProducedSPReg);
     }
   }
 
@@ -475,12 +509,46 @@ private:
     }
   }
 
-  void removeDeadReg(MachineInstr &MI, SetVector<SPType *> &Tmp) {
-    SetVector<SPType *> KeepRegs;
+  void eraseOverlappingRegs(Register Reg, SetVector<SPType *> &Tmp,
+                            Register PreserveReg = Register()) {
+    Tmp.remove_if([&](SPType *SP) {
+      auto *RegSP = dyn_cast<RegSPType>(SP);
+      if (!RegSP)
+        return false;
+      Register CurReg = RegSP->getReg();
+      if (PreserveReg && CurReg == PreserveReg)
+        return false;
+      return TRI->regsOverlap(Reg, CurReg);
+    });
+  }
+
+  void eraseOverlappingSlots(int FI, int StoreByteOff, unsigned MemBytes,
+                             SetVector<SPType *> &Tmp) {
+    Tmp.remove_if([&](SPType *SP) {
+      auto *SlotSP = dyn_cast<SlotSPType>(SP);
+      if (!SlotSP)
+        return false;
+      SlotInfo SI = SlotSP->getSlot();
+      if (SI.first != FI)
+        return false;
+      int SlotByteOff = Target.isX86() ? SI.second : SI.second * 8;
+      return SlotByteOff < StoreByteOff + static_cast<int>(MemBytes) &&
+             StoreByteOff < SlotByteOff + 8;
+    });
+  }
+
+  void removeDeadReg(MachineInstr &MI, SetVector<SPType *> &Tmp,
+                     Register ProducedSPReg = Register()) {
+    const bool IsStatepoint = isStatepointOpcode(MI.getOpcode());
     for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
       MachineOperand &MO = MI.getOperand(i);
-      if (MO.isRegMask())
+      if (MO.isRegMask()) {
+        Tmp.remove_if([&](SPType *SP) {
+          auto *RegSP = dyn_cast<RegSPType>(SP);
+          return RegSP && MO.clobbersPhysReg(RegSP->getReg());
+        });
         continue;
+      }
 
       if (!MO.isReg() || MO.getReg() == 0)
         continue;
@@ -488,17 +556,15 @@ private:
       Register MOReg = MO.getReg();
       assert(Register::isPhysicalRegister(MOReg) &&
              "Cannot be a virtual register in Operand!");
-      SPType *SP = getSPData(MOReg);
-      // If reg is used for target reg in the instruction, keep it.
-      // for example: renamable $rax = LEA64r killed renamable $rax
-      if (MO.isKill()) {
-        if (KeepRegs.contains(SP)) {
+      if (MO.isDef()) {
+        // Non-SP definitions overwrite the target register and any overlapping
+        // super/sub-register (e.g. $ecx clobbering $rcx). Tied defs on a
+        // STATEPOINT relocate an existing register value in place.
+        if (IsStatepoint && MO.isTied() && !MO.isDead())
           continue;
-        } else {
-          Tmp.remove(SP);
-        }
-      } else {
-        KeepRegs.insert(SP);
+        eraseOverlappingRegs(MOReg, Tmp, ProducedSPReg);
+      } else if (MO.isKill()) {
+        eraseOverlappingRegs(MOReg, Tmp, ProducedSPReg);
       }
     }
   }
@@ -852,18 +918,48 @@ void CJStackPointerInserter::getAnalysisUsage(AnalysisUsage &AU) const {
   MachineFunctionPass::getAnalysisUsage(AU);
 }
 
-bool CJStackPointerInserter::needRewriteCall(MachineInstr &MI) {
-  if (!isStatepointOpcode(MI.getOpcode()))
-    return false;
-
+static bool isFullRegSaveSafepoint(MachineInstr &MI) {
   StatepointOpers SO(&MI);
-  const Function *CalledFunc = SO.getCalledFunction();
-  if (CalledFunc && (CalledFunc->hasFnAttribute("gc-safepoint") ||
-                     CalledFunc->hasFnAttribute("cj-runtime"))) {
-    return false;
+  uint64_t ID = SO.getID();
+  if (ID == Cangjie::CJStatepointID::Safepoint ||
+      ID == Cangjie::CJStatepointID::SafepointStub)
+    return true;
+  if (const Function *CalledFunc = SO.getCalledFunction()) {
+    return CalledFunc->hasFnAttribute("gc-safepoint") ||
+           CalledFunc->isCangjieSafePoint() ||
+           CalledFunc->isCangjieSafepointStub();
   }
+  return false;
+}
 
+static bool isPreservedByStatepoint(const MachineInstr &MI, unsigned Reg) {
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isRegMask() && MO.clobbersPhysReg(Reg))
+      return false;
+  }
   return true;
+}
+
+static bool isTrackableSPReg(unsigned Reg, const MachineFunction &MF,
+                             const TargetRegisterInfo *TRI) {
+  int DwarfRegNum = TRI->getDwarfRegNum(Reg, false);
+  if (DwarfRegNum < 0)
+    return false;
+  const Triple &TT = MF.getTarget().getTargetTriple();
+  if (TT.isX86()) {
+    // x86_64 GPRs are DWARF 0..15; exclude RBP (6) and RSP (7), which are not
+    // recorded as value slots in the safepoint stub save area.
+    return DwarfRegNum <= 15 && DwarfRegNum != 6 && DwarfRegNum != 7;
+  }
+  if (TT.isAArch64()) {
+    // AArch64 safepoint stub saves X0..X28 (DWARF 0..28), excluding FP/LR/SP.
+    return DwarfRegNum <= 28;
+  }
+  return false;
+}
+
+bool CJStackPointerInserter::needRewriteCall(MachineInstr &MI) {
+  return isStatepointOpcode(MI.getOpcode());
 }
 
 void CJStackPointerInserter::filterGCPointer(
@@ -932,8 +1028,11 @@ bool CJStackPointerInserter::rewriteStatepoint(MachineFunction &MF,
       return false;
     }
 
+    const bool FullRegSave = isFullRegSaveSafepoint(MI);
     for (unsigned Reg : StackLives.Regs) {
-      if (TRI->isCalleeSavedPhysReg(Reg, MF)) {
+      if (!isTrackableSPReg(Reg, MF, TRI) || !isPreservedByStatepoint(MI, Reg))
+        continue;
+      if (FullRegSave || TRI->isCalleeSavedPhysReg(Reg, MF)) {
         SPRegs.insert(Reg);
       }
     }

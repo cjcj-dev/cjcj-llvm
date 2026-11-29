@@ -18,7 +18,7 @@
 ; Cached dataflow inputs must preserve the roots at each statepoint.
 ; A slot can be live at one statepoint and dead at the next in the same block.
 ; Keep the successor contribution across a loop, the empty set, and the
-; existing gc-safepoint exclusion independent of the suffix queries.
+; gc-safepoint stack-pointer coverage independent of the suffix queries.
 ;
 ; CHECK-LABEL: name: live_then_dead
 ; CHECK: STATEPOINT 1,{{.*}} 2, 1, 1, 8, %stack.0.slot, 0, csr
@@ -30,7 +30,7 @@
 ; CHECK: STATEPOINT 4,{{.*}} 2, 0, csr
 ; CHECK: STATEPOINT 5,{{.*}} 2, 0, csr
 ; CHECK-LABEL: name: poll_then_live
-; CHECK: STATEPOINT 6,{{.*}} 2, 0, csr
+; CHECK: STATEPOINT 6,{{.*}} 2, 1, 1, 8, %stack.0.slot, 0, csr
 ; CHECK: STATEPOINT 7,{{.*}} 2, 1, 1, 8, %stack.0.slot, 0, csr
 ;
 ; EMPTY-LABEL: name: empty_slots
