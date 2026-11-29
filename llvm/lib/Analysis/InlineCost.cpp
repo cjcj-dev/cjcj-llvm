@@ -583,19 +583,37 @@ static bool isCJColdExceptionBlock(const BasicBlock &BB) {
     return false;
   }
 
+  SmallPtrSet<const BasicBlock *, 4> Seen;
   for (const BasicBlock *Pred : predecessors(&BB)) {
+    if (!Seen.insert(Pred).second)
+      continue; // Multiple switch cases may target the same block.
     const Instruction *Term = Pred->getTerminator();
-    if (!Term->getMetadata(LLVMContext::MD_prof))
-      continue;
-    auto *Br = dyn_cast<BranchInst>(Term);
-    uint64_t T, F;
-    if (!Br || !Br->isConditional() ||
-        Br->getSuccessor(0) == Br->getSuccessor(1) ||
-        !Br->extractProfMetadata(T, F))
+    if (auto *Br = dyn_cast<BranchInst>(Term)) {
+      if (!Br->isConditional() || Br->getSuccessor(0) == Br->getSuccessor(1))
+        return false;
+    } else if (!isa<SwitchInst>(Term)) {
       return false;
-    if (Br->getSuccessor(1) == &BB)
-      std::swap(T, F);
-    if (F == 0 || T > F / 2000)
+    }
+
+    const MDNode *Weights = Term->getMetadata(LLVMContext::MD_prof);
+    unsigned N = Term->getNumSuccessors();
+    if (Weights && (Weights->getNumOperands() != N + 1 ||
+                    Weights->getOperand(0) != MDString::get(BB.getContext(),
+                                                          "branch_weights")))
+      return false;
+    uint64_t Into = 0, Other = 0;
+    for (unsigned I = 0; I != N; ++I) {
+      uint64_t W = 1;
+      if (Weights) {
+        auto *Count = mdconst::dyn_extract_or_null<ConstantInt>(
+            Weights->getOperand(I + 1));
+        if (!Count || !Count->getType()->isIntegerTy(32))
+          return false;
+        W = Count->getZExtValue();
+      }
+      (Term->getSuccessor(I) == &BB ? Into : Other) += W;
+    }
+    if (!Other || (Weights && Into > Other / 2000))
       return false;
   }
   return true;
@@ -835,7 +853,8 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
     ExceptionInstructions = 0;
     DiscountException = false;
     RareOverflowGuard = nullptr;
-    if (!CJPipeline || !F.hasCangjieGC() || CandidateCall.getCaller()->hasOptSize() ||
+    if (!CJPipeline || !F.hasCangjieGC() || !CandidateCall.getCaller()->hasCangjieGC() ||
+        CandidateCall.getCaller()->hasOptSize() ||
         CostBenefitAnalysisEnabled || ExceptionCredit >= 20 * InlineConstants::InstrCost)
       return;
     DiscountException = isColdException(BB);
