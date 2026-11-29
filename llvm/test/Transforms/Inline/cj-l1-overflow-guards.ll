@@ -1,5 +1,5 @@
-; RUN: opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=57 -S %s | FileCheck %s --check-prefix=IN
-; RUN: sed 's/i32 2000/i32 1/' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=57 -S | FileCheck %s --check-prefix=OUT
+; RUN: opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=32 -S %s | FileCheck %s --check-prefix=IN
+; RUN: sed 's/i32 2000/i32 1/' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=32 -S | FileCheck %s --check-prefix=OUT
 ; Unrolled checked arithmetic shares one exception block, like Record.<init>.
 ; The caller still executes each checked add after inlining.
 declare {i32, i1} @llvm.sadd.with.overflow.i32(i32, i32)
