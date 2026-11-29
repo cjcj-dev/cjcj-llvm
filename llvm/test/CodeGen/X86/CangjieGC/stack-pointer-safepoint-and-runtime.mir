@@ -114,6 +114,18 @@
     ret i64 0
   }
 
+  define i64 @unaligned_struct_alloca_load_no_fatal_error(i64* %p) gc "cangjie" {
+  entry:
+    %s = alloca { i64*, i64 }, align 8
+    ret i64 0
+  }
+
+  define i64 @multi_elem_alloca_second_ptr_survives_poll(i64* %p) gc "cangjie" {
+  entry:
+    %arr = alloca i64*, i64 2, align 8
+    ret i64 0
+  }
+
   attributes #0 = { "cj-runtime" }
   attributes #1 = { "gc-safepoint" }
   attributes #2 = { "gc-leaf-function" }
@@ -633,5 +645,54 @@ body:             |
     MOV64mr %stack.0, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.0)
     STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
     renamable $rax = MOV64rm %stack.0, 1, killed renamable $rsi, 0, $noreg :: (load unknown-size from %stack.0)
+    RET 0, $rax
+...
+---
+name:            unaligned_struct_alloca_load_no_fatal_error
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+stack:
+  - { id: 0, name: s, type: default, size: 16, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; A legal unaligned 8-byte load at [FI+1] on alloca { i64*, i64 } after a
+    ; safepoint must NOT abort compilation via Check(Offset == Imm); it returns
+    ; false from isPointerInStruct while the aligned pointer field [FI+0] stays
+    ; recorded in SPSlots.
+    ; CHECK-LABEL: name: unaligned_struct_alloca_load_no_fatal_error
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0.s, 0, csr_64_mostregs
+    MOV64mr %stack.0.s, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %ir.s)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rcx = MOV64rm %stack.0.s, 1, $noreg, 1, $noreg :: (load (s64) from %ir.s + 1, align 1)
+    renamable $rax = MOV64rm %stack.0.s, 1, $noreg, 0, $noreg :: (load (s64) from %ir.s)
+    renamable $rax = MOV64rm killed renamable $rax, 1, $noreg, 0, $noreg
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rcx, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            multi_elem_alloca_second_ptr_survives_poll
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+stack:
+  - { id: 0, name: arr, type: default, size: 16, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; Multi-element alloca (alloca i64*, i64 2): storing SP into the second
+    ; element [FI+8], polling, and reloading [FI+8] must preserve (%stack.0.arr, 8)
+    ; at the first STATEPOINT and propagate $rcx to the second STATEPOINT.
+    ; CHECK-LABEL: name: multi_elem_alloca_second_ptr_survives_poll
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0.arr, 8, csr_64_mostregs
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rcx, csr_64_mostregs
+    MOV64mr %stack.0.arr, 1, $noreg, 8, $noreg, killed renamable $rdi :: (store (s64) into %ir.arr + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rcx = MOV64rm %stack.0.arr, 1, $noreg, 8, $noreg :: (load (s64) from %ir.arr + 8)
+    STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    renamable $rax = MOV64rm killed renamable $rcx, 1, $noreg, 0, $noreg
     RET 0, $rax
 ...

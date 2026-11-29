@@ -1384,27 +1384,38 @@ private:
   bool isPointerInArray(ArrayType *AT, const int64_t Imm, int64_t CurPos = 0) {
     uint64_t Num = AT->getNumElements();
     Type *ElementType = AT->getElementType();
+    if (Imm < CurPos)
+      return false;
     if (ElementType->isPointerTy()) {
-      unsigned ArraySize = DL.getPointerSize() * Num;
-      Check(ArraySize + CurPos > Imm, "The Imm exceeds the array range.");
-      return true;
+      uint64_t PtrSize = DL.getPointerSize();
+      uint64_t ArraySize = PtrSize * Num;
+      if (PtrSize == 0 || static_cast<uint64_t>(Imm - CurPos) >= ArraySize)
+        return false;
+      return static_cast<uint64_t>(Imm - CurPos) % PtrSize == 0;
     } else if (StructType *EST = dyn_cast<StructType>(ElementType)) {
-      unsigned StructSize = DL.getStructLayout(EST)->getSizeInBytes();
-      unsigned ArraySize = StructSize * Num;
-      Check(ArraySize + CurPos > Imm, "The Imm exceeds the array range.");
-      int Offset = CurPos;
-      while (Offset + StructSize <= Imm) {
-        Offset += StructSize;
-      }
+      uint64_t StructSize = DL.getStructLayout(EST)->getSizeInBytes();
+      uint64_t ArraySize = StructSize * Num;
+      if (StructSize == 0 || static_cast<uint64_t>(Imm - CurPos) >= ArraySize)
+        return false;
+      int64_t Offset =
+          CurPos +
+          static_cast<int64_t>((static_cast<uint64_t>(Imm - CurPos) /
+                                StructSize) *
+                               StructSize);
       return isPointerInStruct(EST, Imm, Offset);
     } else if (ArrayType *EAT = dyn_cast<ArrayType>(ElementType)) {
-      unsigned ElementSize = DL.getTypeAllocSize(EAT).getFixedSize();
-      unsigned ArraySize = ElementSize * Num;
-      Check(ArraySize + CurPos > Imm, "The Imm exceeds the array range.");
-      int Offset = CurPos;
-      while (Offset + ElementSize <= Imm) {
-        Offset += ElementSize;
-      }
+      TypeSize ElemTS = DL.getTypeAllocSize(EAT);
+      if (ElemTS.isScalable())
+        return false;
+      uint64_t ElementSize = ElemTS.getFixedSize();
+      uint64_t ArraySize = ElementSize * Num;
+      if (ElementSize == 0 || static_cast<uint64_t>(Imm - CurPos) >= ArraySize)
+        return false;
+      int64_t Offset =
+          CurPos +
+          static_cast<int64_t>((static_cast<uint64_t>(Imm - CurPos) /
+                                ElementSize) *
+                               ElementSize);
       return isPointerInArray(EAT, Imm, Offset);
     }
     return false;
@@ -1414,23 +1425,25 @@ private:
   bool isPointerInStruct(StructType *ST, const int64_t Imm,
                          int64_t CurPos = 0) {
     const StructLayout *Layout = DL.getStructLayout(ST);
-    unsigned StructSize = Layout->getSizeInBytes();
-    Check(StructSize + CurPos > Imm, "The Imm exceeds the struct range.");
+    uint64_t StructSize = Layout->getSizeInBytes();
+    if (Imm < CurPos || static_cast<uint64_t>(Imm - CurPos) >= StructSize)
+      return false;
     unsigned Cur = 0;
     unsigned Next = Cur + 1;
     for (; Cur < ST->getNumElements(); Cur++, Next++) {
       if (Next < ST->getNumElements()) {
-        int NextOffset = Layout->getElementOffset(Next) + CurPos;
+        int64_t NextOffset =
+            static_cast<int64_t>(Layout->getElementOffset(Next)) + CurPos;
         if (NextOffset <= Imm) {
           continue;
         }
       }
 
-      int Offset = Layout->getElementOffset(Cur) + CurPos;
+      int64_t Offset =
+          static_cast<int64_t>(Layout->getElementOffset(Cur)) + CurPos;
       Type *ET = ST->getElementType(Cur);
       if (ET->isPointerTy()) {
-        Check(Offset == Imm, "Incorrect offset calculation");
-        return true;
+        return Offset == Imm;
       } else if (StructType *EST = dyn_cast<StructType>(ET)) {
         return isPointerInStruct(EST, Imm, Offset);
       } else if (ArrayType *EAT = dyn_cast<ArrayType>(ET)) {
@@ -1439,21 +1452,32 @@ private:
         return false;
       }
     }
-    Check(false, "Incorrect offset calculation");
     return false;
   }
 
   bool isPointerByLocalStack(const AllocaInst *AI, int ByteOffset) {
-    if (ByteOffset < 0 ||
-        static_cast<uint64_t>(ByteOffset) >=
-            DL.getTypeAllocSize(AI->getAllocatedType()).getFixedSize())
+    if (ByteOffset < 0)
       return false;
-    if (auto *ST = dyn_cast<StructType>(AI->getAllocatedType())) {
-      return isPointerInStruct(ST, ByteOffset);
-    } else if (auto *AT = dyn_cast<ArrayType>(AI->getAllocatedType())) {
-      return isPointerInArray(AT, ByteOffset);
-    } else if (AI->getAllocatedType()->isPointerTy()) {
-      return ByteOffset == 0;
+    Type *AllocTy = AI->getAllocatedType();
+    TypeSize AllocSize = DL.getTypeAllocSize(AllocTy);
+    if (AllocSize.isScalable())
+      return false;
+    uint64_t ElemSize = AllocSize.getFixedSize();
+    if (ElemSize == 0)
+      return false;
+    uint64_t UOff = static_cast<uint64_t>(ByteOffset);
+    if (const auto *ArrSize = dyn_cast<ConstantInt>(AI->getArraySize())) {
+      uint64_t Count = ArrSize->getZExtValue();
+      if (Count == 0 || UOff / ElemSize >= Count)
+        return false;
+    }
+    uint64_t ElemOff = UOff % ElemSize;
+    if (auto *ST = dyn_cast<StructType>(AllocTy)) {
+      return isPointerInStruct(ST, static_cast<int64_t>(ElemOff));
+    } else if (auto *AT = dyn_cast<ArrayType>(AllocTy)) {
+      return isPointerInArray(AT, static_cast<int64_t>(ElemOff));
+    } else if (AllocTy->isPointerTy()) {
+      return ElemOff == 0;
     }
     return false;
   }
