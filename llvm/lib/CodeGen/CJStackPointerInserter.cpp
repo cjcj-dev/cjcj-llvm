@@ -26,6 +26,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/Passes.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/IR/Instructions.h"
@@ -251,6 +252,21 @@ public:
     Check(false, "Incorrect target type");
     return -1;
   }
+
+  unsigned getCorrectedStackSlotBytes(const TargetInstrInfo *TII,
+                                      const MachineInstr &MI,
+                                      unsigned ReportedBytes) const {
+    if (Target.isAArch64()) {
+      // AArch64InstrInfo swaps Q (16B) and D (8B) widths in isStoreToStackSlot
+      // and isLoadFromStackSlot; normalize to true architectural widths here.
+      StringRef OpcName = TII->getName(MI.getOpcode());
+      if (OpcName == "STRQui" || OpcName == "LDRQui")
+        return 16;
+      if (OpcName == "STRDui" || OpcName == "LDRDui")
+        return 8;
+    }
+    return ReportedBytes;
+  }
 };
 
 /// Use data flow analysis to calculate the stack-pointer set on statepoint.
@@ -366,31 +382,17 @@ public:
       unsigned MemBytes = 0;
       Register ProducedSPReg;
       if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
+        MemBytes = getCorrectedStackSlotBytes(TII, MI, MemBytes);
         int Imm = getStoreStackOffset(MI);
         int StoreByteOff = Target.isX86() ? Imm : Imm * 8;
+        eraseOverlappingSlots(FI, StoreByteOff, MemBytes, Tmp);
         if (MemBytes == 8 && Tmp.contains(getSPData(getStoreReg(MI)))) {
           Tmp.insert(getSPData(FI, Imm, false));
-        } else {
-          eraseOverlappingSlots(FI, StoreByteOff, MemBytes, Tmp);
         }
-      } else if (Target.isX86() && MI.mayStore() && !MI.mayLoad() &&
-                 MI.getNumOperands() >= 6 && MI.getOperand(0).isFI() &&
-                 MI.getOperand(1).isImm() && MI.getOperand(2).isReg() &&
-                 MI.getOperand(2).getReg() == 0 && MI.getOperand(3).isImm() &&
-                 MI.getOperand(4).isReg() && MI.getOperand(4).getReg() == 0 &&
-                 MI.getOperand(5).isImm()) {
-        // Immediate store directly to a stack slot (e.g. MOV64mi32/MOV32mi)
-        // overwrites any previously tracked stack pointer in that slot.
-        int StoreFI = MI.getOperand(0).getIndex();
-        int StoreByteOff = MI.getOperand(3).getImm();
-        unsigned StoreBytes = 8;
-        if (MI.hasOneMemOperand()) {
-          uint64_t Size = (*MI.memoperands_begin())->getSize();
-          if (Size > 0 && Size <= 64)
-            StoreBytes = static_cast<unsigned>(Size);
-        }
-        eraseOverlappingSlots(StoreFI, StoreByteOff, StoreBytes, Tmp);
-      } else if (TII->isLoadFromStackSlot(MI, FI, MemBytes) && MemBytes == 8) {
+      } else if (MI.mayStore()) {
+        handleGeneralStackStore(MI, Tmp);
+      } else if (TII->isLoadFromStackSlot(MI, FI, MemBytes) &&
+                 getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
         int Imm = getLoadStackOffset(MI);
         if (Tmp.contains(getSPData(FI, Imm, false))) {
           Register DstReg = getLoadReg(MI);
@@ -417,15 +419,22 @@ public:
             }
           }
         }
-      } else if (MI.isCopy()) {
-        // $r12 = COPY renamable $rbx
-        MachineOperand &DstMO = MI.getOperand(0);
-        Register SrcReg = MI.getOperand(1).getReg();
-        if (SrcReg != 0 && Tmp.contains(getSPData(SrcReg))) {
+      } else if (Optional<DestSourcePair> Copy = TII->isCopyInstr(MI)) {
+        // $r12 = COPY renamable $rbx (and MOV64rr / AArch64 ORRXrs alias)
+        const MachineOperand &DstMO = *Copy->Destination;
+        const MachineOperand &SrcMO = *Copy->Source;
+        if (DstMO.isReg() && SrcMO.isReg() && !SrcMO.isUndef() &&
+            SrcMO.getReg() != 0 && Tmp.contains(getSPData(SrcMO.getReg()))) {
           if (!DstMO.isDead()) {
             ProducedSPReg = DstMO.getReg();
             Tmp.insert(getSPData(ProducedSPReg));
           }
+        }
+      } else if (isConditionalSelectSP(MI, Tmp, ProducedSPReg)) {
+        if (MI.getOperand(0).isDead()) {
+          ProducedSPReg = Register();
+        } else {
+          Tmp.insert(getSPData(ProducedSPReg));
         }
       }
 
@@ -509,6 +518,66 @@ private:
     }
   }
 
+  bool isConditionalSelectSP(MachineInstr &MI, SetVector<SPType *> &Tmp,
+                             Register &OutReg) {
+    if (MI.getNumOperands() < 3 || !MI.getOperand(0).isReg())
+      return false;
+    StringRef OpcName = TII->getName(MI.getOpcode());
+    if (Target.isX86()) {
+      if (OpcName == "CMOV64rr") {
+        // $dst = CMOV64rr $src1(tied-def 0), $src2, $cond, implicit $eflags
+        if (!MI.getOperand(1).isReg() || !MI.getOperand(2).isReg())
+          return false;
+        Register Src1 = MI.getOperand(1).getReg();
+        Register Src2 = MI.getOperand(2).getReg();
+        bool Src1IsSP = !MI.getOperand(1).isUndef() && Src1 != 0 &&
+                        Tmp.contains(getSPData(Src1));
+        bool Src2IsSP = !MI.getOperand(2).isUndef() && Src2 != 0 &&
+                        Tmp.contains(getSPData(Src2));
+        if (Src1IsSP || Src2IsSP) {
+          OutReg = MI.getOperand(0).getReg();
+          return true;
+        }
+      } else if (OpcName == "CMOV64rm" && MI.getNumOperands() >= 7) {
+        // $dst = CMOV64rm $src1(tied-def 0), base, scale, idx, disp, seg, cond
+        bool Src1IsSP = MI.getOperand(1).isReg() &&
+                        !MI.getOperand(1).isUndef() &&
+                        MI.getOperand(1).getReg() != 0 &&
+                        Tmp.contains(getSPData(MI.getOperand(1).getReg()));
+        bool MemIsSP = false;
+        if (MI.getOperand(2).isFI() && MI.getOperand(3).isImm() &&
+            MI.getOperand(3).getImm() == 1 && MI.getOperand(4).isReg() &&
+            MI.getOperand(4).getReg() == 0 && MI.getOperand(5).isImm() &&
+            MI.getOperand(6).isReg() && MI.getOperand(6).getReg() == 0) {
+          int FI = MI.getOperand(2).getIndex();
+          int Disp = MI.getOperand(5).getImm();
+          MemIsSP = Tmp.contains(getSPData(FI, Disp, false));
+        }
+        if (Src1IsSP || MemIsSP) {
+          OutReg = MI.getOperand(0).getReg();
+          return true;
+        }
+      }
+    } else if (Target.isAArch64()) {
+      if (OpcName == "CSELXr") {
+        // $dst = CSELXr $src1, $src2, $cond, implicit $nzcv
+        if (!MI.getOperand(1).isReg() || !MI.getOperand(2).isReg())
+          return false;
+        Register Src1 = MI.getOperand(1).getReg();
+        Register Src2 = MI.getOperand(2).getReg();
+        bool Src1IsSP = !MI.getOperand(1).isUndef() && Src1 != 0 &&
+                        Tmp.contains(getSPData(Src1));
+        bool Src2IsSP = !MI.getOperand(2).isUndef() && Src2 != 0 &&
+                        Tmp.contains(getSPData(Src2));
+        if (Src1IsSP || Src2IsSP) {
+          OutReg = MI.getOperand(0).getReg();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   void eraseOverlappingRegs(Register Reg, SetVector<SPType *> &Tmp,
                             Register PreserveReg = Register()) {
     Tmp.remove_if([&](SPType *SP) {
@@ -537,15 +606,229 @@ private:
     });
   }
 
+  void eraseAllSlotsInFI(int FI, SetVector<SPType *> &Tmp) {
+    Tmp.remove_if([&](SPType *SP) {
+      auto *SlotSP = dyn_cast<SlotSPType>(SP);
+      return SlotSP && SlotSP->getSlot().first == FI;
+    });
+  }
+
+  static unsigned inferX86StoreWidth(StringRef OpcName) {
+    if (OpcName.startswith("MOV8m") || OpcName.startswith("SET"))
+      return 1;
+    if (OpcName.startswith("MOV16m"))
+      return 2;
+    if (OpcName.startswith("MOV32m") || OpcName.startswith("MOVSSmr") ||
+        OpcName.startswith("VMOVSS"))
+      return 4;
+    if (OpcName.startswith("MOV64m") || OpcName.startswith("MOVSDmr") ||
+        OpcName.startswith("VMOVSD"))
+      return 8;
+    if (OpcName.startswith("MOVAPSmr") || OpcName.startswith("MOVUPSmr") ||
+        OpcName.startswith("MOVAPDmr") || OpcName.startswith("MOVUPDmr") ||
+        OpcName.startswith("MOVDQAmr") || OpcName.startswith("MOVDQUmr"))
+      return 16;
+    return 0;
+  }
+
+  // Handle any store instruction not already matched by isStoreToStackSlot
+  // (e.g. non-zero displacement [FI+4], immediate stores, AArch64 pair stores
+  // STPXi/STPWi, unscaled stores, or indexed stores touching a frame index).
+  void handleGeneralStackStore(MachineInstr &MI, SetVector<SPType *> &Tmp) {
+    SmallVector<int, 2> StoreFIs;
+    auto AddFI = [&](int FI) {
+      if (!llvm::is_contained(StoreFIs, FI))
+        StoreFIs.push_back(FI);
+    };
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isFI())
+        AddFI(MO.getIndex());
+    }
+    for (const MachineMemOperand *MMO : MI.memoperands()) {
+      if (!MMO->isStore())
+        continue;
+      if (const auto *FPSV =
+              dyn_cast_or_null<FixedStackPseudoSourceValue>(
+                  MMO->getPseudoValue())) {
+        AddFI(FPSV->getFrameIndex());
+      }
+    }
+    if (StoreFIs.empty())
+      return;
+
+    StringRef OpcName = TII->getName(MI.getOpcode());
+    for (int StoreFI : StoreFIs) {
+      // 1. Target-exact operand decoding for direct FI + constant offset stores.
+      if (Target.isX86()) {
+        bool MatchedAddr = false;
+        for (unsigned Idx = 0; Idx + 4 < MI.getNumOperands(); ++Idx) {
+          if (MI.getOperand(Idx).isFI() &&
+              MI.getOperand(Idx).getIndex() == StoreFI &&
+              MI.getOperand(Idx + 1).isImm() &&
+              MI.getOperand(Idx + 1).getImm() == 1 &&
+              MI.getOperand(Idx + 2).isReg() &&
+              MI.getOperand(Idx + 2).getReg() == 0 &&
+              MI.getOperand(Idx + 3).isImm() &&
+              MI.getOperand(Idx + 4).isReg() &&
+              MI.getOperand(Idx + 4).getReg() == 0) {
+            MatchedAddr = true;
+            int Disp = MI.getOperand(Idx + 3).getImm();
+            // Non-zero displacement 8-byte SP store (e.g. struct alloca field).
+            if (OpcName == "MOV64mr" && Idx + 5 < MI.getNumOperands() &&
+                MI.getOperand(Idx + 5).isReg() &&
+                !MI.getOperand(Idx + 5).isUndef() &&
+                Tmp.contains(getSPData(MI.getOperand(Idx + 5).getReg()))) {
+              eraseOverlappingSlots(StoreFI, Disp, 8, Tmp);
+              Tmp.insert(getSPData(StoreFI, Disp, false));
+              break;
+            }
+            unsigned StoreBytes = 0;
+            if (MI.hasOneMemOperand()) {
+              const MachineMemOperand *MMO = *MI.memoperands_begin();
+              uint64_t Size = MMO->getSize();
+              if (MMO->isStore() && Size > 0 && Size <= 64)
+                StoreBytes = static_cast<unsigned>(Size);
+            }
+            if (StoreBytes == 0)
+              StoreBytes = inferX86StoreWidth(OpcName);
+            if (StoreBytes > 0)
+              eraseOverlappingSlots(StoreFI, Disp, StoreBytes, Tmp);
+            else
+              eraseAllSlotsInFI(StoreFI, Tmp);
+            break;
+          }
+        }
+        if (MatchedAddr)
+          continue;
+      } else if (Target.isAArch64()) {
+        // Pair stores: STPXi/STPWi/STPDi/STPSi/STPQi/STNP* ($Rt1, $Rt2, FI, Imm)
+        if (MI.getNumOperands() >= 4 && MI.getOperand(2).isFI() &&
+            MI.getOperand(2).getIndex() == StoreFI && MI.getOperand(3).isImm()) {
+          int Imm = MI.getOperand(3).getImm();
+          unsigned Scale = 0, StoreBytes = 0;
+          if (OpcName == "STPXi" || OpcName == "STNPXi" ||
+              OpcName == "STPDi" || OpcName == "STNPDi") {
+            Scale = 8;
+            StoreBytes = 16;
+          } else if (OpcName == "STPWi" || OpcName == "STNPWi" ||
+                     OpcName == "STPSi" || OpcName == "STNPSi") {
+            Scale = 4;
+            StoreBytes = 8;
+          } else if (OpcName == "STPQi" || OpcName == "STNPQi") {
+            Scale = 16;
+            StoreBytes = 32;
+          }
+          if (StoreBytes > 0) {
+            eraseOverlappingSlots(StoreFI, Imm * static_cast<int>(Scale),
+                                  StoreBytes, Tmp);
+            if ((OpcName == "STPXi" || OpcName == "STNPXi") && Imm == 0 &&
+                MI.getOperand(0).isReg() && !MI.getOperand(0).isUndef() &&
+                Tmp.contains(getSPData(MI.getOperand(0).getReg()))) {
+              Tmp.insert(getSPData(StoreFI, 0, false));
+            }
+            continue;
+          }
+        }
+        // Single scaled/unscaled stores: STR*ui / STUR*i ($Rt, FI, Imm)
+        if (MI.getNumOperands() >= 3 && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == StoreFI && MI.getOperand(2).isImm()) {
+          int Imm = MI.getOperand(2).getImm();
+          unsigned Scale = 0, StoreBytes = 0;
+          if (OpcName == "STRXui" || OpcName == "STRDui") {
+            Scale = 8;
+            StoreBytes = 8;
+          } else if (OpcName == "STRWui" || OpcName == "STRSui") {
+            Scale = 4;
+            StoreBytes = 4;
+          } else if (OpcName == "STRQui") {
+            Scale = 16;
+            StoreBytes = 16;
+          } else if (OpcName == "STRHui") {
+            Scale = 2;
+            StoreBytes = 2;
+          } else if (OpcName == "STRBui") {
+            Scale = 1;
+            StoreBytes = 1;
+          } else if (OpcName == "STURXi" || OpcName == "STURDi") {
+            Scale = 1;
+            StoreBytes = 8;
+          } else if (OpcName == "STURWi" || OpcName == "STURSi") {
+            Scale = 1;
+            StoreBytes = 4;
+          } else if (OpcName == "STURQi") {
+            Scale = 1;
+            StoreBytes = 16;
+          } else if (OpcName == "STURHi") {
+            Scale = 1;
+            StoreBytes = 2;
+          } else if (OpcName == "STURBi") {
+            Scale = 1;
+            StoreBytes = 1;
+          }
+          if (StoreBytes > 0) {
+            eraseOverlappingSlots(StoreFI, Imm * static_cast<int>(Scale),
+                                  StoreBytes, Tmp);
+            if (OpcName == "STURXi" && Imm == 0 && MI.getOperand(0).isReg() &&
+                !MI.getOperand(0).isUndef() &&
+                Tmp.contains(getSPData(MI.getOperand(0).getReg()))) {
+              Tmp.insert(getSPData(StoreFI, 0, false));
+            }
+            continue;
+          }
+        }
+      }
+
+      // 2. Fallback to MachineMemOperand FixedStack offset/size when exact.
+      bool HandledByMMO = false;
+      if (MI.hasOneMemOperand()) {
+        const MachineMemOperand *MMO = *MI.memoperands_begin();
+        uint64_t Size = MMO->getSize();
+        if (MMO->isStore() && Size > 0 && Size <= 64) {
+          const auto *FPSV = dyn_cast_or_null<FixedStackPseudoSourceValue>(
+              MMO->getPseudoValue());
+          if (FPSV && FPSV->getFrameIndex() == StoreFI) {
+            eraseOverlappingSlots(StoreFI, static_cast<int>(MMO->getOffset()),
+                                  static_cast<unsigned>(Size), Tmp);
+            HandledByMMO = true;
+          }
+        }
+      }
+      // 3. Conservative fallback: unknown offset/width store touching StoreFI
+      //    clears all tracked slots in that FI without affecting other FIs.
+      if (!HandledByMMO)
+        eraseAllSlotsInFI(StoreFI, Tmp);
+    }
+  }
+
   void removeDeadReg(MachineInstr &MI, SetVector<SPType *> &Tmp,
                      Register ProducedSPReg = Register()) {
     const bool IsStatepoint = isStatepointOpcode(MI.getOpcode());
+    SmallSet<Register, 8> PreservedTiedDefs;
+    if (IsStatepoint) {
+      // Live tied defs on a STATEPOINT relocate an existing pointer register in
+      // place. Preserve them across both the RegMask and their own killed tied
+      // use operand so the pointer remains tracked at subsequent statepoints.
+      for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
+        const MachineOperand &MO = MI.getOperand(i);
+        if (MO.isReg() && MO.getReg() != 0 && MO.isDef() && MO.isTied() &&
+            !MO.isDead()) {
+          unsigned UseIdx = MI.findTiedOperandIdx(i);
+          const MachineOperand &UseMO = MI.getOperand(UseIdx);
+          if (UseMO.isReg() && UseMO.getReg() != 0 &&
+              Tmp.contains(getSPData(UseMO.getReg()))) {
+            PreservedTiedDefs.insert(MO.getReg());
+          }
+        }
+      }
+    }
+
     for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
       MachineOperand &MO = MI.getOperand(i);
       if (MO.isRegMask()) {
         Tmp.remove_if([&](SPType *SP) {
           auto *RegSP = dyn_cast<RegSPType>(SP);
-          return RegSP && MO.clobbersPhysReg(RegSP->getReg());
+          return RegSP && !PreservedTiedDefs.count(RegSP->getReg()) &&
+                 MO.clobbersPhysReg(RegSP->getReg());
         });
         continue;
       }
@@ -557,13 +840,12 @@ private:
       assert(Register::isPhysicalRegister(MOReg) &&
              "Cannot be a virtual register in Operand!");
       if (MO.isDef()) {
-        // Non-SP definitions overwrite the target register and any overlapping
-        // super/sub-register (e.g. $ecx clobbering $rcx). Tied defs on a
-        // STATEPOINT relocate an existing register value in place.
-        if (IsStatepoint && MO.isTied() && !MO.isDead())
+        if (PreservedTiedDefs.count(MOReg))
           continue;
         eraseOverlappingRegs(MOReg, Tmp, ProducedSPReg);
       } else if (MO.isKill()) {
+        if (PreservedTiedDefs.count(MOReg))
+          continue;
         eraseOverlappingRegs(MOReg, Tmp, ProducedSPReg);
       }
     }
@@ -613,7 +895,8 @@ public:
     for (auto &MI : *MBB) {
       int FI;
       unsigned MemBytes;
-      if (TII->isStoreToStackSlot(MI, FI, MemBytes) && MemBytes == 8) {
+      if (TII->isStoreToStackSlot(MI, FI, MemBytes) &&
+          getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
         if (MFI.getObjectAllocation(FI))
           continue;
 
@@ -645,7 +928,8 @@ public:
     int FI;
     unsigned MemBytes;
 
-    if (TII->isLoadFromStackSlot(MI, FI, MemBytes) && MemBytes == 8) {
+    if (TII->isLoadFromStackSlot(MI, FI, MemBytes) &&
+        getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
       int Imm = getLoadStackOffset(MI);
       const AllocaInst *AI = MFI.getObjectAllocation(FI);
       if (AI != nullptr) {
@@ -672,7 +956,8 @@ public:
       return;
     }
 
-    if (TII->isStoreToStackSlot(MI, FI, MemBytes) && MemBytes == 8) {
+    if (TII->isStoreToStackSlot(MI, FI, MemBytes) &&
+        getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
       int Imm = getStoreStackOffset(MI);
       const AllocaInst *AI = MFI.getObjectAllocation(FI);
       if (AI != nullptr) {
@@ -918,18 +1203,17 @@ void CJStackPointerInserter::getAnalysisUsage(AnalysisUsage &AU) const {
   MachineFunctionPass::getAnalysisUsage(AU);
 }
 
+// Only standard safepoint polls (ID 3 inline CJ_MCC_HandleSafepoint or ID 4
+// outlined CJ_Safepoint_Stub) emit SM.recordCJStackMap(..., /*RecordAllRef=*/true)
+// in X86MCInstLower/AArch64AsmPrinter and unwind through FrameType::SAFEPOINT
+// (RecordStubAllRegister). Non-standard calls carrying "gc-safepoint" with
+// other IDs fall through to RecordAllRefInReg=false (CSRegMap only), so keep
+// them under the callee-saved filter to stay strictly aligned with StackMaps.
 static bool isFullRegSaveSafepoint(MachineInstr &MI) {
   StatepointOpers SO(&MI);
   uint64_t ID = SO.getID();
-  if (ID == Cangjie::CJStatepointID::Safepoint ||
-      ID == Cangjie::CJStatepointID::SafepointStub)
-    return true;
-  if (const Function *CalledFunc = SO.getCalledFunction()) {
-    return CalledFunc->hasFnAttribute("gc-safepoint") ||
-           CalledFunc->isCangjieSafePoint() ||
-           CalledFunc->isCangjieSafepointStub();
-  }
-  return false;
+  return ID == Cangjie::CJStatepointID::Safepoint ||
+         ID == Cangjie::CJStatepointID::SafepointStub;
 }
 
 static bool isPreservedByStatepoint(const MachineInstr &MI, unsigned Reg) {
