@@ -162,6 +162,18 @@ define void @write_mixed(i1 %c, i8 addrspace(1)* %value, i8 addrspace(1)* addrsp
   ret void
 }
 
+; A class field read can itself produce the next field's owner. Its lowered
+; uncolor operation uses inttoptr; the original owner is still a managed ref.
+; CHECK-LABEL: define i8 addrspace(1)* @read_chain(
+; CHECK-NOT: @g_cjHeapRangeStart
+; CHECK: ret i8 addrspace(1)*
+define i8 addrspace(1)* @read_chain(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
+  %owner = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot), !cj.heap.slot !0
+  %field = bitcast i8 addrspace(1)* %owner to i8 addrspace(1)* addrspace(1)*
+  %r = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %owner, i8 addrspace(1)* addrspace(1)* %field), !cj.heap.slot !0
+  ret i8 addrspace(1)* %r
+}
+
 declare i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*)
 declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...)
 !0 = !{}

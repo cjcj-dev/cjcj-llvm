@@ -1194,7 +1194,7 @@ public:
 
   ~ReadBarrier() = default;
 
-  bool readFastPath(CallInst *ReadBarrier, Value *RefFieldPtr,
+  bool readFastPath(CallInst *ReadBarrier, Value *RefFieldPtr, bool HeapSlot,
                     uint64_t Order = 0) {
     setBarrier(ReadBarrier);
     IRBuilder<> Builder(ReadInst);
@@ -1211,7 +1211,7 @@ public:
     Value *InHeap = nullptr;
     if ((ReadBarrier->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
          ReadBarrier->getIntrinsicID() == Intrinsic::cj_gcread_weakref) &&
-        !isHeapFieldSlot(ReadInst, RefFieldPtr)) {
+        !HeapSlot) {
       // Value-type storage can be plain. Route it to the accessor before
       // entering the heap fast path, whose only predicate is the mask test.
       Value *PlaceI = Builder.CreatePtrToInt(RefFieldPtr, Builder.getInt64Ty(),
@@ -1357,7 +1357,7 @@ class WriteBarrier {
 public:
   explicit WriteBarrier(Function &F) : M(F.getParent()), C(F.getContext()) {}
 
-  bool storeFastPath(CallInst *CI) {
+  bool storeFastPath(CallInst *CI, bool HeapSlot) {
     IRBuilder<> B(CI);
     B.SetCurrentDebugLocation(CI->getDebugLoc());
     Value *Place = getPointerArg(CI);
@@ -1392,7 +1392,6 @@ public:
     Function *F = CI->getFunction();
     BasicBlock *Entry = CI->getParent();
     BasicBlock *Done = Entry->splitBasicBlock(CI, "storeDone");
-    const bool HeapSlot = isHeapFieldSlot(CI, Place);
     BasicBlock *Native = HeapSlot ? nullptr :
         BasicBlock::Create(C, "storeAccessor", F, Done);
     BasicBlock *Fast = BasicBlock::Create(C, "storeFast", F, Done);
@@ -1541,8 +1540,10 @@ class CJBarrierLowering : public FunctionPass {
   void splitFastPathAndSlowPath(CallBase *ReadInst, BasicBlock *SplitBB,
                                 Value *Condition, Instruction *PtrToInt,
                                 const DebugLoc &Loc);
-  bool writeBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers);
-  bool readBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers);
+  bool writeBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers,
+                            const SmallPtrSetImpl<CallInst *> &HeapSlots);
+  bool readBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers,
+                            const SmallPtrSetImpl<CallInst *> &HeapSlots);
   void doLowering(Function &F);
 
 public:
@@ -1584,8 +1585,9 @@ void CJBarrierLowering::getAnalysisUsage(AnalysisUsage &AU) const {
   FunctionPass::getAnalysisUsage(AU);
 }
 
-bool CJBarrierLowering::writeBarrierFastPath(Function &F,
-                                             SetVector<CallInst *> &Barriers) {
+bool CJBarrierLowering::writeBarrierFastPath(
+    Function &F, SetVector<CallInst *> &Barriers,
+    const SmallPtrSetImpl<CallInst *> &HeapSlots) {
   bool ReadsGCState = false;
   if (EnableTaggedPointer && !CangjieJIT) {
     WriteBarrier WB(F);
@@ -1600,7 +1602,7 @@ bool CJBarrierLowering::writeBarrierFastPath(Function &F,
           !CI->getMetadata(BarrierElidedMD))
         continue;
       ReadsGCState = true;
-      if (WB.storeFastPath(CI))
+      if (WB.storeFastPath(CI, HeapSlots.contains(CI)))
         Elided.push_back(CI);
     }
     for (CallInst *CI : Elided)
@@ -1647,8 +1649,9 @@ bool CJBarrierLowering::writeBarrierFastPath(Function &F,
 //   br label %loadFinish
 // loadFinish:
 //   %val = phi [%val1, gcNoMarked], [%val2, gcMarked]
-bool CJBarrierLowering::readBarrierFastPath(Function &F,
-                                            SetVector<CallInst *> &Barriers) {
+bool CJBarrierLowering::readBarrierFastPath(
+    Function &F, SetVector<CallInst *> &Barriers,
+    const SmallPtrSetImpl<CallInst *> &HeapSlots) {
   if (!EnableTaggedPointer || CangjieJIT)
     return false;
 
@@ -1665,14 +1668,14 @@ bool CJBarrierLowering::readBarrierFastPath(Function &F,
       Value *Slot = ID == Intrinsic::cj_gcread_weakref
           ? CI->getArgOperand(GCReadRef::FieldPtr) : getPointerArg(CI);
       ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
-      if (RB.readFastPath(CI, Slot))
+      if (RB.readFastPath(CI, Slot, HeapSlots.contains(CI)))
         Elided.push_back(CI);
       continue;
     }
     if (ID == Intrinsic::cj_atomic_load) {
       if (auto AO = dyn_cast<ConstantInt>(getAtomicOrder(CI))) {
         ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
-        if (RB.readFastPath(CI, CI->getArgOperand(AtomicLoad::Field),
+        if (RB.readFastPath(CI, CI->getArgOperand(AtomicLoad::Field), false,
                             AO->getZExtValue()))
           Elided.push_back(CI);
       }
@@ -1886,8 +1889,25 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
 
   // Store-good paint needs the load peel at every opt level, -O0 included
   // (zAddress.inline.hpp:609).
-  bool ReadsGCState = readBarrierFastPath(F, Barriers);
-  ReadsGCState |= writeBarrierFastPath(F, Barriers);
+  // Classify the incoming IR before lowering any producer. In particular a
+  // managed reference read becomes an inttoptr when its color is stripped;
+  // that implementation detail is not a fabricated pointer in the input.
+  SmallPtrSet<CallInst *, 16> HeapSlots;
+  if (EnableTaggedPointer && !CangjieJIT)
+    for (CallInst *CI : Barriers) {
+      unsigned ID = CI->getIntrinsicID();
+      if (ID != Intrinsic::cj_gcread_ref && ID != Intrinsic::cj_gcread_weakref &&
+          ID != Intrinsic::cj_gcwrite_ref)
+        continue;
+      Value *Slot = ID == Intrinsic::cj_gcread_weakref
+                        ? CI->getArgOperand(GCReadRef::FieldPtr)
+                        : getPointerArg(CI);
+      if (isHeapFieldSlot(CI, Slot))
+        HeapSlots.insert(CI);
+    }
+
+  bool ReadsGCState = readBarrierFastPath(F, Barriers, HeapSlots);
+  ReadsGCState |= writeBarrierFastPath(F, Barriers, HeapSlots);
   doLowering(F);
   if (ReadsGCState)
     modelGCStateAtCalls(F);
