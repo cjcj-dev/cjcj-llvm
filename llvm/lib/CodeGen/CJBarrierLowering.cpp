@@ -615,17 +615,83 @@ private:
 // ZBarrierSet::barrier_needed (zBarrierSet.cpp:230-244): the storage
 // contract, not the collection phase, determines whether a barrier is needed.
 // Preserve P01's proof for plain stack/value storage. A null owner alone is
-// not sufficient: an unknown AS1 slot must retain its runtime barrier.
+// not sufficient: an unknown or mixed AS1 slot must retain its runtime barrier,
+// even when arms merge in AS0 before casting back to AS1.
 static bool isPlainStorage(Value *Dst) {
-  auto *DstTy = dyn_cast<PointerType>(Dst->getType());
-  if (DstTy && DstTy->getAddressSpace() == 0)
-    return true;
+  SmallVector<Value *, 8> Worklist{Dst};
+  SmallPtrSet<Value *, 16> Seen;
+  bool SawPlainLeaf = false;
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    auto *PTy = dyn_cast<PointerType>(V->getType());
+    if (!PTy)
+      return false;
 
-  Value *Base = findMemoryBasePointer(Dst);
-  if (isa<AllocaInst>(Base))
-    return true;
-  auto *BaseTy = dyn_cast<PointerType>(Base->getType());
-  return BaseTy && BaseTy->getAddressSpace() == 0;
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      if (Phi->getNumIncomingValues() == 0)
+        return false;
+      append_range(Worklist, Phi->incoming_values());
+      continue;
+    }
+    if (auto *Sel = dyn_cast<SelectInst>(V)) {
+      Worklist.push_back(Sel->getTrueValue());
+      Worklist.push_back(Sel->getFalseValue());
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+      Worklist.push_back(GEP->getPointerOperand());
+      continue;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::ptrmask:
+      case Intrinsic::launder_invariant_group:
+      case Intrinsic::strip_invariant_group:
+        Worklist.push_back(II->getArgOperand(0));
+        continue;
+      default:
+        break;
+      }
+    }
+    if (auto *Op = dyn_cast<Operator>(V)) {
+      switch (Op->getOpcode()) {
+      case Instruction::Select: // Constant expression.
+        Worklist.push_back(Op->getOperand(1));
+        Worklist.push_back(Op->getOperand(2));
+        continue;
+      case Instruction::IntToPtr:
+        return false;
+      case Instruction::AddrSpaceCast: {
+        Value *Src = Op->getOperand(0);
+        auto *SrcTy = dyn_cast<PointerType>(Src->getType());
+        if (!SrcTy || SrcTy->getAddressSpace() == 1)
+          return false;
+        Worklist.push_back(Src);
+        continue;
+      }
+      case Instruction::BitCast:
+      case Instruction::Freeze:
+        Worklist.push_back(Op->getOperand(0));
+        continue;
+      default:
+        break;
+      }
+    }
+    if (isa<AllocaInst>(V)) {
+      SawPlainLeaf = true;
+      continue;
+    }
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V))
+      return false;
+    if (PTy->getAddressSpace() == 0) {
+      SawPlainLeaf = true;
+      continue;
+    }
+    return false;
+  }
+  return SawPlainLeaf;
 }
 
 static bool isPlainStorage(CallBase *CI) {

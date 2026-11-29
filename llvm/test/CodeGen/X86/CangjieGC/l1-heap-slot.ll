@@ -162,6 +162,90 @@ define void @write_mixed(i1 %c, i8 addrspace(1)* %value, i8 addrspace(1)* addrsp
   ret void
 }
 
+; Merging an AS1 heap slot and an AS0 stack slot in AS0 via phi, then casting
+; back to AS1 with null owner and unknown strength (0), must not degrade to a
+; plain store; it must keep the runtime accessor for heap-domain dispatch.
+; CHECK-LABEL: define void @write_mixed_as0_phi(
+; CHECK-NOT: store i8 addrspace(1)*
+; CHECK: call void @CJ_MCC_WriteRefField(
+; CHECK-NOT: store i8 addrspace(1)*
+; CHECK: ret void
+define void @write_mixed_as0_phi(i1 %c, i8 addrspace(1)* %value, i8 addrspace(1)* addrspace(1)* %heap) gc "cangjie" {
+entry:
+  %stack = alloca i8 addrspace(1)*
+  %heap.as0 = addrspacecast i8 addrspace(1)* addrspace(1)* %heap to i8 addrspace(1)**
+  br i1 %c, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %merged = phi i8 addrspace(1)** [ %heap.as0, %left ], [ %stack, %right ]
+  %slot = addrspacecast i8 addrspace(1)** %merged to i8 addrspace(1)* addrspace(1)*
+  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %slot, i32 0), !cj.heap.slot !0
+  call void @escape(i8 addrspace(1)** %stack)
+  ret void
+}
+
+; Same AS0 merge via select must also keep the runtime accessor.
+; CHECK-LABEL: define void @write_mixed_as0_select(
+; CHECK-NOT: store i8 addrspace(1)*
+; CHECK: call void @CJ_MCC_WriteRefField(
+; CHECK-NOT: store i8 addrspace(1)*
+; CHECK: ret void
+define void @write_mixed_as0_select(i1 %c, i8 addrspace(1)* %value, i8 addrspace(1)* addrspace(1)* %heap) gc "cangjie" {
+entry:
+  %stack = alloca i8 addrspace(1)*
+  %heap.as0 = addrspacecast i8 addrspace(1)* addrspace(1)* %heap to i8 addrspace(1)**
+  %merged = select i1 %c, i8 addrspace(1)** %heap.as0, i8 addrspace(1)** %stack
+  %slot = addrspacecast i8 addrspace(1)** %merged to i8 addrspace(1)* addrspace(1)*
+  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %slot, i32 0), !cj.heap.slot !0
+  call void @escape(i8 addrspace(1)** %stack)
+  ret void
+}
+
+; Control: pure stack AS0 phi (both arms from alloca) still lowers to a plain store.
+; CHECK-LABEL: define void @write_plain_stack_as0_phi(
+; CHECK-NOT: call void @CJ_MCC_WriteRefField
+; CHECK: store i8 addrspace(1)* %value
+; CHECK-NOT: call void @CJ_MCC_WriteRefField
+; CHECK: ret void
+define void @write_plain_stack_as0_phi(i1 %c, i8 addrspace(1)* %value) gc "cangjie" {
+entry:
+  %left.slot = alloca i8 addrspace(1)*
+  %right.slot = alloca i8 addrspace(1)*
+  br i1 %c, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %merged = phi i8 addrspace(1)** [ %left.slot, %left ], [ %right.slot, %right ]
+  %slot = addrspacecast i8 addrspace(1)** %merged to i8 addrspace(1)* addrspace(1)*
+  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %slot, i32 0)
+  call void @escape(i8 addrspace(1)** %left.slot)
+  call void @escape(i8 addrspace(1)** %right.slot)
+  ret void
+}
+
+; Control: pure stack AS0 select (both arms from alloca) still lowers to a plain store.
+; CHECK-LABEL: define void @write_plain_stack_as0_select(
+; CHECK-NOT: call void @CJ_MCC_WriteRefField
+; CHECK: store i8 addrspace(1)* %value
+; CHECK-NOT: call void @CJ_MCC_WriteRefField
+; CHECK: ret void
+define void @write_plain_stack_as0_select(i1 %c, i8 addrspace(1)* %value) gc "cangjie" {
+entry:
+  %left.slot = alloca i8 addrspace(1)*
+  %right.slot = alloca i8 addrspace(1)*
+  %merged = select i1 %c, i8 addrspace(1)** %left.slot, i8 addrspace(1)** %right.slot
+  %slot = addrspacecast i8 addrspace(1)** %merged to i8 addrspace(1)* addrspace(1)*
+  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %slot, i32 0)
+  call void @escape(i8 addrspace(1)** %left.slot)
+  call void @escape(i8 addrspace(1)** %right.slot)
+  ret void
+}
+
 ; A class field read can itself produce the next field's owner. Its lowered
 ; uncolor operation uses inttoptr; the original owner is still a managed ref.
 ; CHECK-LABEL: define i8 addrspace(1)* @read_chain(
@@ -174,6 +258,7 @@ define i8 addrspace(1)* @read_chain(i8 addrspace(1)* %base, i8 addrspace(1)* add
   ret i8 addrspace(1)* %r
 }
 
+declare void @escape(i8 addrspace(1)**)
 declare i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*)
 declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...)
 !0 = !{}
