@@ -1,4 +1,4 @@
-; RUN: llc --cangjie-pipeline -print-module-scope -print-after=cj-barrier-lowering -filter-print-funcs=epochs -o /dev/null %s 2> %t.dump
+; RUN: llc --cangjie-pipeline -print-module-scope -print-after=cj-barrier-lowering -filter-print-funcs=unwind_interval -o /dev/null %s 2> %t.dump
 ; RUN: sed '1d' %t.dump > %t.ll
 ; RUN: opt -passes='function(early-cse<memssa>,gvn,loop-mssa(licm)),verify' -S %t.ll -o %t.opt.ll
 ; RUN: FileCheck %s --check-prefix=IR < %t.opt.ll

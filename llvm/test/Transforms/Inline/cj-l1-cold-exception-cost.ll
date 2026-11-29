@@ -5,9 +5,15 @@
 ; RUN: sed '/^define i32 @caller/s/ gc "cangjie"//' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed '/^define i32 @get/s/ gc "cangjie"//' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed '/^  br i1/s/, !prof !0//' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=RARE
-; RUN: sed '/^  br i1/s/label %throw/label %forward/; /^throw:/i forward:\n  br label %throw' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
-; RUN: sed '/^  br i1/s/label %ok/label %other/; /^ok:/i other:\n  %hot = icmp eq i32 %v, 42\n  br i1 %hot, label %ok, label %throw, !prof !0' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
-; RUN: sed '/^  br i1/c\  switch i32 %v, label %ok [i32 0, label %throw], !prof !1' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=RARE
+; RUN: sed '/^  br i1/s/label %exception/label %forward/; /^exception:/i forward:\n  br label %exception' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^  br i1/s/label %ok/label %other/; /^ok:/i other:\n  %hot = icmp eq i32 %v, 42\n  br i1 %hot, label %ok, label %exception, !prof !0' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^  br i1/c\  switch i32 %v, label %ok [i32 0, label %exception], !prof !1' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -S | FileCheck %s --check-prefix=RARE
+; RUN: sed '/^  store volatile/p; s/i32 2000/i32 1/' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -inline-cost-full -pass-remarks-missed=inline -disable-output 2> %t.cost
+; RUN: sed '/^  store volatile/p' %s | opt -passes='cgscc(inline)' --cangjie-pipeline -inline-threshold=15 -inline-cost-full -pass-remarks-missed=inline -disable-output 2>> %t.cost
+; RUN: FileCheck %s --check-prefix=CAP < %t.cost
+; Forty chargeable stores saturate the per-inline credit of 20 * InstrCost.
+; CAP: 'get' not inlined into 'caller' {{.*}}(cost=[[#HOT:]], threshold=
+; CAP: 'get' not inlined into 'caller' {{.*}}(cost=[[#HOT-100]], threshold=
 ;
 ; Same callee and hot path in each arm. The no-return exception block must
 ; still be visited for legality, even when its contribution to cost is small.
@@ -18,10 +24,10 @@ declare void @rt$CreateOverflowException_msg.cold.test() cold noreturn
 define i32 @get(i32 %v) gc "cangjie" {
 entry:
   %invalid = icmp slt i32 %v, 0
-  br i1 %invalid, label %throw, label %ok, !prof !0
+  br i1 %invalid, label %exception, label %ok, !prof !0
 ok:
   ret i32 %v
-throw:
+exception:
   call void @observe()
   store volatile i32 0, i32* @where
   store volatile i32 1, i32* @where
