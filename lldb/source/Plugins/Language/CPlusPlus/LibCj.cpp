@@ -505,7 +505,7 @@ bool CjEnum2SyntheticFrontEnd::Update() {
     auto constructor = enum_type.GetFieldAtIndex(0, field_name, nullptr, nullptr, nullptr);
     llvm::APSInt enum_value;
     constructor.ForEachEnumerator(
-      [&enum_value, this](const CompilerType &integer_type, ConstString name, const llvm::APSInt &value) -> bool {
+      [&enum_value](const CompilerType &integer_type, ConstString name, const llvm::APSInt &value) -> bool {
         if (!name.GetStringRef().contains("N$_")) {
           enum_value = value;
         }

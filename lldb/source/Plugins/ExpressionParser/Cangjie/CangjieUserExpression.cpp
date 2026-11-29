@@ -23,9 +23,9 @@ CangjieUserExpression::CangjieUserExpression(
     ExecutionContextScope &exe_scope, llvm::StringRef expr,
     llvm::StringRef prefix, lldb::LanguageType language,
     ResultType desired_type, const EvaluateExpressionOptions &options,
-    ValueObject *ctx_obj)
+    ValueObject *)
     : LLVMUserExpression(exe_scope, expr, prefix, language, desired_type,
-                         options), m_ctx_obj(ctx_obj) {}
+                         options) {}
 
 CangjieUserExpression::~CangjieUserExpression() = default;
 
@@ -130,8 +130,6 @@ void CangjieUserExpression::ScanContext(ExecutionContext &exe_ctx, Status &err) 
 
   if (clang::CXXMethodDecl *method_decl =
           TypeSystemClang::DeclContextGetAsCXXMethodDecl(decl_context)) {
-    ClangASTMetadata *metadata =
-        TypeSystemClang::DeclContextGetMetaData(decl_context, method_decl);
     if (!this_variable) {
       // If the function is static.
       LLDB_LOGF(log, " in static method context");

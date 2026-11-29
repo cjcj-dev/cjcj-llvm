@@ -77,7 +77,6 @@ bool CangjieIRForTarget::ReplaceIRGlobals() {
     argument = &*iter;
   }
 
-  llvm::BasicBlock &entry_block(llvm_function->getEntryBlock());
   LLVMContext &context(m_module->getContext());
   llvm::IntegerType *offset_type(llvm::Type::getInt32Ty(context));
 

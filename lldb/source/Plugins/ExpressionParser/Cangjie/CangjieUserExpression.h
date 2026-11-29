@@ -70,7 +70,6 @@ private:
     lldb::ExpressionVariableSP m_variable;
   };
 
-  ValueObject *m_ctx_obj;
   /// Class name used for the expression.
   std::string m_class_name;
 

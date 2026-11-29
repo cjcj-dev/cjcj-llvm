@@ -28,6 +28,7 @@
 #include "lldb/Core/ValueObjectVariable.h"
 #include "lldb/Utility/LLDBLog.h"
 #include "lldb/Utility/Log.h"
+#include <cinttypes>
 #include <set>
 
 using namespace lldb_private;
@@ -44,7 +45,7 @@ static size_t GetVariableCallback(void *baton, const char *name,
 
 struct CJThreadLayoutOffsets {
     int offset_of_ScheduleManager_dot_allCJThreadList;
-    int offset_of_CJThread_dot_allCJThreadDulink;
+    lldb::addr_t offset_of_CJThread_dot_allCJThreadDulink;
     int offset_of_CJThread_dot_context;
     int offset_of_CJThread_dot_thread;
     int offset_of_CJThread_dot_state;
@@ -582,7 +583,8 @@ bool CJThread::BindCJThreadToOSThread(Process &process) {
   process.SetBindCJThread(std::dynamic_pointer_cast<CJThread>(shared_from_this()));
   Log *log = GetLog(LLDBLog::Step);
   if (log) {
-    LLDB_LOGF(log, "bind cjthread %lld to os thread %lld", GetCJThreadID(), GetHostThreadID());
+    LLDB_LOGF(log, "bind cjthread %" PRIu64 " to os thread %" PRIu64,
+              GetCJThreadID(), GetHostThreadID());
   }
   return true;
 }
@@ -605,7 +607,7 @@ bool CJThread::UnBindCJThreadToOSThread(Process &process) {
   process.SetBindCJThread(nullptr);
   Log *log = GetLog(LLDBLog::Step);
   if (log) {
-    LLDB_LOGF(log, "Unbind cjthread %lld", GetCJThreadID());
+    LLDB_LOGF(log, "Unbind cjthread %" PRIu64, GetCJThreadID());
   }
   return true;
 }
@@ -662,7 +664,8 @@ bool CJThread::WaitUntilCJThreadScheduled(Target &target, lldb::CJThreadSP selec
 
   Log *log = GetLog(LLDBLog::Step);
   if (log) {
-    LLDB_LOGF(log, "WaitUntilCJThreadScheduled for %lld", selected_thread->GetCJThreadID());
+    LLDB_LOGF(log, "WaitUntilCJThreadScheduled for %" PRIu64,
+              selected_thread->GetCJThreadID());
   }
 
   do {
@@ -699,8 +702,9 @@ bool CJThread::WaitUntilCJThreadScheduled(Target &target, lldb::CJThreadSP selec
       ThreadList &thlist = process_sp->GetThreadList();
       lldb::ThreadSP thread = thlist.FindThreadByID(cjthread->GetHostThreadID());
       if (!thread) {
-        error.SetErrorStringWithFormat("cjthread #%lld's host thread #%lld is vanished",
-          cjthread->GetID(), cjthread->GetHostThreadID());
+        error.SetErrorStringWithFormat(
+            "cjthread #%" PRIu64 "'s host thread #%" PRIu64 " is vanished",
+            cjthread->GetID(), cjthread->GetHostThreadID());
         return false;
       }
       thlist.SetSelectedThreadByID(thread->GetID());

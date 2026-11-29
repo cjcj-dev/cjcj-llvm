@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CjTypes.h"
+#include <cinttypes>
 #include <tuple>
 #include "lldb/DataFormatters/StringPrinter.h"
 #include "lldb/DataFormatters/FormattersHelpers.h"
@@ -459,7 +460,7 @@ public:
       // Get str Arr size
       int64_t strArrSize = (32 * (m_len + 2) / int64_t(29) + 1);
       std::vector<uint64_t> stringArr;
-      for (size_t i = 0; i < strArrSize; i++) {
+      for (int64_t i = 0; i < strArrSize; i++) {
         stringArr.emplace_back(0);
       }
       int64_t stringArrBound = CalculateStrArr(stringArr, m_big_intArr, m_intv, 1);
@@ -507,20 +508,18 @@ public:
         stringArr[j] <<= 32; // 32-bit
       }
       stringArr[0] += bigInt;
-      for (size_t j = 0; j < stringArrBound - 1; j++) {
+      for (int64_t j = 0; j < stringArrBound - 1; j++) {
           stringArr[j + 1] += stringArr[j] / anyBase;
           stringArr[j] %= anyBase;
       }
       int64_t rem = stringArr[stringArrBound - 1] / anyBase;
       stringArr[stringArrBound - 1] %= anyBase;
-      while (rem > 0) {
+      // bound starts at one and only grows as new digits are appended.
+      while (rem > 0 && static_cast<uint64_t>(stringArrBound) < stringArr.size()) {
           stringArr[stringArrBound] = rem;
           stringArrBound++;
           rem = stringArr[stringArrBound - 1] / anyBase;
           stringArr[stringArrBound - 1] %= anyBase;
-          if (stringArrBound >= stringArr.size()) {
-            break;
-          }
       }
       return stringArrBound;
     }
@@ -562,7 +561,10 @@ std::string lldb_private::formatters::GetBigIntvalue(ValueObject &value) {
   if (!array_len) {
     return "0";
   }
-  auto len = array_len->GetValueAsSigned(INT64_MAX);
+  auto len = array_len->GetValueAsSigned(-1);
+  if (len < 0) {
+    return "0";
+  }
   if (len == 0) {
     std::string result = std::to_string(value_int);
     if (value_negSign == 1) {
@@ -586,7 +588,7 @@ std::string lldb_private::formatters::GetBigIntvalue(ValueObject &value) {
   uint64_t element_size = 4; // UInt32's size is 4.
 
   std::vector<uint32_t> big_intArr;
-  for (size_t idx = 0; idx < len; idx++) {
+  for (int64_t idx = 0; idx < len; idx++) {
     addr_t addr = m_elements->GetAddressOf() + (m_start->GetValueAsUnsigned(0) + idx) * element_size;
     ValueObjectSP valobj_sp(
       ValueObject::CreateValueObjectFromAddress("tmp", addr, m_elements->GetExecutionContextRef(), element_type));
@@ -626,7 +628,7 @@ public:
       decimalStrArr = _bigInt + decimalStrArr;
       return decimalStrArr;
     }
-    if (_scale > INT32_MAX) {
+    if (_precision < 0) {
       return "";
     }
     std::string unscaleValStrArr = _bigInt;
@@ -649,20 +651,20 @@ public:
         decimalStrArr.insert(decimalPointIndex, 1, '.');
       }
     } else {
-      // decimalPointIndex less than 0, decimal point in the left of bigint value.
-      // when decimalPointIndex less than 0, it's range [-Int32.Max, 0], abs will nerver overflow.
-      std::string temp(unscaleValStrArr.size() + abs(decimalPointIndex) + 3, '0');
+      // With nonnegative precision and scale, this distance is at most INT32_MAX.
+      const size_t leadingZeros = static_cast<size_t>(-decimalPointIndex);
+      std::string temp(unscaleValStrArr.size() + leadingZeros + 3, '0');
       decimalStrArr = temp;
       if (unscaleValStrArr[0] == '-') {
         decimalStrArr[0] = '-';
         decimalStrArr[2] = '.'; // Index 2.
-        for (int64_t i = 1; i < unscaleValStrArr.size(); i++) {
-          decimalStrArr[abs(decimalPointIndex) + 3 + i] = unscaleValStrArr[i]; // Offset 3.
+        for (size_t i = 1; i < unscaleValStrArr.size(); i++) {
+          decimalStrArr[leadingZeros + 3 + i] = unscaleValStrArr[i]; // Offset 3.
         }
       } else {
         decimalStrArr[1] = '.';
-        for (int64_t i = 0; i < unscaleValStrArr.size(); i++) {
-          decimalStrArr[abs(decimalPointIndex) + 2 + i] = unscaleValStrArr[i]; // Offset 2.
+        for (size_t i = 0; i < unscaleValStrArr.size(); i++) {
+          decimalStrArr[leadingZeros + 2 + i] = unscaleValStrArr[i]; // Offset 2.
         }
       }
     }
@@ -780,7 +782,7 @@ public:
     return second % this->SECS_PER_MINUTE;
   }
 private:
-  static MONTH MonthOf(int64_t mon) {
+  static MONTH MonthOf(size_t mon) {
     std::vector<MONTH> months = {
         MONTH::Invaild, MONTH::January, MONTH::February, MONTH::March, MONTH::April, MONTH::May, MONTH::June,
         MONTH::July, MONTH::August, MONTH::September, MONTH::October, MONTH::November, MONTH::December
@@ -807,7 +809,7 @@ private:
             days -= 1;
         }
     }
-    int64_t idx = 0;
+    size_t idx = 0;
     int64_t day = 0;
     while (idx < DAYS_BEFORE.size()) {
         /* 1. In this case, the corresponding date is the 1st of the month idx + 1. */
@@ -900,16 +902,11 @@ bool lldb_private::formatters::DateTimeSummaryProvider(
     return false;
   }
   CangjieDateTime date = CangjieDateTime(secVal, 0);
-  if (date.Year() > 999 || date.Year() < -999) { // 999, -999 year
-    stream.Printf("%d-%02d-%02dT%02d:%02d:%02dZ", date.Year(),
-                  date.Month(), date.DayOfMonth(), date.Hour(), date.Minute(), date.Second());
-  } else if (date.Year() < 0) {
-    stream.Printf("%05d-%02d-%02dT%02d:%02d:%02dZ", date.Year(),
-                  date.Month(), date.DayOfMonth(), date.Hour(), date.Minute(), date.Second());
-  } else {
-    stream.Printf("%04d-%02d-%02dT%02d:%02d:%02dZ", date.Year(),
-                  date.Month(), date.DayOfMonth(), date.Hour(), date.Minute(), date.Second());
-  }
+  const int64_t year = date.Year();
+  stream.Printf("%0*" PRId64 "-%02d-%02" PRId64 "T%02" PRId64 ":%02" PRId64
+                ":%02" PRId64 "Z",
+                year < 0 ? 5 : 4, year, static_cast<int>(date.Month()),
+                date.DayOfMonth(), date.Hour(), date.Minute(), date.Second());
   return true;
 }
 
