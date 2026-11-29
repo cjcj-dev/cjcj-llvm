@@ -7,9 +7,9 @@
 define i8 addrspace(1)* @roundtrip(i8 addrspace(1)* %value,
     i8 addrspace(1)* %base, i8 addrspace(1)* %slot.raw) gc "cangjie" {
 ; CHECK-LABEL: define i8 addrspace(1)* @roundtrip(
-; CHECK: %cj.store.new.bits = call i64 asm
+; CHECK: %cj.store.new.bits = ptrtoint
 ; CHECK: %cj.store.colored = or i64
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NEXT: [[LOADED:%.*]] = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %slot, {{.*}}!cj.colored.value
 ; CHECK-NEXT: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* [[LOADED]] to i64
 ; CHECK-NEXT: %cj.load.shift = load i64, i64* @g_cjLoadShift

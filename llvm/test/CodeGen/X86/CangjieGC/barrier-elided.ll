@@ -13,14 +13,14 @@ define void @elided_store(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK-NOT: g_cjStoreBadMaskOffset
 ; CHECK-NOT: cj.storebadmask
 ; CHECK-NOT: CJ_MCC_
-; CHECK: %cj.store.new.bits = call i64 asm
-; CHECK: load i64, i64* @g_cjLoadShift
-; CHECK: call i8* asm sideeffect "movq ${1:c}(%r15), $0", "=r,i,~{memory}"(i64 96)
+; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
 ; CHECK: %cj.storegoodmask = load i64
+; CHECK: %cj.store.new.bits = ptrtoint
+; CHECK: load i64, i64* @g_cjLoadShift
 ; CHECK: shl i64 %cj.store.new.bits, %cj.store.shift
 ; CHECK: %cj.store.colored = or i64 {{.*}}, %cj.storegoodmask
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NEXT: ret void
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1), !cj.barrier.elided !0
   ret void
@@ -33,14 +33,14 @@ define void @elided_unknown_store(i8 addrspace(1)* %value, i8 addrspace(1)* %bas
 ; CHECK-NOT: g_cjStoreBadMaskOffset
 ; CHECK-NOT: cj.storebadmask
 ; CHECK-NOT: CJ_MCC_
-; CHECK: %cj.store.new.bits = call i64 asm
-; CHECK: load i64, i64* @g_cjLoadShift
-; CHECK: call i8* asm sideeffect "movq ${1:c}(%r15), $0", "=r,i,~{memory}"(i64 96)
+; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
 ; CHECK: %cj.storegoodmask = load i64
+; CHECK: %cj.store.new.bits = ptrtoint
+; CHECK: load i64, i64* @g_cjLoadShift
 ; CHECK: shl i64 %cj.store.new.bits, %cj.store.shift
 ; CHECK: %cj.store.colored = or i64 {{.*}}, %cj.storegoodmask
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NEXT: ret void
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 0), !cj.barrier.elided !0
   ret void
@@ -50,15 +50,15 @@ define void @ordinary_store(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
                           i8 addrspace(1)* %slot.address) gc "cangjie" {
   %slot = bitcast i8 addrspace(1)* %slot.address to i8 addrspace(1)* addrspace(1)*
 ; CHECK-LABEL: define void @ordinary_store(
-; CHECK: call i8* asm sideeffect "movq ${1:c}(%r15), $0", "=r,i,~{memory}"(i64 96)
+; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
 ; CHECK: %cj.storebadmask = load i64
 ; CHECK: load i64, i64* @g_cjStoreBarrierBufferCurrentOffset
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField(
-; CHECK: call i8* asm sideeffect "movq ${1:c}(%r15), $0", "=r,i,~{memory}"(i64 96)
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
+; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
+; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: %cj.storegoodmask = load i64
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1)
   ret void
 }
@@ -70,10 +70,10 @@ define void @elided_null(i8 addrspace(1)* %base, i8 addrspace(1)* %slot.address)
 ; CHECK-NOT: cj.storebadmask
 ; CHECK-NOT: cj.store.new.bits
 ; CHECK-NOT: g_cjLoadShift
-; CHECK: call i8* asm sideeffect "movq ${1:c}(%r15), $0", "=r,i,~{memory}"(i64 96)
+; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
 ; CHECK: %cj.storegoodmask = load i64
-; CHECK: store volatile i64 %cj.storegoodmask
+; CHECK: store atomic i64 %cj.storegoodmask
 ; CHECK-NEXT: ret void
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* null, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1), !cj.barrier.elided !0
   ret void
@@ -96,7 +96,7 @@ define i8 addrspace(1)* @elided_load(i8 addrspace(1)* %base, i8 addrspace(1)* %s
 define i8 addrspace(1)* @ordinary_load(i8 addrspace(1)* %base, i8 addrspace(1)* %slot.address) gc "cangjie" {
   %slot = bitcast i8 addrspace(1)* %slot.address to i8 addrspace(1)* addrspace(1)*
 ; CHECK-LABEL: define i8 addrspace(1)* @ordinary_load(
-; CHECK: call i8* asm sideeffect "movq ${1:c}(%r15), $0", "=r,i,~{memory}"(i64 96)
+; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 8
 ; CHECK: %cj.loadbadmask = load i64
 ; CHECK: call i8 addrspace(1)* @CJ_MCC_LoadBarrierOnOopFieldPreloaded(

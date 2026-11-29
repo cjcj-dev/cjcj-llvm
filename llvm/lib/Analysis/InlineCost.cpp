@@ -559,6 +559,66 @@ int64_t getExpectedNumberOfCompare(int NumCaseCluster) {
   return 3 * static_cast<int64_t>(NumCaseCluster) / 2 - 1;
 }
 
+// Recognize a terminal language exception, including the older frontend's
+// unprofiled bounds checks. Explicit profile evidence takes precedence.
+static bool isCJColdExceptionBlock(const BasicBlock &BB) {
+  if (!isa<UnreachableInst>(BB.getTerminator()) || pred_empty(&BB))
+    return false;
+  auto *Raise = dyn_cast_or_null<CallBase>(
+      BB.getTerminator()->getPrevNonDebugInstruction());
+  if (!Raise || !Raise->getCalledFunction())
+    return false;
+  StringRef Name = Raise->getCalledFunction()->getName();
+  if (Name == "CJ_MCC_ThrowException" && Raise->arg_size() == 1 &&
+      Raise->getArgOperand(0)->getType()->isPointerTy()) {
+    auto *Ctor = dyn_cast<CallBase>(Raise->getArgOperand(0)->stripPointerCasts());
+    if (!Ctor || !Ctor->getCalledFunction())
+      return false;
+    Name = Ctor->getCalledFunction()->getName();
+    if (!Name.startswith("_CNat25IndexOutOfBoundsException6<init>H") &&
+        !Name.startswith("_CNat17OverflowException6<init>H"))
+      return false;
+  } else if (!Name.startswith("rt$CreateOverflowException_msg.cold.") &&
+             !Name.startswith("rt$CreateIndexOutOfBoundsException_msg.cold.")) {
+    return false;
+  }
+
+  SmallPtrSet<const BasicBlock *, 4> Seen;
+  for (const BasicBlock *Pred : predecessors(&BB)) {
+    if (!Seen.insert(Pred).second)
+      continue; // Multiple switch cases may target the same block.
+    const Instruction *Term = Pred->getTerminator();
+    if (auto *Br = dyn_cast<BranchInst>(Term)) {
+      if (!Br->isConditional() || Br->getSuccessor(0) == Br->getSuccessor(1))
+        return false;
+    } else if (!isa<SwitchInst>(Term)) {
+      return false;
+    }
+
+    const MDNode *Weights = Term->getMetadata(LLVMContext::MD_prof);
+    unsigned N = Term->getNumSuccessors();
+    if (Weights && (Weights->getNumOperands() != N + 1 ||
+                    Weights->getOperand(0) != MDString::get(BB.getContext(),
+                                                          "branch_weights")))
+      return false;
+    uint64_t Into = 0, Other = 0;
+    for (unsigned I = 0; I != N; ++I) {
+      uint64_t W = 1;
+      if (Weights) {
+        auto *Count = mdconst::dyn_extract_or_null<ConstantInt>(
+            Weights->getOperand(I + 1));
+        if (!Count || !Count->getType()->isIntegerTy(32))
+          return false;
+        W = Count->getZExtValue();
+      }
+      (Term->getSuccessor(I) == &BB ? Into : Other) += W;
+    }
+    if (!Other || (Weights && Into > Other / 2000))
+      return false;
+  }
+  return true;
+}
+
 /// FIXME: if it is necessary to derive from InlineCostCallAnalyzer, note
 /// the FIXME in onLoweredCall, when instantiating an InlineCostCallAnalyzer
 class InlineCostCallAnalyzer final : public CallAnalyzer {
@@ -602,6 +662,19 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   // the end of analyzing each basic block, "Cost - CostAtBBStart" represents
   // the size of that basic block.
   int CostAtBBStart = 0;
+  bool DiscountException = false;
+  unsigned ExceptionInstructions = 0;
+  int ExceptionCredit = 0;
+  bool AtRareOverflowGuard = false;
+  const BranchInst *RareOverflowGuard = nullptr;
+  DenseMap<const BasicBlock *, bool> ColdExceptionBlocks;
+
+  bool isColdException(const BasicBlock *BB) {
+    auto It = ColdExceptionBlocks.try_emplace(BB, false);
+    if (It.second)
+      It.first->second = isCJColdExceptionBlock(*BB);
+    return It.first->second;
+  }
 
   // The static size of live but cold basic blocks.  This is "static" in the
   // sense that it's not weighted by profile counts at all.
@@ -748,7 +821,17 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
     addCost(SwitchCost, static_cast<int64_t>(CostUpperBound));
   }
   void onMissedSimplification() override {
-    addCost(InlineConstants::InstrCost);
+    // Charge one instruction in four, up to a credit of 20 instructions per
+    // inline. Large handlers still pay for their footprint and all calls
+    // still pass through the legality visitor.
+    int Credit = 0;
+    if (DiscountException && ++ExceptionInstructions % 4 != 0)
+      Credit = InlineConstants::InstrCost;
+    else if (AtRareOverflowGuard)
+      Credit = InlineConstants::InstrCost / 2;
+    Credit = std::min(Credit, 20 * InlineConstants::InstrCost - ExceptionCredit);
+    ExceptionCredit += Credit;
+    addCost(InlineConstants::InstrCost - Credit);
   }
 
   void onInitializeSROAArg(AllocaInst *Arg) override {
@@ -765,7 +848,29 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
     SROACostSavings += InlineConstants::InstrCost;
   }
 
-  void onBlockStart(const BasicBlock *BB) override { CostAtBBStart = Cost; }
+  void onBlockStart(const BasicBlock *BB) override {
+    CostAtBBStart = Cost;
+    ExceptionInstructions = 0;
+    DiscountException = false;
+    RareOverflowGuard = nullptr;
+    if (!CJPipeline || !F.hasCangjieGC() || !CandidateCall.getCaller()->hasCangjieGC() ||
+        CandidateCall.getCaller()->hasOptSize() ||
+        CostBenefitAnalysisEnabled || ExceptionCredit >= 20 * InlineConstants::InstrCost)
+      return;
+    DiscountException = isColdException(BB);
+
+    // Unrolling may leave many add/jo pairs sharing a single throw block.
+    // The arithmetic and payload stores keep their ordinary cost. Discount
+    // only the predicted-not-taken transfer to the rare language exception.
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Br || !Br->isConditional() || !Br->getMetadata(LLVMContext::MD_prof))
+      return;
+    auto *Flag = dyn_cast<ExtractValueInst>(Br->getCondition());
+    if (Flag && Flag->getNumIndices() == 1 && *Flag->idx_begin() == 1 &&
+        isa<WithOverflowInst>(Flag->getAggregateOperand()) &&
+        isColdException(Br->getSuccessor(0)))
+      RareOverflowGuard = Br;
+  }
 
   void onBlockAnalyzed(const BasicBlock *BB) override {
     if (CostBenefitAnalysisEnabled) {
@@ -793,6 +898,7 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   }
 
   void onInstructionAnalysisStart(const Instruction *I) override {
+    AtRareOverflowGuard = I == RareOverflowGuard;
     // This function is called to store the initial cost of inlining before
     // the given instruction was assessed.
     if (!PrintInstructionComments)

@@ -7,7 +7,7 @@ define void @strong(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
                     i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
 ; CHECK-LABEL: define void @strong(
 ; CHECK: storeFast:
-; CHECK: call i8* asm sideeffect "movq ${1:c}(%r15), $0", "=r,i,~{memory}"(i64 96)
+; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: [[MASKADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 32
 ; CHECK: [[MASKPTR:%.*]] = bitcast i8* [[MASKADDR]] to i64*
 ; CHECK: %cj.storebadmask = load i64, i64* [[MASKPTR]]
@@ -31,11 +31,12 @@ define void @strong(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK: br label %storeFinish
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField(
+; CHECK: call i8* asm
 ; CHECK-NEXT: br label %storeFinish
 ; CHECK: storeFinish:
-; CHECK: %cj.store.new.bits = call i64 asm "movq $1, $0", "=&r,r"(i8 addrspace(1)* %value)
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
+; CHECK: %cj.store.new.bits = ptrtoint i8 addrspace(1)* %value to i64
+; CHECK: store atomic i64 %cj.store.colored
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1)
   ret void
 }
@@ -47,9 +48,10 @@ define void @weak(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK-NEXT: br label %storeSlow
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapFieldNoKeepAlive(
+; CHECK: call i8* asm
 ; CHECK-NEXT: br label %storeFinish
 ; CHECK: storeFinish:
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 2)
   ret void
 }

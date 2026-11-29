@@ -15,7 +15,7 @@
 ; The store side is colour-tested and painted unconditionally too.
 ; CHECK-LABEL: define void @write_ref(
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
+; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 
 ; ELF: Symbol table
 ; ELF-NOT: g_cjLoadBadMaskOffset

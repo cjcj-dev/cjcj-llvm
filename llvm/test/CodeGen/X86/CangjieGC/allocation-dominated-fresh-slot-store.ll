@@ -20,9 +20,9 @@ target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; CHECK-LABEL: define void @object_noninbounds(
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK-NOT: CJ_MCC_StoreBarrierOnHeapField
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NOT: cj.store.prev.low
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK: ret void
 define void @object_noninbounds(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
@@ -41,7 +41,7 @@ entry:
 ; CHECK-LABEL: define void @object_past_end(
 ; CHECK: cj.store.prev.low
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 define void @object_past_end(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64)* @CJ_MCC_NewObject, i32 2, i32 0, i8* %type, i64 16)
@@ -102,7 +102,7 @@ entry:
 ; CHECK-LABEL: define void @array_alias_inbounds(
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK-NOT: CJ_MCC_StoreBarrierOnHeapField
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK: ret void
 define void @array_alias_inbounds(i8 addrspace(1)* %value) gc "cangjie" {
 entry:
@@ -119,9 +119,9 @@ entry:
 ; CHECK-LABEL: define void @array_alias_noninbounds(
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK-NOT: CJ_MCC_StoreBarrierOnHeapField
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NOT: cj.store.prev.low
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK: ret void
 define void @array_alias_noninbounds(i8 addrspace(1)* %value) gc "cangjie" {
 entry:

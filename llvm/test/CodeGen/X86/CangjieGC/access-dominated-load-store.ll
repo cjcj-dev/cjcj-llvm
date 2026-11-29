@@ -18,7 +18,7 @@ entry:
 ; CHECK: store volatile i64 %word, i64* %alias
 ; CHECK: cj.store.prev.low
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
-; CHECK: store volatile i64 %cj.store.colored{{[0-9]*}}
+; CHECK: store atomic i64 %cj.store.colored{{[0-9]*}}
 ; CHECK: ret i8 addrspace(1)* %value
   store volatile i64 %word, i64* %alias
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %heap, i8 addrspace(1)* addrspace(1)* %slot, i32 1)

@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "CJGCState.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/CangjieRuntimeLayout.h"
@@ -118,15 +119,55 @@ static Value *threadGCField(IRBuilder<> &B, Value *Base, uint64_t Offset,
   return B.CreateBitCast(Address, FieldTy->getPointerTo());
 }
 
-static Value *loadThreadGCData(IRBuilder<> &B, Module *M) {
+static void modelGCStateAtCalls(Function &F) {
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : make_early_inc_range(BB)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->isInlineAsm() || CB->getIntrinsicID() ||
+          CB->hasFnAttr("gc-leaf-function") ||
+          CB->getOperandBundle(CJGCStateBundle))
+        continue;
+      // The declaration describes ordinary program memory. Even a readnone
+      // callee can switch carriers. The bundle models the additional effect
+      // at this call site, on normal and exceptional return alike.
+      auto *New = CallBase::Create(
+          CB, OperandBundleDef(CJGCStateBundle, ArrayRef<Value *>()), CB);
+      for (auto A : {Attribute::ReadNone, Attribute::ReadOnly,
+                     Attribute::WriteOnly, Attribute::ArgMemOnly,
+                     Attribute::InaccessibleMemOnly,
+                     Attribute::InaccessibleMemOrArgMemOnly,
+                     Attribute::Speculatable})
+        New->removeFnAttr(A);
+      New->copyMetadata(*CB);
+      New->takeName(CB);
+      CB->replaceAllUsesWith(New);
+      CB->eraseFromParent();
+    }
+  }
+}
+
+static Value *loadThreadGCData(IRBuilder<> &B, Module *M, Value *Slot) {
   const Triple TT(M->getTargetTriple());
-  FunctionType *Ty = FunctionType::get(B.getInt8PtrTy(), {B.getInt64Ty()}, false);
-  // Read the carrier slot directly from the reserved thread register. A plain
-  // register-copy asm followed by an IR load would materialize an extra move.
+  // The carrier register can change at a managed call. Describe the hidden
+  // TLS read to IR AA (readonly, *not* readnone or argmemonly). At ISel an
+  // indirect memory input also gives INLINEASM a chain and the mayLoad flag:
+  // a call-site attribute alone does not describe memory to the scheduler.
+  // Use the already-addressable barrier slot as a conservative memory input.
+  Type *Byte = B.getInt8Ty();
+  Value *Address = B.CreateBitCast(
+      Slot, Byte->getPointerTo(Slot->getType()->getPointerAddressSpace()));
+  FunctionType *Ty = FunctionType::get(
+      B.getInt8PtrTy(), {B.getInt64Ty(), Address->getType()}, false);
   const char *Asm = TT.isX86() ? "movq ${1:c}(%r15), $0"
                               : "ldr $0, [x28, $1]";
-  return B.CreateCall(InlineAsm::get(Ty, Asm, "=r,i,~{memory}", true),
-                      {B.getInt64(ThreadGCDataABI::GCDataPointer)}, "cj.gcdata");
+  auto *Read = B.CreateCall(InlineAsm::get(Ty, Asm, "=r,i,*m", false),
+                            {B.getInt64(ThreadGCDataABI::GCDataPointer), Address},
+                            "cj.gcdata");
+  Read->addParamAttr(1, Attribute::get(B.getContext(), Attribute::ElementType, Byte));
+  Read->setOnlyReadsMemory();
+  Read->setDoesNotThrow();
+  Read->addFnAttr(Attribute::WillReturn);
+  return Read;
 }
 
 static Value *loadThreadMask(IRBuilder<> &B, Value *Data,
@@ -574,20 +615,86 @@ private:
 // ZBarrierSet::barrier_needed (zBarrierSet.cpp:230-244): the storage
 // contract, not the collection phase, determines whether a barrier is needed.
 // Preserve P01's proof for plain stack/value storage. A null owner alone is
-// not sufficient: an unknown AS1 slot must retain its runtime barrier.
-static bool hasProvenNonHeapDestination(Value *Dst) {
-  auto *DstTy = dyn_cast<PointerType>(Dst->getType());
-  if (DstTy && DstTy->getAddressSpace() == 0)
-    return true;
+// not sufficient: an unknown or mixed AS1 slot must retain its runtime barrier,
+// even when arms merge in AS0 before casting back to AS1.
+static bool isPlainStorage(Value *Dst) {
+  SmallVector<Value *, 8> Worklist{Dst};
+  SmallPtrSet<Value *, 16> Seen;
+  bool SawPlainLeaf = false;
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    auto *PTy = dyn_cast<PointerType>(V->getType());
+    if (!PTy)
+      return false;
 
-  Value *Base = findMemoryBasePointer(Dst);
-  if (isa<AllocaInst>(Base))
-    return true;
-  auto *BaseTy = dyn_cast<PointerType>(Base->getType());
-  return BaseTy && BaseTy->getAddressSpace() == 0;
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      if (Phi->getNumIncomingValues() == 0)
+        return false;
+      append_range(Worklist, Phi->incoming_values());
+      continue;
+    }
+    if (auto *Sel = dyn_cast<SelectInst>(V)) {
+      Worklist.push_back(Sel->getTrueValue());
+      Worklist.push_back(Sel->getFalseValue());
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+      Worklist.push_back(GEP->getPointerOperand());
+      continue;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::ptrmask:
+      case Intrinsic::launder_invariant_group:
+      case Intrinsic::strip_invariant_group:
+        Worklist.push_back(II->getArgOperand(0));
+        continue;
+      default:
+        break;
+      }
+    }
+    if (auto *Op = dyn_cast<Operator>(V)) {
+      switch (Op->getOpcode()) {
+      case Instruction::Select: // Constant expression.
+        Worklist.push_back(Op->getOperand(1));
+        Worklist.push_back(Op->getOperand(2));
+        continue;
+      case Instruction::IntToPtr:
+        return false;
+      case Instruction::AddrSpaceCast: {
+        Value *Src = Op->getOperand(0);
+        auto *SrcTy = dyn_cast<PointerType>(Src->getType());
+        if (!SrcTy || SrcTy->getAddressSpace() == 1)
+          return false;
+        Worklist.push_back(Src);
+        continue;
+      }
+      case Instruction::BitCast:
+      case Instruction::Freeze:
+        Worklist.push_back(Op->getOperand(0));
+        continue;
+      default:
+        break;
+      }
+    }
+    if (isa<AllocaInst>(V)) {
+      SawPlainLeaf = true;
+      continue;
+    }
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V))
+      return false;
+    if (PTy->getAddressSpace() == 0) {
+      SawPlainLeaf = true;
+      continue;
+    }
+    return false;
+  }
+  return SawPlainLeaf;
 }
 
-static bool hasProvenNonHeapDestination(CallBase *CI) {
+static bool isPlainStorage(CallBase *CI) {
   Value *Dst = nullptr;
   switch (CI->getIntrinsicID()) {
   case Intrinsic::cj_gcwrite_ref:
@@ -600,7 +707,7 @@ static bool hasProvenNonHeapDestination(CallBase *CI) {
     return false;
   }
 
-  return hasProvenNonHeapDestination(Dst);
+  return isPlainStorage(Dst);
 }
 
 static bool isAllocation(CallInst *CI);
@@ -759,9 +866,65 @@ static bool hasProvenHeapDestination(Value *Dst, bool FieldOffsets = false) {
   SmallPtrSet<Value *, 16> Active;
   DenseMap<Value *, bool> Known;
   bool Proven = hasHeapAllocationOrigin(Dst, Active, Known, FieldOffsets);
-  if (Proven && hasProvenNonHeapDestination(Dst))
+  if (Proven && isPlainStorage(Dst))
     report_fatal_error("conflicting heap and non-heap destination proofs");
   return Proven;
+}
+
+// A single native or fabricated input invalidates the frontend heap proof.
+// This is an existential test, unlike isPlainStorage: a mixed slot still
+// needs the runtime domain check, even when the owner is null.
+static bool hasProvenNonHeapDestination(Value *Slot) {
+  SmallVector<Value *, 8> Worklist{Slot};
+  SmallPtrSet<Value *, 16> Seen;
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    if (!V->getType()->isPointerTy() ||
+        V->getType()->getPointerAddressSpace() != 1 || isa<AllocaInst>(V) ||
+        isa<GlobalValue>(V) || isa<ConstantPointerNull>(V) || isa<UndefValue>(V))
+      return true;
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      append_range(Worklist, Phi->incoming_values());
+    } else if (auto *Sel = dyn_cast<SelectInst>(V)) {
+      Worklist.push_back(Sel->getTrueValue());
+      Worklist.push_back(Sel->getFalseValue());
+    } else if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+      Worklist.push_back(GEP->getPointerOperand());
+    } else if (auto *Reloc = dyn_cast<GCRelocateInst>(V)) {
+      Worklist.push_back(Reloc->getDerivedPtr());
+    } else if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+      if (II->getIntrinsicID() == Intrinsic::ptrmask)
+        Worklist.push_back(II->getArgOperand(0));
+    } else if (auto *Op = dyn_cast<Operator>(V)) {
+      switch (Op->getOpcode()) {
+      case Instruction::Select: // Constant expression.
+        Worklist.push_back(Op->getOperand(1));
+        Worklist.push_back(Op->getOperand(2));
+        break;
+      case Instruction::IntToPtr:
+        return true;
+      case Instruction::BitCast:
+      case Instruction::AddrSpaceCast:
+      case Instruction::Freeze:
+        Worklist.push_back(Op->getOperand(0));
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+// This metadata describes the slot, not its owner or the loaded value.
+static bool isHeapFieldSlot(CallInst *CI, Value *Slot) {
+  if (CI->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
+      CI->getIntrinsicID() == Intrinsic::cj_gcwrite_ref)
+    if (MDNode *MD = CI->getMetadata("cj.heap.slot"))
+      if (Slot->getType()->getPointerAddressSpace() == 1 &&
+          !MD->getNumOperands() && !hasProvenNonHeapDestination(Slot))
+        return true;
+  return hasProvenHeapDestination(Slot, /*FieldOffsets=*/true);
 }
 
 // ZGC barrierSetC2.cpp:973-999. Unknown (including dynamic) offsets must not
@@ -1020,7 +1183,7 @@ static bool isAllocationSlotStore(CallInst *Access) {
   auto *Alloc =
       dyn_cast_or_null<CallInst>(getBaseAndOffset(Access, Offset, UnknownOffset));
   if (!Alloc || UnknownOffset || !isAllocation(Alloc) ||
-      hasProvenNonHeapDestination(Access))
+      isPlainStorage(Access))
     return false;
   const DataLayout &DL = Access->getModule()->getDataLayout();
   const uint64_t SlotBytes = DL.getPointerSize(1);
@@ -1097,7 +1260,7 @@ public:
 
   ~ReadBarrier() = default;
 
-  bool readFastPath(CallInst *ReadBarrier, Value *RefFieldPtr,
+  bool readFastPath(CallInst *ReadBarrier, Value *RefFieldPtr, bool HeapSlot,
                     uint64_t Order = 0) {
     setBarrier(ReadBarrier);
     IRBuilder<> Builder(ReadInst);
@@ -1114,7 +1277,7 @@ public:
     Value *InHeap = nullptr;
     if ((ReadBarrier->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
          ReadBarrier->getIntrinsicID() == Intrinsic::cj_gcread_weakref) &&
-        !hasProvenHeapDestination(RefFieldPtr, /*FieldOffsets=*/true)) {
+        !HeapSlot) {
       // Value-type storage can be plain. Route it to the accessor before
       // entering the heap fast path, whose only predicate is the mask test.
       Value *PlaceI = Builder.CreatePtrToInt(RefFieldPtr, Builder.getInt64Ty(),
@@ -1128,7 +1291,7 @@ public:
     Instruction *PtrToInt =
         cast<Instruction>(Builder.CreatePtrToInt(Load, Type::getInt64Ty(C)));
     PtrToInt->setDebugLoc(*Loc);
-    Value *CmpEQ = cmpTaggedPointer(PtrToInt, Builder);
+    Value *CmpEQ = cmpTaggedPointer(PtrToInt, RefFieldPtr, Builder);
     const bool Erased = splitFastPathAndSlowPath(ReadInst->getParent(), CmpEQ,
                                                  PtrToInt, RefFieldPtr, Domain,
                                                  InHeap);
@@ -1152,10 +1315,10 @@ public:
   }
 
   // ZGC x86 load_at: weak references test mark-bad, strong test load-bad.
-  Value *cmpTaggedPointer(Value *TagPtr, IRBuilder<> &Builder) {
+  Value *cmpTaggedPointer(Value *TagPtr, Value *Slot, IRBuilder<> &Builder) {
     Type *I64 = Type::getInt64Ty(C);
     const bool Weak = ReadInst->getIntrinsicID() == Intrinsic::cj_gcread_weakref;
-    Value *Mask = loadThreadMask(Builder, loadThreadGCData(Builder, M),
+    Value *Mask = loadThreadMask(Builder, loadThreadGCData(Builder, M, Slot),
                                 Weak ? ThreadGCDataABI::MarkBadMask
                                      : ThreadGCDataABI::LoadBadMask,
                                 Weak ? "cj.markbadmask" : "cj.loadbadmask");
@@ -1260,7 +1423,7 @@ class WriteBarrier {
 public:
   explicit WriteBarrier(Function &F) : M(F.getParent()), C(F.getContext()) {}
 
-  bool storeFastPath(CallInst *CI) {
+  bool storeFastPath(CallInst *CI, bool HeapSlot) {
     IRBuilder<> B(CI);
     B.SetCurrentDebugLocation(CI->getDebugLoc());
     Value *Place = getPointerArg(CI);
@@ -1268,24 +1431,35 @@ public:
     Type *I64 = B.getInt64Ty();
     // z_x86_64.ad:84-99: route before constructing checks or registering stubs.
     if (CI->getMetadata(BarrierElidedMD)) {
-      Value *Colored;
-      if (isa<ConstantPointerNull>(NewVal)) {
-        // zStorePNull, z_x86_64.ad:180-185, stores a colored null directly.
-        Colored = loadThreadMask(B, loadThreadGCData(B, M),
-                                 ThreadGCDataABI::StoreGoodMask, "cj.storegoodmask");
-      } else {
-        Colored = color(B, NewVal);
+      // Elided initialization stores often come in straight-line runs. Reuse
+      // the store-good mask only across arithmetic and reads in this block.
+      // Even a call with IR memory attributes ends a managed-state epoch.
+      Value *Good = nullptr;
+      if (LastStore && LastStore->getParent() == CI->getParent() &&
+          LastStore->comesBefore(CI)) {
+        Good = LastGood;
+        for (Instruction *I = LastStore->getNextNode(); I != CI; I = I->getNextNode())
+          if (isa<CallBase>(I) || I->mayWriteToMemory()) {
+            Good = nullptr;
+            break;
+          }
       }
+      if (!Good)
+        Good = storeGood(B, loadThreadGCData(B, M, Place));
+      Value *Colored = color(B, NewVal, Good);
       Value *WordPtr = B.CreateBitCast(Place,
           PointerType::get(I64, Place->getType()->getPointerAddressSpace()));
-      B.CreateStore(Colored, WordPtr, true);
+      LastGood = Good;
+      LastStore = B.CreateStore(Colored, WordPtr);
+      LastStore->setAtomic(AtomicOrdering::Unordered);
       CI->eraseFromParent();
       return true;
     }
     Function *F = CI->getFunction();
     BasicBlock *Entry = CI->getParent();
     BasicBlock *Done = Entry->splitBasicBlock(CI, "storeDone");
-    BasicBlock *Native = BasicBlock::Create(C, "storeAccessor", F, Done);
+    BasicBlock *Native = HeapSlot ? nullptr :
+        BasicBlock::Create(C, "storeAccessor", F, Done);
     BasicBlock *Fast = BasicBlock::Create(C, "storeFast", F, Done);
     BasicBlock *Medium = BasicBlock::Create(C, "storeMedium", F, Done);
     BasicBlock *Slow = BasicBlock::Create(C, "storeSlow", F, Done);
@@ -1294,48 +1468,60 @@ public:
     B.SetInsertPoint(Entry);
     // Cangjie value types may name stack/plain storage. Classify the slot
     // before entering the heap barrier, as the runtime accessor does.
-    B.CreateBr(Done);
-    B.SetInsertPoint(Entry->getTerminator());
-    Value *InHeap = hasProvenHeapDestination(Place, /*FieldOffsets=*/true)
-        ? B.getTrue()
-        : emitReservedHeapSlot(B, M, B.CreatePtrToInt(Place, I64),
-                               "cj.store.inheap");
-    Instruction *OldBranch = B.GetInsertBlock()->getTerminator();
-    B.CreateCondBr(InHeap, Fast, Native);
-    OldBranch->eraseFromParent();
-    threadReservedHeapSlot(InHeap);
-    B.SetInsertPoint(Native);
-    B.CreateBr(Done);
-    CI->moveBefore(Native->getTerminator());
+    unsigned Strength = storeStrength(CI);
+    if (HeapSlot) {
+      B.CreateBr(Fast);
+    } else {
+      B.CreateBr(Done);
+      B.SetInsertPoint(Entry->getTerminator());
+      Value *InHeap = emitReservedHeapSlot(B, M, B.CreatePtrToInt(Place, I64),
+                                           "cj.store.inheap");
+      Instruction *OldBranch = B.GetInsertBlock()->getTerminator();
+      B.CreateCondBr(InHeap, Fast, Native);
+      OldBranch->eraseFromParent();
+      threadReservedHeapSlot(InHeap);
+      B.SetInsertPoint(Native);
+      B.CreateBr(Done);
+      CI->moveBefore(Native->getTerminator());
+    }
 
     B.SetInsertPoint(Fast);
-    Value *Data = nullptr;
-    Value *WordPtr = nullptr;
-    Value *Colored = storeBarrierFast(B, Place, NewVal, Medium, Store, Data, WordPtr);
-    B.CreateStore(Colored, WordPtr, true);
-    B.CreateBr(Done);
+    Value *Data = loadThreadGCData(B, M, Place);
+    Value *WordPtr = B.CreateBitCast(Place,
+        PointerType::get(I64, Place->getType()->getPointerAddressSpace()));
+    storeBarrierFast(B, Place, Medium, Store, Data);
 
     B.SetInsertPoint(Medium);
-    storeBarrierMedium(B, storeStrength(CI), Data, WordPtr, Slow, Store);
+    storeBarrierMedium(B, Strength, Data, WordPtr, Slow, Store);
 
     B.SetInsertPoint(Slow);
-    StringRef Name = storeStrength(CI) == GCWriteRef::NoKeepAlive
+    StringRef Name = Strength == GCWriteRef::NoKeepAlive
         ? "CJ_MCC_StoreBarrierOnHeapFieldNoKeepAlive"
         : "CJ_MCC_StoreBarrierOnHeapField";
     FunctionType *SlowTy = FunctionType::get(B.getVoidTy(), {Place->getType()}, false);
     B.CreateCall(M->getOrInsertFunction(Name, SlowTy), {Place});
+    // Only this edge has called out. Never feed the pre-call carrier into the
+    // coloring operation after a potential change of mutator.
+    Value *Reloaded = loadThreadGCData(B, M, Place);
     B.CreateBr(Store);
-    return false;
+
+    B.SetInsertPoint(Store);
+    PHINode *Current = B.CreatePHI(Data->getType(), pred_size(Store),
+                                   "cj.gcdata.current");
+    for (BasicBlock *Pred : predecessors(Store))
+      Current->addIncoming(Pred == Slow ? Reloaded : Data, Pred);
+    Value *Colored = color(B, NewVal, storeGood(B, Current));
+    B.CreateStore(Colored, WordPtr)->setAtomic(AtomicOrdering::Unordered);
+    B.CreateBr(Done);
+    if (HeapSlot)
+      CI->eraseFromParent();
+    return HeapSlot;
   }
 
 private:
-  Value *storeBarrierFast(IRBuilder<> &B, Value *Place, Value *NewVal,
-                           BasicBlock *Medium, BasicBlock *Store,
-                           Value *&Data, Value *&WordPtr) {
+  void storeBarrierFast(IRBuilder<> &B, Value *Place, BasicBlock *Medium,
+                        BasicBlock *Store, Value *Data) {
     Type *I64 = B.getInt64Ty();
-    Data = loadThreadGCData(B, M);
-    WordPtr = B.CreateBitCast(Place,
-        PointerType::get(I64, Place->getType()->getPointerAddressSpace()));
     Value *LowPtr = B.CreateBitCast(Place,
         PointerType::get(B.getInt16Ty(), Place->getType()->getPointerAddressSpace()));
     Value *Prev = B.CreateZExt(B.CreateLoad(B.getInt16Ty(), LowPtr), I64,
@@ -1343,21 +1529,20 @@ private:
     Value *Mask = loadThreadMask(B, Data, ThreadGCDataABI::StoreBadMask, "cj.storebadmask");
     Value *Bad = B.CreateAnd(Prev, Mask, "cj.store.bad");
     B.CreateCondBr(B.CreateICmpEQ(Bad, B.getInt64(0)), Store, Medium);
-
-    B.SetInsertPoint(Store);
-    return color(B, NewVal);
   }
 
-  Value *color(IRBuilder<> &B, Value *NewVal) {
+  Value *storeGood(IRBuilder<> &B, Value *Data) {
+    return loadThreadMask(B, Data, ThreadGCDataABI::StoreGoodMask,
+                          "cj.storegoodmask");
+  }
+
+  Value *color(IRBuilder<> &B, Value *NewVal, Value *Good) {
     Type *I64 = B.getInt64Ty();
-    FunctionType *CopyTy = FunctionType::get(I64, {NewVal->getType()}, false);
-    const Triple TT(M->getTargetTriple());
-    InlineAsm *Copy = InlineAsm::get(CopyTy,
-        TT.isX86() ? "movq $1, $0" : "mov $0, $1", "=&r,r", false);
-    Value *NewBits = B.CreateCall(Copy, NewVal, "cj.store.new.bits");
-    Value *Shift = B.CreateLoad(I64, M->getOrInsertGlobal("g_cjLoadShift", I64), "cj.store.shift");
-    Value *Good = loadThreadMask(B, loadThreadGCData(B, M),
-                                ThreadGCDataABI::StoreGoodMask, "cj.storegoodmask");
+    if (isa<ConstantPointerNull>(NewVal))
+      return Good;
+    Value *NewBits = B.CreatePtrToInt(NewVal, I64, "cj.store.new.bits");
+    Value *Shift = B.CreateLoad(I64, M->getOrInsertGlobal("g_cjLoadShift", I64),
+                                "cj.store.shift");
     Value *Colored = B.CreateOr(B.CreateShl(NewBits, Shift), Good, "cj.store.colored");
     return Colored;
   }
@@ -1403,6 +1588,8 @@ private:
 
   Module *M;
   LLVMContext &C;
+  StoreInst *LastStore = nullptr;
+  Value *LastGood = nullptr;
 };
 
 /// CJBarrierLowering - This pass rewrites calls to the llvm.gcread or
@@ -1419,8 +1606,10 @@ class CJBarrierLowering : public FunctionPass {
   void splitFastPathAndSlowPath(CallBase *ReadInst, BasicBlock *SplitBB,
                                 Value *Condition, Instruction *PtrToInt,
                                 const DebugLoc &Loc);
-  void writeBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers);
-  void readBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers);
+  bool writeBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers,
+                            const SmallPtrSetImpl<CallInst *> &HeapSlots);
+  bool readBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers,
+                            const SmallPtrSetImpl<CallInst *> &HeapSlots);
   void doLowering(Function &F);
 
 public:
@@ -1462,8 +1651,10 @@ void CJBarrierLowering::getAnalysisUsage(AnalysisUsage &AU) const {
   FunctionPass::getAnalysisUsage(AU);
 }
 
-void CJBarrierLowering::writeBarrierFastPath(Function &F,
-                                             SetVector<CallInst *> &Barriers) {
+bool CJBarrierLowering::writeBarrierFastPath(
+    Function &F, SetVector<CallInst *> &Barriers,
+    const SmallPtrSetImpl<CallInst *> &HeapSlots) {
+  bool ReadsGCState = false;
   if (EnableTaggedPointer && !CangjieJIT) {
     WriteBarrier WB(F);
     SmallVector<CallInst *, 8> Elided;
@@ -1476,7 +1667,8 @@ void CJBarrierLowering::writeBarrierFastPath(Function &F,
       if (storeStrength(CI) == GCWriteRef::Unknown &&
           !CI->getMetadata(BarrierElidedMD))
         continue;
-      if (WB.storeFastPath(CI))
+      ReadsGCState = true;
+      if (WB.storeFastPath(CI, HeapSlots.contains(CI)))
         Elided.push_back(CI);
     }
     for (CallInst *CI : Elided)
@@ -1484,7 +1676,7 @@ void CJBarrierLowering::writeBarrierFastPath(Function &F,
   }
 
   if (CangjieJIT)
-    return;
+    return false;
 
   // Discharge only statically proven plain-storage accesses here. Native
   // static roots and unknown heap slots always retain their color protocol.
@@ -1498,12 +1690,13 @@ void CJBarrierLowering::writeBarrierFastPath(Function &F,
       continue;
     if (DisableGCSupport || EnableSafepointOnly ||
         (RefOrStruct && isa<ConstantPointerNull>(getBaseObj(CI)) &&
-         hasProvenNonHeapDestination(CI))) {
+         isPlainStorage(CI))) {
       IRBuilder<> Builder(CI);
       createStoreOrMems(CI, Builder);
       CI->eraseFromParent();
     }
   }
+  return ReadsGCState;
 }
 
 // do the following conversion:
@@ -1522,11 +1715,13 @@ void CJBarrierLowering::writeBarrierFastPath(Function &F,
 //   br label %loadFinish
 // loadFinish:
 //   %val = phi [%val1, gcNoMarked], [%val2, gcMarked]
-void CJBarrierLowering::readBarrierFastPath(Function &F,
-                                            SetVector<CallInst *> &Barriers) {
+bool CJBarrierLowering::readBarrierFastPath(
+    Function &F, SetVector<CallInst *> &Barriers,
+    const SmallPtrSetImpl<CallInst *> &HeapSlots) {
   if (!EnableTaggedPointer || CangjieJIT)
-    return;
+    return false;
 
+  bool ReadsGCState = false;
   ReadBarrier RB(F);
   SmallVector<CallInst *, 8> Elided;
   for (CallInst *CI : Barriers) {
@@ -1538,13 +1733,15 @@ void CJBarrierLowering::readBarrierFastPath(Function &F,
         ID == Intrinsic::cj_gcread_static_ref) {
       Value *Slot = ID == Intrinsic::cj_gcread_weakref
           ? CI->getArgOperand(GCReadRef::FieldPtr) : getPointerArg(CI);
-      if (RB.readFastPath(CI, Slot))
+      ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
+      if (RB.readFastPath(CI, Slot, HeapSlots.contains(CI)))
         Elided.push_back(CI);
       continue;
     }
     if (ID == Intrinsic::cj_atomic_load) {
       if (auto AO = dyn_cast<ConstantInt>(getAtomicOrder(CI))) {
-        if (RB.readFastPath(CI, CI->getArgOperand(AtomicLoad::Field),
+        ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
+        if (RB.readFastPath(CI, CI->getArgOperand(AtomicLoad::Field), false,
                             AO->getZExtValue()))
           Elided.push_back(CI);
       }
@@ -1552,6 +1749,7 @@ void CJBarrierLowering::readBarrierFastPath(Function &F,
   }
   for (CallInst *CI : Elided)
     Barriers.remove(CI);
+  return ReadsGCState;
 }
 
 void CJBarrierLowering::doLowering(Function &F) {
@@ -1757,8 +1955,27 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
 
   // Store-good paint needs the load peel at every opt level, -O0 included
   // (zAddress.inline.hpp:609).
-  readBarrierFastPath(F, Barriers);
-  writeBarrierFastPath(F, Barriers);
+  // Classify the incoming IR before lowering any producer. In particular a
+  // managed reference read becomes an inttoptr when its color is stripped;
+  // that implementation detail is not a fabricated pointer in the input.
+  SmallPtrSet<CallInst *, 16> HeapSlots;
+  if (EnableTaggedPointer && !CangjieJIT)
+    for (CallInst *CI : Barriers) {
+      unsigned ID = CI->getIntrinsicID();
+      if (ID != Intrinsic::cj_gcread_ref && ID != Intrinsic::cj_gcread_weakref &&
+          ID != Intrinsic::cj_gcwrite_ref)
+        continue;
+      Value *Slot = ID == Intrinsic::cj_gcread_weakref
+                        ? CI->getArgOperand(GCReadRef::FieldPtr)
+                        : getPointerArg(CI);
+      if (isHeapFieldSlot(CI, Slot))
+        HeapSlots.insert(CI);
+    }
+
+  bool ReadsGCState = readBarrierFastPath(F, Barriers, HeapSlots);
+  ReadsGCState |= writeBarrierFastPath(F, Barriers, HeapSlots);
   doLowering(F);
+  if (ReadsGCState)
+    modelGCStateAtCalls(F);
   return true;
 }
