@@ -559,6 +559,47 @@ int64_t getExpectedNumberOfCompare(int NumCaseCluster) {
   return 3 * static_cast<int64_t>(NumCaseCluster) / 2 - 1;
 }
 
+// Recognize a terminal language exception, including the older frontend's
+// unprofiled bounds checks. Explicit profile evidence takes precedence.
+static bool isCJColdExceptionBlock(const BasicBlock &BB) {
+  if (!isa<UnreachableInst>(BB.getTerminator()) || pred_empty(&BB))
+    return false;
+  auto *Raise = dyn_cast_or_null<CallBase>(
+      BB.getTerminator()->getPrevNonDebugInstruction());
+  if (!Raise || !Raise->getCalledFunction())
+    return false;
+  StringRef Name = Raise->getCalledFunction()->getName();
+  if (Name == "CJ_MCC_ThrowException" && Raise->arg_size() == 1) {
+    auto *Ctor = dyn_cast<CallBase>(Raise->getArgOperand(0)->stripPointerCasts());
+    if (!Ctor || !Ctor->getCalledFunction())
+      return false;
+    Name = Ctor->getCalledFunction()->getName();
+    if (!Name.startswith("_CNat25IndexOutOfBoundsException6<init>H") &&
+        !Name.startswith("_CNat17OverflowException6<init>H"))
+      return false;
+  } else if (!Name.startswith("rt$CreateOverflowException_msg.cold.") &&
+             !Name.startswith("rt$CreateIndexOutOfBoundsException_msg.cold.")) {
+    return false;
+  }
+
+  for (const BasicBlock *Pred : predecessors(&BB)) {
+    const Instruction *Term = Pred->getTerminator();
+    if (!Term->getMetadata(LLVMContext::MD_prof))
+      continue;
+    auto *Br = dyn_cast<BranchInst>(Term);
+    uint64_t T, F;
+    if (!Br || !Br->isConditional() ||
+        Br->getSuccessor(0) == Br->getSuccessor(1) ||
+        !Br->extractProfMetadata(T, F))
+      return false;
+    if (Br->getSuccessor(1) == &BB)
+      std::swap(T, F);
+    if (F == 0 || T > F / 2000)
+      return false;
+  }
+  return true;
+}
+
 /// FIXME: if it is necessary to derive from InlineCostCallAnalyzer, note
 /// the FIXME in onLoweredCall, when instantiating an InlineCostCallAnalyzer
 class InlineCostCallAnalyzer final : public CallAnalyzer {
@@ -602,6 +643,9 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   // the end of analyzing each basic block, "Cost - CostAtBBStart" represents
   // the size of that basic block.
   int CostAtBBStart = 0;
+  bool DiscountException = false;
+  unsigned ExceptionInstructions = 0;
+  unsigned DiscountedInstructions = 0;
 
   // The static size of live but cold basic blocks.  This is "static" in the
   // sense that it's not weighted by profile counts at all.
@@ -748,6 +792,14 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
     addCost(SwitchCost, static_cast<int64_t>(CostUpperBound));
   }
   void onMissedSimplification() override {
+    // Charge one instruction in four, up to a credit of 20 instructions per
+    // inline. Large handlers still pay for their footprint and all calls
+    // still pass through the legality visitor.
+    if (DiscountException && ++ExceptionInstructions % 4 != 0 &&
+        DiscountedInstructions < 20) {
+      ++DiscountedInstructions;
+      return;
+    }
     addCost(InlineConstants::InstrCost);
   }
 
@@ -765,7 +817,13 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
     SROACostSavings += InlineConstants::InstrCost;
   }
 
-  void onBlockStart(const BasicBlock *BB) override { CostAtBBStart = Cost; }
+  void onBlockStart(const BasicBlock *BB) override {
+    CostAtBBStart = Cost;
+    ExceptionInstructions = 0;
+    DiscountException = CJPipeline && F.hasCangjieGC() &&
+                        !CandidateCall.getCaller()->hasOptSize() &&
+                        !CostBenefitAnalysisEnabled && isCJColdExceptionBlock(*BB);
+  }
 
   void onBlockAnalyzed(const BasicBlock *BB) override {
     if (CostBenefitAnalysisEnabled) {

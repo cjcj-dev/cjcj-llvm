@@ -13,6 +13,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Scalar/CJRuntimeLowering.h"
 
 #include "llvm/ADT/Optional.h"
@@ -520,14 +522,28 @@ public:
       auto *ElemSizeOp = dyn_cast<ConstantInt>(CI->getArgOperand(2));
       Triple TT(M.getTargetTriple());
       auto *Call = dyn_cast<CallInst>(CI);
-      if (!LengthOp && CI->getArgOperand(1)->getType()->isIntegerTy(64) &&
-          ElemSizeOp && ElemSizeOp->isOne() &&
+      // Match the stride against the actual runtime entry (from TypeInfo).
+      // A byte-sized struct, or inconsistent element metadata, is not proof
+      // that the specialized allocator uses that stride.
+      auto DynamicStride = [&]() -> unsigned {
+        if (LengthOp || !ElemSizeOp)
+          return 0;
+        StringRef Name = getMallocArrayFuncName(CI);
+        unsigned Stride = StringSwitch<unsigned>(Name)
+            .Case("CJ_MCC_NewArray8", 1)
+            .Case("CJ_MCC_NewArray16", 2)
+            .Case("CJ_MCC_NewArray32", 4)
+            .Cases("CJ_MCC_NewArray64", "CJ_MCC_NewObjArray", 8)
+            .Default(0);
+        return ElemSizeOp->equalsInt(Stride) ? Stride : 0;
+      };
+      unsigned Stride = DynamicStride();
+      if (Stride && CI->getArgOperand(1)->getType()->isIntegerTy(64) &&
           DL.getPointerSizeInBits() == 64 && DL.getPointerSizeInBits(1) == 64 &&
           (TT.getArch() == Triple::x86_64 || TT.isAArch64(64)) &&
           (Call || isa<InvokeInst>(CI)) &&
           (!Call || !Call->isTailCall()) &&
-          !CI->getParent()->hasAddressTaken() &&
-          getMallocArrayFuncName(CI) == "CJ_MCC_NewArray8") {
+          !CI->getParent()->hasAddressTaken()) {
         Function *Runtime = getOrInsertRuntimeFunc(CI, false, true);
         Value *Length = CI->getArgOperand(1);
         BasicBlock *Continue = CI->getParent();
@@ -554,7 +570,7 @@ public:
         CI->setArgOperand(1, Length);
         // An unsigned comparison rejects negative and overflowing lengths
         // before the emitter sees a size. No out-of-range sentinel is needed.
-        Value *Fits = B.CreateICmpULT(Length, B.getInt64(MaxArrayFast));
+        Value *Fits = B.CreateICmpULT(Length, B.getInt64(MaxArrayFast / Stride));
         B.CreateCondBr(Fits, Fast, Slow);
         Check->getTerminator()->eraseFromParent();
 
@@ -565,9 +581,10 @@ public:
         CI->addRetAttr(Attribute::NoAlias);
         auto *FastCall = cast<CallBase>(CI->clone());
         B.SetInsertPoint(Fast);
-        // This block is reached only for 0 <= Length < 4096. Thus the size
-        // is in [16, 4112], with the same header/alignment as constant arrays.
-        Value *Bytes = B.CreateAdd(Length, B.getInt64(ArrayHeadSize + 7));
+        // The unsigned bound proves the shift, header add and alignment fit.
+        Value *Payload = Stride == 1 ? Length :
+            B.CreateShl(Length, Log2_32(Stride), "array.payload", /*HasNUW=*/true);
+        Value *Bytes = B.CreateAdd(Payload, B.getInt64(ArrayHeadSize + 7));
         Bytes = B.CreateAnd(Bytes, B.getInt64(~uint64_t(7)));
         FastCall->setArgOperand(2, Bytes);
         setMetadata(FastCall, "fast_new_array");
