@@ -19,7 +19,7 @@ define void @foo1(i8 addrspace(1)* %arg0, i64 %arg1, i8 addrspace(1)* %arg2) gc 
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
 ; CHECK: storeFinish:
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
+; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: ret void
 
 entry:

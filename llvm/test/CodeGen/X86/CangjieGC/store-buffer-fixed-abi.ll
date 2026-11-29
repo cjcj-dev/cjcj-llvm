@@ -41,12 +41,13 @@
 ; COMMON-NEXT: br label %storeFinish
 ; COMMON: storeSlow:
 ; COMMON: call void @CJ_MCC_StoreBarrierOnHeapField(
+; COMMON: call i8* asm
 ; COMMON-NEXT: br label %storeFinish
 ; COMMON: storeFinish:
-; COMMON: %cj.store.shift = load i64, i64* @g_cjLoadShift
 ; COMMON: %cj.storegoodmask = load i64,
+; COMMON: %cj.store.shift = load i64, i64* @g_cjLoadShift
 ; COMMON: %cj.store.colored = or i64 {{.*}}, %cj.storegoodmask
-; COMMON: store volatile i64 %cj.store.colored
+; COMMON: store atomic i64 %cj.store.colored
 ; ASM-LABEL: strong:
 ; ASM: 824(
 ; ASM: CJ_MCC_StoreBarrierOnHeapField

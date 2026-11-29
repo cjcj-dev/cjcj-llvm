@@ -10,7 +10,7 @@
 ; RUN: llc --cangjie-pipeline -mtriple=aarch64-unknown-linux-gnu < %t | FileCheck %s --check-prefix=ARM
 ; REQUIRES: x86-registered-target, aarch64-registered-target
 ;
-; Only a primitive byte array gets the dynamic fast path. Ineligible lengths
+; Specialized arrays with a matching stride get a fast path. Ineligible lengths
 ; branch to the original runtime entry, never to an artificial TLAB size.
 target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
@@ -203,9 +203,10 @@ entry:
 }
 
 ; CHECK-LABEL: @word(
-; CHECK-NOT: icmp
-; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray16({{.*}}i64 %n, i64 poison)
-; CHECK-NOT: !fast_new_array
+; CHECK: [[N:%.*]] = freeze i64 %n
+; CHECK: icmp ult i64 [[N]], 2048
+; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray16({{.*}}i64 [[N]], i64 %{{.*}}){{.*}}!fast_new_array
+; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray16({{.*}}i64 [[N]], i64 poison)
 ; CHECK: ret
 define i8 addrspace(1)* @word(i64 %n) gc "cangjie" {
  %p = call i8 addrspace(1)* @llvm.cj.malloc.array(i8* bitcast (%TypeInfo* @Words.ti to i8*), i64 %n, i64 2)
@@ -222,6 +223,7 @@ define i8 addrspace(1)* @struct_byte(i64 %n) gc "cangjie" {
  ret i8 addrspace(1)* %p
 }
 
+; A reference TypeInfo with a byte stride remains ineligible.
 ; CHECK-LABEL: @reference(
 ; CHECK-NOT: icmp
 ; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewObjArray({{.*}}i64 %n, i64 poison)

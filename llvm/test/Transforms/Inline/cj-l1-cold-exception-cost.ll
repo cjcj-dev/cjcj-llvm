@@ -43,7 +43,7 @@ throw:
 
 ; RARE-LABEL: @caller(
 ; RARE-NOT: call i32 @get(
-; RARE: call void @rt$CreateOverflowException_msg.cold.test
+; RARE: call void @"rt$CreateOverflowException_msg.cold.test"
 ; KEEP-LABEL: @caller(
 ; KEEP: call i32 @get(
 define i32 @caller(i32 %x) gc "cangjie" {

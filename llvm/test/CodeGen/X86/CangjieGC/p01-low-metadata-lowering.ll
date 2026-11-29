@@ -13,12 +13,12 @@ define void @p01_write(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
 ; CHECK: storeFinish:
-; CHECK: [[VALUE:%.*]] = call i64 asm "movq $1, $0", "=&r,r"(i8 addrspace(1)* %value)
+; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
+; CHECK: [[VALUE:%.*]] = ptrtoint i8 addrspace(1)* %value to i64
 ; CHECK: [[SHIFT:%.*]] = load i64, i64* @g_cjLoadShift
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
 ; CHECK: [[ADDRESS:%.*]] = shl i64 [[VALUE]], [[SHIFT]]
 ; CHECK: [[WORD:%.*]] = or i64 [[ADDRESS]], %cj.storegoodmask
-; CHECK: store volatile i64 [[WORD]]
+; CHECK: store atomic i64 [[WORD]]
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
                                 i8 addrspace(1)* addrspace(1)* %slot, i32 1)
   ret void

@@ -11,20 +11,20 @@
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
 ; CHECK: storeFinish:
-; CHECK: [[BITS:%.*]] = call i64 asm "movq $1, $0", "=&r,r"(i8 addrspace(1)* %val)
+; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
+; CHECK: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* %val to i64
 ; CHECK: [[SHIFT:%.*]] = load i64, i64* @g_cjLoadShift
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
 ; CHECK: [[NEW:%.*]] = shl i64 [[BITS]], [[SHIFT]]
 ; CHECK: [[WORD:%.*]] = or i64 [[NEW]], %cj.storegoodmask
-; CHECK: store volatile i64 [[WORD]]
+; CHECK: store atomic i64 [[WORD]]
 ; CHECK-NOT: CJ_MCC_PostWriteRefField
 ; CHECK-LABEL: define void @write_ref_null_val(
 ; CHECK: storeFinish:
-; CHECK: call i64 asm "movq $1, $0", "=&r,r"(i8 addrspace(1)* null)
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
-; CHECK: or i64 {{.*}}, %cj.storegoodmask
+; CHECK-NOT: ptrtoint
+; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
+; CHECK: %cj.storegoodmask = load i64
 ; CHECK-NOT: select i1
-; CHECK: store volatile i64
+; CHECK: store atomic i64 %cj.storegoodmask,
 ;
 ; A null base cannot prove that an addrspace(1) destination is non-heap. Route
 ; it through the MCC producer instead of the old raw-store special case.

@@ -15,7 +15,7 @@ entry:
 ; CHECK-LABEL: define i8 addrspace(1)* @probe(
 ; CHECK: cj.store.prev.low
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK: ret i8 addrspace(1)* %value
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %heap, i8 addrspace(1)* addrspace(1)* %slot, i32 1)
   ret i8 addrspace(1)* %value

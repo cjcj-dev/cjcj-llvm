@@ -569,7 +569,8 @@ static bool isCJColdExceptionBlock(const BasicBlock &BB) {
   if (!Raise || !Raise->getCalledFunction())
     return false;
   StringRef Name = Raise->getCalledFunction()->getName();
-  if (Name == "CJ_MCC_ThrowException" && Raise->arg_size() == 1) {
+  if (Name == "CJ_MCC_ThrowException" && Raise->arg_size() == 1 &&
+      Raise->getArgOperand(0)->getType()->isPointerTy()) {
     auto *Ctor = dyn_cast<CallBase>(Raise->getArgOperand(0)->stripPointerCasts());
     if (!Ctor || !Ctor->getCalledFunction())
       return false;
@@ -645,7 +646,17 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   int CostAtBBStart = 0;
   bool DiscountException = false;
   unsigned ExceptionInstructions = 0;
-  unsigned DiscountedInstructions = 0;
+  int ExceptionCredit = 0;
+  bool AtRareOverflowGuard = false;
+  const BranchInst *RareOverflowGuard = nullptr;
+  DenseMap<const BasicBlock *, bool> ColdExceptionBlocks;
+
+  bool isColdException(const BasicBlock *BB) {
+    auto It = ColdExceptionBlocks.try_emplace(BB, false);
+    if (It.second)
+      It.first->second = isCJColdExceptionBlock(*BB);
+    return It.first->second;
+  }
 
   // The static size of live but cold basic blocks.  This is "static" in the
   // sense that it's not weighted by profile counts at all.
@@ -795,12 +806,14 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
     // Charge one instruction in four, up to a credit of 20 instructions per
     // inline. Large handlers still pay for their footprint and all calls
     // still pass through the legality visitor.
-    if (DiscountException && ++ExceptionInstructions % 4 != 0 &&
-        DiscountedInstructions < 20) {
-      ++DiscountedInstructions;
-      return;
-    }
-    addCost(InlineConstants::InstrCost);
+    int Credit = 0;
+    if (DiscountException && ++ExceptionInstructions % 4 != 0)
+      Credit = InlineConstants::InstrCost;
+    else if (AtRareOverflowGuard)
+      Credit = InlineConstants::InstrCost / 2;
+    Credit = std::min(Credit, 20 * InlineConstants::InstrCost - ExceptionCredit);
+    ExceptionCredit += Credit;
+    addCost(InlineConstants::InstrCost - Credit);
   }
 
   void onInitializeSROAArg(AllocaInst *Arg) override {
@@ -820,9 +833,24 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   void onBlockStart(const BasicBlock *BB) override {
     CostAtBBStart = Cost;
     ExceptionInstructions = 0;
-    DiscountException = CJPipeline && F.hasCangjieGC() &&
-                        !CandidateCall.getCaller()->hasOptSize() &&
-                        !CostBenefitAnalysisEnabled && isCJColdExceptionBlock(*BB);
+    DiscountException = false;
+    RareOverflowGuard = nullptr;
+    if (!CJPipeline || !F.hasCangjieGC() || CandidateCall.getCaller()->hasOptSize() ||
+        CostBenefitAnalysisEnabled || ExceptionCredit >= 20 * InlineConstants::InstrCost)
+      return;
+    DiscountException = isColdException(BB);
+
+    // Unrolling may leave many add/jo pairs sharing a single throw block.
+    // The arithmetic and payload stores keep their ordinary cost. Discount
+    // only the predicted-not-taken transfer to the rare language exception.
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Br || !Br->isConditional() || !Br->getMetadata(LLVMContext::MD_prof))
+      return;
+    auto *Flag = dyn_cast<ExtractValueInst>(Br->getCondition());
+    if (Flag && Flag->getNumIndices() == 1 && *Flag->idx_begin() == 1 &&
+        isa<WithOverflowInst>(Flag->getAggregateOperand()) &&
+        isColdException(Br->getSuccessor(0)))
+      RareOverflowGuard = Br;
   }
 
   void onBlockAnalyzed(const BasicBlock *BB) override {
@@ -851,6 +879,7 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   }
 
   void onInstructionAnalysisStart(const Instruction *I) override {
+    AtRareOverflowGuard = I == RareOverflowGuard;
     // This function is called to store the initial cost of inlining before
     // the given instruction was assessed.
     if (!PrintInstructionComments)

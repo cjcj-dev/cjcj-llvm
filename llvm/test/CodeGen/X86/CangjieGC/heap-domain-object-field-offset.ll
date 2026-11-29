@@ -11,7 +11,7 @@ target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; CHECK-LABEL: define void @fresh_write(
 ; CHECK-NOT: g_cjHeapRangeCount
 ; CHECK-NOT: cj.storebadmask
-; CHECK: store volatile i64 %cj.store.colored
+; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NOT: g_cjHeapRangeCount
 ; CHECK: ret void
 define void @fresh_write(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
