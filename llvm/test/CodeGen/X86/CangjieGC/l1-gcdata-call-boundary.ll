@@ -3,6 +3,8 @@
 ; RUN: FileCheck %s --check-prefix=LOWER < %t.ll
 ; RUN: opt -passes='function(early-cse<memssa>,gvn,loop-mssa(licm)),verify' -S %t.ll | FileCheck %s --check-prefix=OPT
 ; RUN: llc --cangjie-pipeline -enable-gc-fast-path=false -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=ASM
+; RUN: sed '/^  call void @ordinary()/d; /^  %sp = call token/d' %s > %t.nocall.ll
+; RUN: llc --cangjie-pipeline -enable-gc-fast-path=false -print-after=cj-barrier-lowering -filter-print-funcs=probe -o /dev/null %t.nocall.ll 2>&1 | FileCheck %s --check-prefix=NO-CALL
 target triple = "x86_64-unknown-linux-gnu"
 
 ; The two first stores are in the same call-free interval. The following
@@ -15,21 +17,33 @@ target triple = "x86_64-unknown-linux-gnu"
 ; LOWER-NOT: call i8* asm
 ; LOWER-NOT: = load i64
 ; LOWER: store atomic i64 [[MASK]], {{.*}} unordered
+; With both calls removed, all four stores in the loop share one carrier/mask.
+; NO-CALL-LABEL: define {{.*}}@probe(
+; NO-CALL: loop:
+; NO-CALL: call i8* asm
+; NO-CALL: [[GOOD:%[^ ]+]] = load i64
+; NO-CALL-COUNT-4: store atomic i64 [[GOOD]], {{.*}} unordered
+; NO-CALL-NOT: call i8* asm
+; NO-CALL: br i1
 ; OPT-LABEL: define {{.*}}@probe(
 ; OPT: call i8* asm
 ; OPT: call void @ordinary()
+; OPT-NOT: call
 ; OPT: call i8* asm
 ; OPT: [[NEXT:%[^ ]+]] = load i64
 ; OPT: store atomic i64 [[NEXT]], {{.*}} unordered
 ; OPT: call token (...) @llvm.cj.gc.statepoint
+; OPT-NOT: call
 ; OPT: call i8* asm
 ; OPT: [[AFTER:%[^ ]+]] = load i64
 ; OPT: store atomic i64 [[AFTER]], {{.*}} unordered
 ; ASM-LABEL: probe:
 ; ASM: movq 96(%r15),
 ; ASM: callq ordinary
+; ASM-NOT: callq
 ; ASM: movq 96(%r15),
 ; ASM: callq safepoint
+; ASM-NOT: callq
 ; ASM: movq 96(%r15),
 define i8 addrspace(1)* @probe(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 %n) gc "cangjie" {
 entry:
