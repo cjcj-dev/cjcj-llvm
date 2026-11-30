@@ -14,6 +14,7 @@
 
 #include "llvm/ADT/Optional.h"
 #include "llvm/ADT/Triple.h"
+#include "llvm/Analysis/CFG.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -24,6 +25,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
@@ -2122,8 +2124,151 @@ void LivenessData::recomputeLiveInValues(
   deleteGCLA();
 }
 
+// Sink the entry-block zero initializer of a struct alloca to the nearest
+// common dominator of its other uses.
+//
+// The frontend zeroes every struct alloca in the entry block.  When the only
+// other uses of the alloca sit on a cold path (for example the String that an
+// sret call materialises for an exception message), struct liveness treats
+// the call argument as a use and keeps the slot "struct-live" back to the
+// entry, so the entry safepoint poll reports it and the hot path pays for the
+// zeroing store.
+//
+// Moving the zero stores is safe when:
+//  - the initializers are non-volatile zero stores or zero memsets in the
+//    entry block and every other use of the alloca is outside the entry block,
+//    so no use can observe the slot before the stores run;
+//  - every use is reached through bitcast/GEP only and the address is never
+//    stored, merged by a phi/select or cast to another address space, so all
+//    reads and writes of the slot are visible here;
+//  - the target block dominates every use, is not an EH pad and is not part
+//    of a cycle, so it runs at most once per call, before any use, exactly
+//    like the entry block did.
+// Struct liveness is computed after this rewrite.  On every path from the
+// entry to a use the moved stores now define the slot first, so no safepoint
+// before them can report it, and every safepoint after them sees zeroed or
+// validly stored reference fields.
+static void sinkEntryStructInitializers(Function &F, DominatorTree &DT,
+                                        AllocaAnalysisData &AllocaData) {
+  BasicBlock &Entry = F.getEntryBlock();
+  for (Value *V : AllocaData.Structs) {
+    auto *AI = dyn_cast<AllocaInst>(V);
+    if (!AI || AI->getParent() != &Entry || AllocaData.LargeStructs.count(AI))
+      continue;
+
+    SmallVector<Instruction *, 4> Inits;
+    SmallVector<Instruction *, 8> Uses;
+    SmallVector<Value *, 8> WorkList{AI};
+    SmallPtrSet<Value *, 8> Visited;
+    bool Bail = false;
+    while (!WorkList.empty() && !Bail) {
+      Value *Ptr = WorkList.pop_back_val();
+      if (!Visited.insert(Ptr).second)
+        continue;
+      for (User *U : Ptr->users()) {
+        auto *I = dyn_cast<Instruction>(U);
+        if (!I) {
+          Bail = true;
+          break;
+        }
+        if (isa<BitCastInst>(I) ||
+            (isa<GetElementPtrInst>(I) &&
+             cast<GetElementPtrInst>(I)->getPointerOperand() == Ptr)) {
+          WorkList.push_back(I);
+          continue;
+        }
+        if (auto *SI = dyn_cast<StoreInst>(I)) {
+          if (SI->getValueOperand() == Ptr || !SI->isSimple()) {
+            Bail = true;
+            break;
+          }
+          auto *C = dyn_cast<Constant>(SI->getValueOperand());
+          if (SI->getParent() == &Entry && C && C->isNullValue())
+            Inits.push_back(SI);
+          else
+            Uses.push_back(SI);
+          continue;
+        }
+        if (isa<LoadInst>(I)) {
+          if (!cast<LoadInst>(I)->isSimple()) {
+            Bail = true;
+            break;
+          }
+          Uses.push_back(I);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(I)) {
+          if (isa<DbgInfoIntrinsic>(CB))
+            continue;
+          Intrinsic::ID IID = CB->getIntrinsicID();
+          if (IID == Intrinsic::lifetime_start ||
+              IID == Intrinsic::lifetime_end) {
+            Bail = true;
+            break;
+          }
+          if ((IID == Intrinsic::memset || IID == Intrinsic::cj_memset) &&
+              CB->getArgOperand(0) == Ptr && CB->getParent() == &Entry) {
+            auto *Val = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+            auto *Vol = dyn_cast<ConstantInt>(CB->getArgOperand(3));
+            if (Val && Val->isZero() && Vol && Vol->isZero()) {
+              Inits.push_back(CB);
+              continue;
+            }
+          }
+          Uses.push_back(CB);
+          continue;
+        }
+        // PHI, select, addrspacecast, ptrtoint and anything else.
+        Bail = true;
+        break;
+      }
+    }
+    if (Bail || Inits.empty() || Uses.empty())
+      continue;
+
+    BasicBlock *Target = nullptr;
+    for (Instruction *Use : Uses) {
+      BasicBlock *BB = Use->getParent();
+      if (BB == &Entry || !DT.isReachableFromEntry(BB)) {
+        Target = nullptr;
+        break;
+      }
+      Target = Target ? DT.findNearestCommonDominator(Target, BB) : BB;
+    }
+    if (!Target || Target == &Entry || Target->isEHPad())
+      continue;
+    // The target must execute at most once per invocation; otherwise the moved
+    // stores would overwrite a value written in a previous iteration.
+    bool InCycle = false;
+    for (BasicBlock *Succ : successors(Target)) {
+      if (isPotentiallyReachable(Succ, Target, nullptr, &DT)) {
+        InCycle = true;
+        break;
+      }
+    }
+    if (InCycle)
+      continue;
+
+    SmallPtrSet<Instruction *, 8> UseSet(Uses.begin(), Uses.end());
+    Instruction *InsertPt = Target->getTerminator();
+    for (Instruction &I : make_range(Target->getFirstInsertionPt(),
+                                     Target->end())) {
+      if (UseSet.count(&I)) {
+        InsertPt = &I;
+        break;
+      }
+    }
+    for (Instruction *Init : Inits)
+      Init->moveBefore(InsertPt);
+  }
+}
+
 void LivenessData::computeGCFieldLiveness(
     MutableArrayRef<SafepointRecord> Records) {
+  // Only at O2: cjdb at O0 expects the frontend initializer in the entry.
+  if (OptLevel == 2)
+    sinkEntryStructInitializers(F, DT, AllocaData);
+
   StructLiveAnalysis StructLA(F, DT, AllocaData);
 
   StructLA.computeStackPointeeStates();
