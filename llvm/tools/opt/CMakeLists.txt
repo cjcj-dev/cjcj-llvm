@@ -41,6 +41,10 @@ add_llvm_tool(opt
   )
 export_executable_symbols_for_plugins(opt)
 
+if(COMMAND cj_link_mimalloc_to_tool)
+  cj_link_mimalloc_to_tool(opt)
+endif()
+
 if(LLVM_BUILD_EXAMPLES)
     target_link_libraries(opt PRIVATE ExampleIRTransforms)
 endif(LLVM_BUILD_EXAMPLES)

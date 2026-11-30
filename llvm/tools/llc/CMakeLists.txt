@@ -29,3 +29,7 @@ add_llvm_tool(llc
   )
 
 export_executable_symbols_for_plugins(llc)
+
+if(COMMAND cj_link_mimalloc_to_tool)
+  cj_link_mimalloc_to_tool(llc)
+endif()

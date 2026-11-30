@@ -19,6 +19,10 @@ target_link_libraries(lld
   lldWasm
   )
 
+if(COMMAND cj_link_mimalloc_to_tool)
+  cj_link_mimalloc_to_tool(lld)
+endif()
+
 install(TARGETS lld
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 

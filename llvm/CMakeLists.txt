@@ -656,6 +656,9 @@ if(LLVM_INTEGRATED_CRT_ALLOC)
   endif()
 endif()
 
+set(CJ_MIMALLOC_SOURCE_DIR "" CACHE PATH
+  "Optional path to vendored mimalloc source tree (containing src/static.c and include/mimalloc.h) for opt/llc/lld")
+
 # Define options to control the inclusion and default build behavior for
 # components which may not strictly be necessary (tools, examples, and tests).
 #
@@ -1199,6 +1202,7 @@ set(LLVM_EXTRACT_SYMBOLS_FLAGS ""
   such as --tools.")
 
 include(AddLLVM)
+include(CJMimalloc)
 include(TableGen)
 
 include(LLVMDistributionSupport)
