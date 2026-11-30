@@ -30,9 +30,9 @@ define i8 addrspace(1)* @read_fixed(i8 addrspace(1)* %base, i8 addrspace(1)* add
 ; IR: storeFast:
 ; IR: %cj.gcdata = call i8* asm {{.*}}(i64 96,
 ; IR: [[BADADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 32
-; IR: [[BADPTR:%.*]] = bitcast i8* [[BADADDR]] to i64*
-; IR: %cj.storebadmask = load i64, i64* [[BADPTR]]
-; IR: %cj.store.bad = and i64 %cj.store.prev.low, %cj.storebadmask
+; IR: [[BADPTR:%.*]] = bitcast i8* [[BADADDR]] to i32*
+; IR: %cj.storebadmask = load i32, i32* [[BADPTR]]
+; IR: %cj.store.bad = and i32 %cj.store.prev.low, %cj.storebadmask
 ; IR: storeMedium:
 ; IR: [[BUFADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 40
 ; IR: [[BUFPTR:%.*]] = bitcast i8* [[BUFADDR]] to i8**
@@ -54,7 +54,7 @@ define i8 addrspace(1)* @read_fixed(i8 addrspace(1)* %base, i8 addrspace(1)* add
 ; X86: orq 24(
 ; A64-LABEL: store_fixed:
 ; A64: ldr {{x[0-9]+}}, [x28, #96]
-; A64: ldr {{x[0-9]+}}, [{{x[0-9]+}}, #32]
+; A64: ldr {{[wx][0-9]+}}, [{{x[0-9]+}}, #32]
 ; A64: ldr {{x[0-9]+}}, [{{x[0-9]+}}, #40]
 ; A64: ldr {{x[0-9]+}}, [{{x[0-9]+}}, #24]
 define void @store_fixed(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {

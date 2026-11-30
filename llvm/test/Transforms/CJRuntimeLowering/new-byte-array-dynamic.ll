@@ -30,7 +30,7 @@ target datalayout = "e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; CHECK-LABEL: define i8 addrspace(1)* @bytes(
 ; CHECK: array.check:
 ; CHECK-NEXT: %[[LEN:.*]] = freeze i64 %n
-; CHECK-NEXT: %[[FITS:.*]] = icmp ult i64 %[[LEN]], 4096
+; CHECK-NEXT: %[[FITS:.*]] = icmp ult i64 %[[LEN]], 16384
 ; CHECK-NEXT: br i1 %[[FITS]], label %array.fast, label %array.slow
 ; CHECK: array.fast:
 ; CHECK-NEXT: %[[PAD:.*]] = add i64 %[[LEN]], 23
@@ -49,13 +49,13 @@ target datalayout = "e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; OFF: ret
 ; MERGE-LABEL: define i8 addrspace(1)* @bytes(
 ; MERGE: %[[MLEN:.*]] = freeze i64 %n
-; MERGE: icmp ult i64 %[[MLEN]], 4096
+; MERGE: icmp ult i64 %[[MLEN]], 16384
 ; MERGE: br i1
 ; MERGE: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 %[[MLEN]], i64 %{{.*}}){{.*}}!fast_new_array
 ; MERGE: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 %[[MLEN]], i64 poison)
 ; MERGE-LABEL: define i8 addrspace(1)* @two(
 ; X86-LABEL: bytes:
-; X86: cmpq $4095,
+; X86: cmpq $16383,
 ; X86-NEXT: ja
 ; X86: .LNewArrayFastPath
 ; X86: leaq (%rax,%rdx), %r8
@@ -64,8 +64,8 @@ target datalayout = "e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; X86: movq %rsi, 8(%rax)
 ; X86: callq CJ_MCC_NewArray8
 ; ARM-LABEL: bytes:
-; ARM: cmp x{{[0-9]+}}, #4095
-; ARM-NEXT: b.hi
+; ARM: lsr x{{[0-9]+}}, x{{[0-9]+}}, #14
+; ARM-NEXT: cbnz
 ; ARM: .LNewArrayFastPath
 ; ARM: add x7, x5, x2
 ; ARM-NEXT: cmp x7, x6
@@ -82,9 +82,9 @@ entry:
 ; also lower, and the first result remains live over the second statepoint.
 ; CHECK-LABEL: define i8 addrspace(1)* @two(
 ; CHECK: %[[N:.*]] = freeze i64 %n
-; CHECK: icmp ult i64 %[[N]], 4096
+; CHECK: icmp ult i64 %[[N]], 16384
 ; CHECK: %[[M:.*]] = freeze i64 %m
-; CHECK: icmp ult i64 %[[M]], 4096
+; CHECK: icmp ult i64 %[[M]], 16384
 ; CHECK-NOT: @llvm.cj.malloc.array
 ; CHECK: ret
 define i8 addrspace(1)* @two(i64 %n, i64 %m) gc "cangjie" {
@@ -104,7 +104,7 @@ define i8 addrspace(1)* @two(i64 %n, i64 %m) gc "cangjie" {
 ; CHECK: array.check:
 ; CHECK-NEXT: %n = phi i64 [ %a, %left ], [ %b, %right ]
 ; CHECK-NEXT: %[[JOIN:.*]] = freeze i64 %n
-; CHECK-NEXT: %{{.*}} = icmp ult i64 %[[JOIN]], 4096
+; CHECK-NEXT: %{{.*}} = icmp ult i64 %[[JOIN]], 16384
 ; CHECK: ret
 define i8 addrspace(1)* @join(i1 %c, i64 %a, i64 %b) gc "cangjie" {
 entry:
@@ -152,7 +152,7 @@ handler:
 
 ; R1-LABEL: define i8 addrspace(1)* @bounded_undef(
 ; R1: %[[L:.*]] = freeze i64 %n
-; R1-NEXT: %[[FIT:.*]] = icmp ult i64 %[[L]], 4096
+; R1-NEXT: %[[FIT:.*]] = icmp ult i64 %[[L]], 16384
 ; R1-NEXT: br i1 %[[FIT]], label %array.fast, label %array.slow
 ; R1: array.fast:
 ; R1-NEXT: %[[PAD:.*]] = add i64 %[[L]], 23
@@ -170,7 +170,7 @@ entry:
 
 ; R1-LABEL: define i8 addrspace(1)* @poison_length(
 ; R1: %[[L:.*]] = freeze i64 poison
-; R1-NEXT: %[[FIT:.*]] = icmp ult i64 %[[L]], 4096
+; R1-NEXT: %[[FIT:.*]] = icmp ult i64 %[[L]], 16384
 ; R1-NEXT: br i1 %[[FIT]], label %array.fast, label %array.slow
 ; R1: array.fast:
 ; R1-NEXT: %[[PAD:.*]] = add i64 %[[L]], 23
@@ -187,7 +187,7 @@ entry:
 
 ; R1-LABEL: define i8 addrspace(1)* @defined_length(
 ; R1: %[[L:.*]] = freeze i64 %n
-; R1-NEXT: %[[FIT:.*]] = icmp ult i64 %[[L]], 4096
+; R1-NEXT: %[[FIT:.*]] = icmp ult i64 %[[L]], 16384
 ; R1-NEXT: br i1 %[[FIT]], label %array.fast, label %array.slow
 ; R1: array.fast:
 ; R1-NEXT: %[[PAD:.*]] = add i64 %[[L]], 23
@@ -204,7 +204,7 @@ entry:
 
 ; CHECK-LABEL: @word(
 ; CHECK: [[N:%.*]] = freeze i64 %n
-; CHECK: icmp ult i64 [[N]], 2048
+; CHECK: icmp ult i64 [[N]], 8192
 ; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray16({{.*}}i64 [[N]], i64 %{{.*}}){{.*}}!fast_new_array
 ; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray16({{.*}}i64 [[N]], i64 poison)
 ; CHECK: ret
@@ -283,28 +283,28 @@ define i8 addrspace(1)* @constant_twenty() gc "cangjie" {
 
 ; CHECK-LABEL: @constant_limit_minus_one(
 ; CHECK-NOT: icmp
-; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 4095, i64 4112){{.*}}!fast_new_array
+; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 16383, i64 16400){{.*}}!fast_new_array
 ; CHECK-NEXT: ret
 define i8 addrspace(1)* @constant_limit_minus_one() gc "cangjie" {
- %p = call i8 addrspace(1)* @llvm.cj.malloc.array(i8* bitcast (%TypeInfo* @Bytes.ti to i8*), i64 4095, i64 1)
+ %p = call i8 addrspace(1)* @llvm.cj.malloc.array(i8* bitcast (%TypeInfo* @Bytes.ti to i8*), i64 16383, i64 1)
  ret i8 addrspace(1)* %p
 }
 
 ; CHECK-LABEL: @constant_limit(
 ; CHECK-NOT: icmp
-; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 4096, i64 poison)
+; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 16384, i64 poison)
 ; CHECK-NEXT: ret
 define i8 addrspace(1)* @constant_limit() gc "cangjie" {
- %p = call i8 addrspace(1)* @llvm.cj.malloc.array(i8* bitcast (%TypeInfo* @Bytes.ti to i8*), i64 4096, i64 1)
+ %p = call i8 addrspace(1)* @llvm.cj.malloc.array(i8* bitcast (%TypeInfo* @Bytes.ti to i8*), i64 16384, i64 1)
  ret i8 addrspace(1)* %p
 }
 
 ; CHECK-LABEL: @constant_limit_plus_one(
 ; CHECK-NOT: icmp
-; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 4097, i64 poison)
+; CHECK: call noalias i8 addrspace(1)* @CJ_MCC_NewArray8({{.*}}i64 16385, i64 poison)
 ; CHECK-NEXT: ret
 define i8 addrspace(1)* @constant_limit_plus_one() gc "cangjie" {
- %p = call i8 addrspace(1)* @llvm.cj.malloc.array(i8* bitcast (%TypeInfo* @Bytes.ti to i8*), i64 4097, i64 1)
+ %p = call i8 addrspace(1)* @llvm.cj.malloc.array(i8* bitcast (%TypeInfo* @Bytes.ti to i8*), i64 16385, i64 1)
  ret i8 addrspace(1)* %p
 }
 

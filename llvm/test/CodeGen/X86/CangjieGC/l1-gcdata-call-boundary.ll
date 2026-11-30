@@ -17,11 +17,14 @@ target triple = "x86_64-unknown-linux-gnu"
 ; LOWER-NOT: call i8* asm
 ; LOWER-NOT: = load i64
 ; LOWER: store atomic i64 [[MASK]], {{.*}} unordered
-; With both calls removed, all four stores in the loop share one carrier/mask.
+; With both calls removed, the call-free loop hoists the single carrier/mask
+; load to the entry preheader and all four stores share it.
 ; NO-CALL-LABEL: define {{.*}}@probe(
-; NO-CALL: loop:
+; NO-CALL: entry:
 ; NO-CALL: call i8* asm
 ; NO-CALL: [[GOOD:%[^ ]+]] = load i64
+; NO-CALL: loop:
+; NO-CALL-NOT: call i8* asm
 ; NO-CALL-COUNT-4: store atomic i64 [[GOOD]], {{.*}} unordered
 ; NO-CALL-NOT: call i8* asm
 ; NO-CALL: br i1

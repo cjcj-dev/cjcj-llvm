@@ -277,7 +277,7 @@ constexpr uint32_t ArrayHeadSize = CangjieRuntimeLayout::ArrayHeaderSize;
 constexpr uint32_t ObjectHeadSize = CangjieRuntimeLayout::ObjectHeaderSize;
 constexpr uint32_t SyncSize = 168;
 constexpr uint32_t MaxAllocaObj = 10000;
-constexpr uint32_t MaxArrayFast = 4 * 1024; // 4kb
+constexpr uint32_t MaxArrayFast = 16 * 1024; // 16kb (< 64 KiB LARGE_ARRAY_INIT_SEGMENT_SIZE)
 
 StructType *getTypeLayoutType(GlobalVariable *GV);
 std::string getPrimitiveTypeName(Type *Ty);

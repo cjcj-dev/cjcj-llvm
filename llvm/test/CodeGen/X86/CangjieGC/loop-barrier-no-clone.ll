@@ -15,11 +15,14 @@ define void @foo1(i8 addrspace(1)* %arg0, i64 %arg1, i8 addrspace(1)* %arg2) gc 
 ; CHECK-LABEL: define void @foo1
 ; CHECK-NOT: .pin
 ; CHECK-NOT: gcNoRunning
-; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
+; CHECK: loop.preheader:
+; CHECK: getelementptr i8, i8* %cj.gcdata.loop.init, i64 24
+; CHECK: getelementptr i8, i8* %cj.gcdata.loop.init, i64 32
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
+; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
 ; CHECK: storeFinish:
-; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: ret void
 
 entry:

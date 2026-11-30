@@ -15,6 +15,7 @@
 #include "CJGCState.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/CodeGen/CangjieRuntimeLayout.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/IR/CFG.h"
@@ -35,6 +36,9 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "llvm/Transforms/Utils/SSAUpdater.h"
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
 
 #include <unordered_map>
@@ -48,6 +52,9 @@ static cl::opt<bool> EnableTaggedPointer("enable-tagged-pointer",
                                          cl::init(true), cl::Hidden);
 static cl::opt<bool> EnableGCFastPath("enable-gc-fast-path", cl::init(true),
                                       cl::Hidden);
+static cl::opt<bool> CJFixedLoadShift(
+    "cj-fixed-load-shift", cl::init(true), cl::Hidden,
+    cl::desc("Use fixed 16-bit colored pointer shift on 64-bit targets"));
 
 namespace llvm {
 extern cl::opt<bool> CangjieJIT;
@@ -170,10 +177,51 @@ static Value *loadThreadGCData(IRBuilder<> &B, Module *M, Value *Slot) {
   return Read;
 }
 
+// ZGC zAddress.hpp: all 64-bit targets use a fixed 16-bit metadata shift
+// (ZAddressOffsetBits <= 44, addr << 16 < 2^60). Fail-closed ABI seal
+// g_cjFixedLoadShift16 ensures L2 objects never silently link against a
+// pre-L2 runtime whose shift varies across remap phases.
+constexpr uint64_t ZPointerFixedAddressShift = 16;
+
+static bool useFixedLoadShift(const Module *M) {
+  return CJFixedLoadShift && !CangjieJIT &&
+         M->getDataLayout().getPointerSizeInBits(1) == 64;
+}
+
+static void emitFixedLoadShiftSeal(Module *M) {
+  if (!useFixedLoadShift(M))
+    return;
+  LLVMContext &C = M->getContext();
+  Type *I32 = Type::getInt32Ty(C);
+  // Match g_cjLoadShift's external declaration rules across ELF, Mach-O, and
+  // Windows COFF (DefaultStorageClass for runtime data exports).
+  Constant *SealConst = M->getOrInsertGlobal("g_cjFixedLoadShift16", I32);
+  auto *SealGV = dyn_cast<GlobalVariable>(SealConst->stripPointerCasts());
+  constexpr StringRef AnchorName = "__cj.fixed_load_shift_16.abi";
+  if (M->getGlobalVariable(AnchorName, /*AllowInternal=*/true))
+    return;
+  auto *Anchor = new GlobalVariable(
+      *M, SealConst->getType(), /*isConstant=*/true,
+      GlobalValue::InternalLinkage, SealConst, AnchorName);
+  Anchor->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+  Anchor->setAlignment(Align(M->getDataLayout().getPointerSize(0)));
+  SmallVector<GlobalValue *, 2> Used;
+  if (SealGV)
+    Used.push_back(SealGV);
+  Used.push_back(Anchor);
+  // Pin in @llvm.used (SHF_GNU_RETAIN on ELF, .no_dead_strip on Mach-O,
+  // /INCLUDE on COFF) so linker --gc-sections / dead-strip never drops the seal.
+  appendToUsed(*M, Used);
+}
+
+static Value *loadThreadMaskTyped(IRBuilder<> &B, Value *Data, uint64_t Offset,
+                                  Type *MaskTy, StringRef Name) {
+  return B.CreateLoad(MaskTy, threadGCField(B, Data, Offset, MaskTy), Name);
+}
+
 static Value *loadThreadMask(IRBuilder<> &B, Value *Data,
                              uint64_t Offset, StringRef Name) {
-  return B.CreateLoad(B.getInt64Ty(),
-                     threadGCField(B, Data, Offset, B.getInt64Ty()), Name);
+  return loadThreadMaskTyped(B, Data, Offset, B.getInt64Ty(), Name);
 }
 
 static unsigned storeStrength(const CallInst *CI) {
@@ -1251,9 +1299,193 @@ static void analyzeDominatingBarriers(Function &F) {
   elideDominatedBarriers(Atomics, AtomicDominators, DT);
 }
 
+enum EpochSlot : unsigned {
+  ES_GCData = 0,
+  ES_LoadBad = 1,
+  ES_MarkBad = 2,
+  ES_StoreGood = 3,
+  ES_StoreBad = 4,
+  ES_Count = 5
+};
+
+static Type *getEpochSlotType(Module *M, EpochSlot Slot) {
+  LLVMContext &C = M->getContext();
+  switch (Slot) {
+  case ES_GCData:
+    return Type::getInt8PtrTy(C);
+  case ES_StoreBad:
+    return M->getDataLayout().isLittleEndian() ? Type::getInt32Ty(C)
+                                               : Type::getInt64Ty(C);
+  case ES_LoadBad:
+  case ES_MarkBad:
+  case ES_StoreGood:
+    return Type::getInt64Ty(C);
+  default:
+    llvm_unreachable("invalid EpochSlot");
+  }
+}
+
+static uint64_t getEpochMaskOffset(EpochSlot Slot) {
+  switch (Slot) {
+  case ES_LoadBad:
+    return ThreadGCDataABI::LoadBadMask;
+  case ES_MarkBad:
+    return ThreadGCDataABI::MarkBadMask;
+  case ES_StoreGood:
+    return ThreadGCDataABI::StoreGoodMask;
+  case ES_StoreBad:
+    return ThreadGCDataABI::StoreBadMask;
+  default:
+    llvm_unreachable("not a mask slot");
+  }
+}
+
+static StringRef getEpochSlotName(EpochSlot Slot) {
+  switch (Slot) {
+  case ES_GCData:
+    return "cj.gcdata";
+  case ES_LoadBad:
+    return "cj.loadbadmask";
+  case ES_MarkBad:
+    return "cj.markbadmask";
+  case ES_StoreGood:
+    return "cj.storegoodmask";
+  case ES_StoreBad:
+    return "cj.storebadmask";
+  default:
+    llvm_unreachable("invalid EpochSlot");
+  }
+}
+
+struct LoweredBarrierRecord {
+  enum Kind { ElidedWrite, ReadFast, StoreFast } BarrierKind;
+  BasicBlock *EntryBB = nullptr;
+  BasicBlock *JoinBB = nullptr;
+  BasicBlock *FastTestBB = nullptr;
+  BasicBlock *ReadFastArmBB = nullptr;
+  BasicBlock *StoreFinishBB = nullptr;
+  SmallVector<BasicBlock *, 2> SlowBBs;
+  Instruction *GCDataLoad = nullptr;
+  Instruction *MaskLoad = nullptr;
+  EpochSlot PrimaryMaskSlot = ES_Count;
+  Instruction *StoreGoodLoad = nullptr;
+  Instruction *StoreSlowReload = nullptr;
+  PHINode *StoreFinishGCPhi = nullptr;
+  Instruction *FirstInst = nullptr;
+  Instruction *LastInst = nullptr;
+};
+
+struct BarrierEpochTracker {
+  SmallVector<LoweredBarrierRecord, 16> Records;
+  SmallPtrSet<BasicBlock *, 16> AllSlowBBs;
+  DenseMap<BasicBlock *, Instruction *> SlowBlockGCReload;
+  DenseMap<Instruction *, EpochSlot> TrackedLoads;
+  DenseMap<BasicBlock *, PHINode *> StoreFinishGCPhis;
+  SmallPtrSet<const Instruction *, 32> KnownGCDataLoads;
+
+  void addRecord(LoweredBarrierRecord Rec) {
+    for (BasicBlock *SlowBB : Rec.SlowBBs)
+      AllSlowBBs.insert(SlowBB);
+    if (Rec.GCDataLoad) {
+      TrackedLoads[Rec.GCDataLoad] = ES_GCData;
+      KnownGCDataLoads.insert(Rec.GCDataLoad);
+    }
+    if (Rec.MaskLoad && Rec.PrimaryMaskSlot != ES_Count)
+      TrackedLoads[Rec.MaskLoad] = Rec.PrimaryMaskSlot;
+    if (Rec.StoreGoodLoad)
+      TrackedLoads[Rec.StoreGoodLoad] = ES_StoreGood;
+    if (Rec.StoreSlowReload) {
+      SlowBlockGCReload[Rec.StoreSlowReload->getParent()] = Rec.StoreSlowReload;
+      KnownGCDataLoads.insert(Rec.StoreSlowReload);
+    }
+    if (Rec.StoreFinishGCPhi)
+      StoreFinishGCPhis[Rec.StoreFinishBB] = Rec.StoreFinishGCPhi;
+    Records.push_back(std::move(Rec));
+  }
+};
+
+static bool isSafeEpochIntrinsic(const CallBase *CB) {
+  Intrinsic::ID ID = CB->getIntrinsicID();
+  if (ID == Intrinsic::not_intrinsic)
+    return false;
+  if (isa<GCStatepointInst>(CB))
+    return false;
+  switch (ID) {
+  case Intrinsic::experimental_gc_result:
+  case Intrinsic::experimental_gc_relocate:
+  case Intrinsic::dbg_declare:
+  case Intrinsic::dbg_value:
+  case Intrinsic::dbg_label:
+  case Intrinsic::dbg_addr:
+  case Intrinsic::lifetime_start:
+  case Intrinsic::lifetime_end:
+  case Intrinsic::assume:
+  case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+  case Intrinsic::prefetch:
+  case Intrinsic::memcpy:
+  case Intrinsic::memmove:
+  case Intrinsic::memset:
+    return true;
+  default:
+    break;
+  }
+  if (const Function *Callee = CB->getCalledFunction()) {
+    if (Callee->getName().startswith("llvm.cj."))
+      return false;
+  }
+  return CB->doesNotAccessMemory() || CB->onlyReadsMemory() ||
+         CB->hasFnAttr("gc-leaf-function");
+}
+
+// An Epoch Boundary is any operation that may trigger a GC phase transition or
+// switch M:N carrier threads: non-gc-leaf calls, gc.statepoint, side-effecting
+// or memory-writing inline asm, and barrier slow-path runtime calls. Ordinary
+// scalar/heap stores never change ThreadGCData* or barrier masks.
+static bool isEpochBoundary(
+    const Instruction &I,
+    const SmallPtrSetImpl<const Instruction *> &KnownGCDataLoads) {
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (!CB)
+    return false;
+  if (KnownGCDataLoads.contains(CB))
+    return false;
+  if (isa<GCStatepointInst>(CB))
+    return true;
+  if (CB->isInlineAsm()) {
+    const auto *IA = cast<InlineAsm>(CB->getCalledOperand());
+    return IA->hasSideEffects() || !CB->onlyReadsMemory();
+  }
+  if (CB->getIntrinsicID() != Intrinsic::not_intrinsic)
+    return !isSafeEpochIntrinsic(CB);
+  return !CB->hasFnAttr("gc-leaf-function");
+}
+
+static void eraseReplacedInst(Instruction *I) {
+  if (!I || !I->getParent())
+    return;
+  SmallVector<Instruction *, 4> Worklist;
+  for (Value *Op : I->operands())
+    if (auto *OpI = dyn_cast<Instruction>(Op))
+      if (isa<BitCastInst>(OpI) || isa<GetElementPtrInst>(OpI))
+        Worklist.push_back(OpI);
+  I->eraseFromParent();
+  while (!Worklist.empty()) {
+    Instruction *Cur = Worklist.pop_back_val();
+    if (!Cur->getParent() || !Cur->use_empty())
+      continue;
+    for (Value *Op : Cur->operands())
+      if (auto *OpI = dyn_cast<Instruction>(Op))
+        if (isa<BitCastInst>(OpI) || isa<GetElementPtrInst>(OpI))
+          Worklist.push_back(OpI);
+    Cur->eraseFromParent();
+  }
+}
+
 class ReadBarrier {
 public:
-  explicit ReadBarrier(Function &F) : M(F.getParent()), C(F.getContext()) {
+  ReadBarrier(Function &F, BarrierEpochTracker &Tracker)
+      : M(F.getParent()), C(F.getContext()), Tracker(Tracker) {
     const Triple TT(M->getTargetTriple());
     IsX86_64 = TT.getArch() == Triple::x86_64;
   }
@@ -1273,6 +1505,7 @@ public:
       ReadInst->eraseFromParent();
       return true;
     }
+    BasicBlock *OrigEntryBB = ReadInst->getParent();
     BasicBlock *Domain = nullptr;
     Value *InHeap = nullptr;
     if ((ReadBarrier->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
@@ -1287,16 +1520,29 @@ public:
       Domain->splitBasicBlock(ReadInst, "loadFast");
       Builder.SetInsertPoint(ReadInst);
     }
+    BasicBlock *FastTestBB = ReadInst->getParent();
     LoadInst *Load = loadTaggedPointer(Builder, RefFieldPtr, Order);
     Instruction *PtrToInt =
         cast<Instruction>(Builder.CreatePtrToInt(Load, Type::getInt64Ty(C)));
     PtrToInt->setDebugLoc(*Loc);
-    Value *CmpEQ = cmpTaggedPointer(PtrToInt, RefFieldPtr, Builder);
-    const bool Erased = splitFastPathAndSlowPath(ReadInst->getParent(), CmpEQ,
-                                                 PtrToInt, RefFieldPtr, Domain,
-                                                 InHeap);
+    Instruction *GCDataLoad = nullptr;
+    Instruction *MaskLoad = nullptr;
+    const bool Weak = ReadInst->getIntrinsicID() == Intrinsic::cj_gcread_weakref;
+    Value *CmpEQ = cmpTaggedPointer(PtrToInt, RefFieldPtr, Builder,
+                                    GCDataLoad, MaskLoad);
+    LoweredBarrierRecord Rec;
+    Rec.BarrierKind = LoweredBarrierRecord::ReadFast;
+    Rec.EntryBB = OrigEntryBB;
+    Rec.FastTestBB = FastTestBB;
+    Rec.GCDataLoad = GCDataLoad;
+    Rec.MaskLoad = MaskLoad;
+    Rec.PrimaryMaskSlot = Weak ? ES_MarkBad : ES_LoadBad;
+    const bool Erased = splitFastPathAndSlowPath(FastTestBB, CmpEQ, PtrToInt,
+                                                 RefFieldPtr, Domain, InHeap,
+                                                 Rec);
     if (InHeap)
       threadReservedHeapSlot(InHeap);
+    Tracker.addRecord(std::move(Rec));
     return Erased;
   }
 
@@ -1315,14 +1561,18 @@ public:
   }
 
   // ZGC x86 load_at: weak references test mark-bad, strong test load-bad.
-  Value *cmpTaggedPointer(Value *TagPtr, Value *Slot, IRBuilder<> &Builder) {
+  Value *cmpTaggedPointer(Value *TagPtr, Value *Slot, IRBuilder<> &Builder,
+                          Instruction *&GCDataLoad, Instruction *&MaskLoad) {
     Type *I64 = Type::getInt64Ty(C);
     const bool Weak = ReadInst->getIntrinsicID() == Intrinsic::cj_gcread_weakref;
-    Value *Mask = loadThreadMask(Builder, loadThreadGCData(Builder, M, Slot),
-                                Weak ? ThreadGCDataABI::MarkBadMask
-                                     : ThreadGCDataABI::LoadBadMask,
-                                Weak ? "cj.markbadmask" : "cj.loadbadmask");
-    cast<Instruction>(Mask)->setDebugLoc(*Loc);
+    Value *GCData = loadThreadGCData(Builder, M, Slot);
+    GCDataLoad = cast<Instruction>(GCData);
+    Value *Mask = loadThreadMask(Builder, GCData,
+                                 Weak ? ThreadGCDataABI::MarkBadMask
+                                      : ThreadGCDataABI::LoadBadMask,
+                                 Weak ? "cj.markbadmask" : "cj.loadbadmask");
+    MaskLoad = cast<Instruction>(Mask);
+    MaskLoad->setDebugLoc(*Loc);
     Value *Bad = Builder.CreateAnd(TagPtr, Mask);
     cast<Instruction>(Bad)->setDebugLoc(*Loc);
     Value *CmpEQ = Builder.CreateICmpEQ(Bad, ConstantInt::get(I64, (uint64_t)0));
@@ -1335,7 +1585,8 @@ public:
   // the accessor, before any colored load or mask test.
   bool splitFastPathAndSlowPath(BasicBlock *SplitBB, Value *Condition,
                                 Instruction *PtrToInt, Value *RefFieldPtr,
-                                BasicBlock *Domain, Value *InHeap) {
+                                BasicBlock *Domain, Value *InHeap,
+                                LoweredBarrierRecord &Rec) {
     const bool HeapField =
         ReadInst->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
         ReadInst->getIntrinsicID() == Intrinsic::cj_gcread_weakref;
@@ -1375,6 +1626,12 @@ public:
         OldBranch->eraseFromParent();
       }
     }
+    Rec.ReadFastArmBB = Fast;
+    Rec.JoinBB = Succ;
+    Rec.SlowBBs.push_back(Slow);
+    if (Accessor)
+      Rec.SlowBBs.push_back(Accessor);
+
     B.SetInsertPoint(Succ->getFirstNonPHI());
     PHINode *Phi = B.CreatePHI(DstTy, Accessor ? 3 : 2);
     ReadInst->replaceAllUsesWith(Phi);
@@ -1390,11 +1647,18 @@ public:
   }
 
   Value *uncolor(IRBuilder<> &Builder, Value *PtrToInt) {
-    // ZPointer::uncolor, zAddress.inline.hpp:609-614. The fast path has
-    // established the current remap epoch, so use its published load shift.
+    // ZPointer::uncolor, zAddress.inline.hpp:609-614. On 64-bit targets with
+    // fixed shift enabled, shift by constant 16 and emit the fail-closed ABI
+    // seal @g_cjFixedLoadShift16.
     Type *I64 = Type::getInt64Ty(C);
-    Constant *ShiftGV = M->getOrInsertGlobal("g_cjLoadShift", I64);
-    Value *Shift = Builder.CreateLoad(I64, ShiftGV, "cj.load.shift");
+    Value *Shift = nullptr;
+    if (useFixedLoadShift(M)) {
+      emitFixedLoadShiftSeal(M);
+      Shift = ConstantInt::get(I64, ZPointerFixedAddressShift);
+    } else {
+      Constant *ShiftGV = M->getOrInsertGlobal("g_cjLoadShift", I64);
+      Shift = Builder.CreateLoad(I64, ShiftGV, "cj.load.shift");
+    }
     Value *Address = Builder.CreateLShr(PtrToInt, Shift, "cj.load.address");
     cast<Instruction>(Address)->setDebugLoc(*Loc);
     Instruction *Uncolored =
@@ -1412,6 +1676,7 @@ public:
 private:
   Module *M;
   LLVMContext &C;
+  BarrierEpochTracker &Tracker;
   bool IsX86_64;
   CallInst *ReadInst = nullptr;
   Type *DstTy = nullptr;
@@ -1421,7 +1686,8 @@ private:
 // ZGC zBarrierSetAssembler_x86.cpp:428-628, non-nmethod store barriers.
 class WriteBarrier {
 public:
-  explicit WriteBarrier(Function &F) : M(F.getParent()), C(F.getContext()) {}
+  WriteBarrier(Function &F, BarrierEpochTracker &Tracker)
+      : M(F.getParent()), C(F.getContext()), Tracker(Tracker) {}
 
   bool storeFastPath(CallInst *CI, bool HeapSlot) {
     IRBuilder<> B(CI);
@@ -1431,27 +1697,24 @@ public:
     Type *I64 = B.getInt64Ty();
     // z_x86_64.ad:84-99: route before constructing checks or registering stubs.
     if (CI->getMetadata(BarrierElidedMD)) {
-      // Elided initialization stores often come in straight-line runs. Reuse
-      // the store-good mask only across arithmetic and reads in this block.
-      // Even a call with IR memory attributes ends a managed-state epoch.
-      Value *Good = nullptr;
-      if (LastStore && LastStore->getParent() == CI->getParent() &&
-          LastStore->comesBefore(CI)) {
-        Good = LastGood;
-        for (Instruction *I = LastStore->getNextNode(); I != CI; I = I->getNextNode())
-          if (isa<CallBase>(I) || I->mayWriteToMemory()) {
-            Good = nullptr;
-            break;
-          }
-      }
-      if (!Good)
-        Good = storeGood(B, loadThreadGCData(B, M, Place));
+      Value *Data = loadThreadGCData(B, M, Place);
+      Value *Good = storeGood(B, Data);
       Value *Colored = color(B, NewVal, Good);
       Value *WordPtr = B.CreateBitCast(Place,
           PointerType::get(I64, Place->getType()->getPointerAddressSpace()));
-      LastGood = Good;
-      LastStore = B.CreateStore(Colored, WordPtr);
-      LastStore->setAtomic(AtomicOrdering::Unordered);
+      StoreInst *SI = B.CreateStore(Colored, WordPtr);
+      SI->setAtomic(AtomicOrdering::Unordered);
+      LoweredBarrierRecord Rec;
+      Rec.BarrierKind = LoweredBarrierRecord::ElidedWrite;
+      Rec.EntryBB = CI->getParent();
+      Rec.JoinBB = CI->getParent();
+      Rec.FastTestBB = CI->getParent();
+      Rec.GCDataLoad = cast<Instruction>(Data);
+      Rec.MaskLoad = cast<Instruction>(Good);
+      Rec.PrimaryMaskSlot = ES_StoreGood;
+      Rec.FirstInst = Rec.GCDataLoad;
+      Rec.LastInst = SI;
+      Tracker.addRecord(std::move(Rec));
       CI->eraseFromParent();
       return true;
     }
@@ -1489,7 +1752,7 @@ public:
     Value *Data = loadThreadGCData(B, M, Place);
     Value *WordPtr = B.CreateBitCast(Place,
         PointerType::get(I64, Place->getType()->getPointerAddressSpace()));
-    storeBarrierFast(B, Place, Medium, Store, Data);
+    Instruction *StoreBadMask = storeBarrierFast(B, Place, Medium, Store, Data);
 
     B.SetInsertPoint(Medium);
     storeBarrierMedium(B, Strength, Data, WordPtr, Slow, Store);
@@ -1510,25 +1773,51 @@ public:
                                    "cj.gcdata.current");
     for (BasicBlock *Pred : predecessors(Store))
       Current->addIncoming(Pred == Slow ? Reloaded : Data, Pred);
-    Value *Colored = color(B, NewVal, storeGood(B, Current));
+    Value *StoreGood = storeGood(B, Current);
+    Value *Colored = color(B, NewVal, StoreGood);
     B.CreateStore(Colored, WordPtr)->setAtomic(AtomicOrdering::Unordered);
     B.CreateBr(Done);
+
+    LoweredBarrierRecord Rec;
+    Rec.BarrierKind = LoweredBarrierRecord::StoreFast;
+    Rec.EntryBB = Entry;
+    Rec.JoinBB = Done;
+    Rec.FastTestBB = Fast;
+    Rec.StoreFinishBB = Store;
+    Rec.SlowBBs.push_back(Slow);
+    if (Native)
+      Rec.SlowBBs.push_back(Native);
+    Rec.GCDataLoad = cast<Instruction>(Data);
+    Rec.MaskLoad = StoreBadMask;
+    Rec.PrimaryMaskSlot = ES_StoreBad;
+    Rec.StoreGoodLoad = cast<Instruction>(StoreGood);
+    Rec.StoreSlowReload = cast<Instruction>(Reloaded);
+    Rec.StoreFinishGCPhi = Current;
+    Tracker.addRecord(std::move(Rec));
+
     if (HeapSlot)
       CI->eraseFromParent();
     return HeapSlot;
   }
 
 private:
-  void storeBarrierFast(IRBuilder<> &B, Value *Place, BasicBlock *Medium,
-                        BasicBlock *Store, Value *Data) {
-    Type *I64 = B.getInt64Ty();
+  Instruction *storeBarrierFast(IRBuilder<> &B, Value *Place,
+                                BasicBlock *Medium, BasicBlock *Store,
+                                Value *Data) {
+    // ZPointerStoreMetadataMask < 65536 (zAddress.hpp): on little-endian
+    // targets, load the low 32 bits of StoreBadMask (at offset +32) and test in
+    // i32 to emit movzwl + testl 32(%data), %eax without REX.W / partial-reg.
+    Type *MaskTy = getEpochSlotType(M, ES_StoreBad);
     Value *LowPtr = B.CreateBitCast(Place,
         PointerType::get(B.getInt16Ty(), Place->getType()->getPointerAddressSpace()));
-    Value *Prev = B.CreateZExt(B.CreateLoad(B.getInt16Ty(), LowPtr), I64,
-                              "cj.store.prev.low");
-    Value *Mask = loadThreadMask(B, Data, ThreadGCDataABI::StoreBadMask, "cj.storebadmask");
+    Value *Prev = B.CreateZExt(B.CreateLoad(B.getInt16Ty(), LowPtr), MaskTy,
+                               "cj.store.prev.low");
+    Value *Mask = loadThreadMaskTyped(B, Data, ThreadGCDataABI::StoreBadMask,
+                                      MaskTy, "cj.storebadmask");
     Value *Bad = B.CreateAnd(Prev, Mask, "cj.store.bad");
-    B.CreateCondBr(B.CreateICmpEQ(Bad, B.getInt64(0)), Store, Medium);
+    B.CreateCondBr(B.CreateICmpEQ(Bad, ConstantInt::get(MaskTy, 0)), Store,
+                   Medium);
+    return cast<Instruction>(Mask);
   }
 
   Value *storeGood(IRBuilder<> &B, Value *Data) {
@@ -1541,8 +1830,14 @@ private:
     if (isa<ConstantPointerNull>(NewVal))
       return Good;
     Value *NewBits = B.CreatePtrToInt(NewVal, I64, "cj.store.new.bits");
-    Value *Shift = B.CreateLoad(I64, M->getOrInsertGlobal("g_cjLoadShift", I64),
-                                "cj.store.shift");
+    Value *Shift = nullptr;
+    if (useFixedLoadShift(M)) {
+      emitFixedLoadShiftSeal(M);
+      Shift = ConstantInt::get(I64, ZPointerFixedAddressShift);
+    } else {
+      Shift = B.CreateLoad(I64, M->getOrInsertGlobal("g_cjLoadShift", I64),
+                           "cj.store.shift");
+    }
     Value *Colored = B.CreateOr(B.CreateShl(NewBits, Shift), Good, "cj.store.colored");
     return Colored;
   }
@@ -1588,9 +1883,521 @@ private:
 
   Module *M;
   LLVMContext &C;
-  StoreInst *LastStore = nullptr;
-  Value *LastGood = nullptr;
+  BarrierEpochTracker &Tracker;
 };
+
+// Reject any natural loop L enclosing an irreducible (multi-entry) inner cycle.
+// In a reducible subgraph rooted at L->getHeader(), every DFS back-edge u -> v
+// inside L satisfies DT.dominates(v, u).
+static bool hasIrreducibleInnerCycle(const Loop *L, const DominatorTree &DT) {
+  BasicBlock *Header = L->getHeader();
+  SmallPtrSet<BasicBlock *, 32> LoopBlocks(L->block_begin(), L->block_end());
+  DenseMap<BasicBlock *, uint8_t> State; // 0=unvisited, 1=on-stack, 2=done
+  SmallVector<std::pair<BasicBlock *, succ_iterator>, 16> Stack;
+  State[Header] = 1;
+  Stack.push_back({Header, succ_begin(Header)});
+  while (!Stack.empty()) {
+    BasicBlock *U = Stack.back().first;
+    succ_iterator &It = Stack.back().second;
+    if (It == succ_end(U)) {
+      State[U] = 2;
+      Stack.pop_back();
+      continue;
+    }
+    BasicBlock *V = *It++;
+    if (!LoopBlocks.contains(V))
+      continue;
+    uint8_t &S = State[V];
+    if (S == 0) {
+      S = 1;
+      Stack.push_back({V, succ_begin(V)});
+    } else if (S == 1 && !DT.dominates(V, U)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Level 2: Hoist ThreadGCData* and needed barrier masks to the preheader of
+// call-free natural loops, carrying them via header PHIs and forcing reloads on
+// every barrier slow-path edge before merging back to all latches.
+static void hoistCallFreeLoopsGCEpoch(
+    Function &F, BarrierEpochTracker &Tracker,
+    SmallPtrSetImpl<BasicBlock *> &HoistedLoopBlocks) {
+  Module *M = F.getParent();
+  DominatorTree DT(F);
+  LoopInfo LI(DT);
+
+  SmallVector<Loop *, 8> Worklist(LI.begin(), LI.end());
+  while (!Worklist.empty()) {
+    Loop *L = Worklist.pop_back_val();
+    BasicBlock *Preheader = L->getLoopPreheader();
+    BasicBlock *Header = L->getHeader();
+    // Require a strict unconditional-branch preheader so no callbr or other
+    // nontrivial terminator can execute between the hoisted initial loads and
+    // the loop header PHIs. Also reject loops enclosing irreducible cycles.
+    auto *PreBr =
+        Preheader ? dyn_cast<BranchInst>(Preheader->getTerminator()) : nullptr;
+    if (!Preheader || !Header || !PreBr || PreBr->isConditional() ||
+        hasIrreducibleInnerCycle(L, DT)) {
+      llvm::append_range(Worklist, L->getSubLoops());
+      continue;
+    }
+
+    // Check every block in L (including all subloops) for external Epoch
+    // Boundaries, EH pads, or invokes. Recorded barrier slow-path blocks are
+    // directly forced to reload by slow-block identity.
+    bool HasExternalBoundary = false;
+    SmallVector<std::pair<BasicBlock *, Instruction *>, 8> LoopSlowBBs;
+    SmallVector<Instruction *, 16> LoopTracked[ES_Count];
+    unsigned NeededMaskBits = 0;
+    bool HasAnyTrackedLoad = false;
+
+    for (BasicBlock *BB : L->blocks()) {
+      if (BB->isEHPad() || isa<InvokeInst>(BB->getTerminator())) {
+        HasExternalBoundary = true;
+        break;
+      }
+      const bool IsSlowBB = Tracker.AllSlowBBs.contains(BB);
+      Instruction *LastSlowCall = nullptr;
+      for (Instruction &I : *BB) {
+        if (isEpochBoundary(I, Tracker.KnownGCDataLoads)) {
+          if (!IsSlowBB) {
+            HasExternalBoundary = true;
+            break;
+          }
+          LastSlowCall = &I;
+        }
+        auto It = Tracker.TrackedLoads.find(&I);
+        if (It != Tracker.TrackedLoads.end()) {
+          EpochSlot S = It->second;
+          LoopTracked[S].push_back(&I);
+          HasAnyTrackedLoad = true;
+          if (S != ES_GCData)
+            NeededMaskBits |= (1u << S);
+        }
+      }
+      if (HasExternalBoundary)
+        break;
+      if (IsSlowBB) {
+        Instruction *InsertBefore =
+            LastSlowCall ? LastSlowCall->getNextNode() : BB->getTerminator();
+        LoopSlowBBs.push_back({BB, InsertBefore});
+      }
+      if (PHINode *GCPhi = Tracker.StoreFinishGCPhis.lookup(BB))
+        LoopTracked[ES_GCData].push_back(GCPhi);
+    }
+
+    if (HasExternalBoundary) {
+      llvm::append_range(Worklist, L->getSubLoops());
+      continue;
+    }
+    if (!HasAnyTrackedLoad)
+      continue;
+
+    for (BasicBlock *BB : L->blocks())
+      HoistedLoopBlocks.insert(BB);
+
+    // 1. Emit initial ThreadGCData* and needed mask loads in Preheader.
+    IRBuilder<> PreB(PreBr);
+    Value *NullSlot = ConstantPointerNull::get(PreB.getInt8PtrTy());
+    Value *InitVals[ES_Count] = {};
+    InitVals[ES_GCData] = loadThreadGCData(PreB, M, NullSlot);
+    InitVals[ES_GCData]->setName("cj.gcdata.loop.init");
+    Tracker.KnownGCDataLoads.insert(cast<Instruction>(InitVals[ES_GCData]));
+
+    SmallVector<EpochSlot, 4> ActiveSlots;
+    ActiveSlots.push_back(ES_GCData);
+    for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+      if (!(NeededMaskBits & (1u << S)))
+        continue;
+      EpochSlot Slot = static_cast<EpochSlot>(S);
+      ActiveSlots.push_back(Slot);
+      InitVals[Slot] = loadThreadMaskTyped(
+          PreB, InitVals[ES_GCData], getEpochMaskOffset(Slot),
+          getEpochSlotType(M, Slot),
+          (getEpochSlotName(Slot) + ".loop.init").str());
+    }
+
+    // 2. Hard invariant: after every recorded barrier slow-path block inside
+    // the loop, reload fresh ThreadGCData* and every loop-carried mask on that
+    // slow edge.
+    DenseMap<BasicBlock *, Value *> SlowVals[ES_Count];
+    for (auto &Entry : LoopSlowBBs) {
+      BasicBlock *SlowBB = Entry.first;
+      Instruction *InsertBefore = Entry.second;
+      Value *SlowGC = Tracker.SlowBlockGCReload.lookup(SlowBB);
+      if (!SlowGC) {
+        IRBuilder<> SlowB(InsertBefore);
+        SlowGC = loadThreadGCData(SlowB, M, NullSlot);
+        SlowGC->setName("cj.gcdata.slow");
+        Tracker.KnownGCDataLoads.insert(cast<Instruction>(SlowGC));
+      }
+      SlowVals[ES_GCData][SlowBB] = SlowGC;
+      IRBuilder<> MaskB(cast<Instruction>(SlowGC)->getNextNode());
+      for (EpochSlot Slot : ActiveSlots) {
+        if (Slot == ES_GCData)
+          continue;
+        SlowVals[Slot][SlowBB] = loadThreadMaskTyped(
+            MaskB, SlowGC, getEpochMaskOffset(Slot),
+            getEpochSlotType(M, Slot),
+            (getEpochSlotName(Slot) + ".slow").str());
+      }
+    }
+
+    // 3. Wire SSA values across Header, internal merges, subloops, and all
+    // latches of L.
+    SmallVector<Instruction *, 32> DeadInsts;
+    for (EpochSlot Slot : ActiveSlots) {
+      if (LoopSlowBBs.empty()) {
+        for (Instruction *OrigI : LoopTracked[Slot]) {
+          OrigI->replaceAllUsesWith(InitVals[Slot]);
+          DeadInsts.push_back(OrigI);
+        }
+        continue;
+      }
+
+      Type *SlotTy = getEpochSlotType(M, Slot);
+      PHINode *HeaderPhi = PHINode::Create(
+          SlotTy, pred_size(Header), getEpochSlotName(Slot) + ".loop",
+          &Header->front());
+      SSAUpdater Updater;
+      Updater.Initialize(SlotTy, (getEpochSlotName(Slot) + ".epoch").str());
+      Updater.AddAvailableValue(Header, HeaderPhi);
+      for (auto &SlowEntry : SlowVals[Slot])
+        Updater.AddAvailableValue(SlowEntry.first, SlowEntry.second);
+
+      for (BasicBlock *Pred : predecessors(Header)) {
+        if (Pred == Preheader)
+          HeaderPhi->addIncoming(InitVals[Slot], Pred);
+        else
+          HeaderPhi->addIncoming(Updater.GetValueAtEndOfBlock(Pred), Pred);
+      }
+
+      for (Instruction *OrigI : LoopTracked[Slot]) {
+        BasicBlock *UseBB = OrigI->getParent();
+        if (SlowVals[Slot].lookup(UseBB) == OrigI)
+          continue;
+        Value *Repl = (UseBB == Header)
+                          ? static_cast<Value *>(HeaderPhi)
+                          : Updater.GetValueAtEndOfBlock(UseBB);
+        OrigI->replaceAllUsesWith(Repl);
+        DeadInsts.push_back(OrigI);
+      }
+    }
+
+    // Erase replaced mask/gcdata loads (masks first, then gcdata/PHIs).
+    for (Instruction *Dead : llvm::reverse(DeadInsts))
+      eraseReplacedInst(Dead);
+  }
+}
+
+static unsigned recordRequiredSlots(const LoweredBarrierRecord &Rec) {
+  switch (Rec.BarrierKind) {
+  case LoweredBarrierRecord::ElidedWrite:
+    return (1u << ES_StoreGood);
+  case LoweredBarrierRecord::ReadFast:
+    return (1u << Rec.PrimaryMaskSlot);
+  case LoweredBarrierRecord::StoreFast:
+    return (1u << ES_GCData) | (1u << ES_StoreBad) | (1u << ES_StoreGood);
+  }
+  llvm_unreachable("invalid BarrierKind");
+}
+
+static bool hasEpochBoundaryBetween(
+    const LoweredBarrierRecord &Prev, const LoweredBarrierRecord &Next,
+    const SmallPtrSetImpl<const Instruction *> &KnownGCDataLoads) {
+  BasicBlock *BB = Prev.JoinBB;
+  if (!BB || BB != Next.EntryBB)
+    return true;
+  BasicBlock::iterator StartIt =
+      (Prev.BarrierKind == LoweredBarrierRecord::ElidedWrite)
+          ? std::next(Prev.LastInst->getIterator())
+          : BB->getFirstNonPHI()->getIterator();
+  BasicBlock::iterator EndIt =
+      (Next.BarrierKind == LoweredBarrierRecord::ElidedWrite)
+          ? Next.FirstInst->getIterator()
+          : BB->getTerminator()->getIterator();
+  for (auto It = StartIt; It != EndIt; ++It)
+    if (isEpochBoundary(*It, KnownGCDataLoads))
+      return true;
+  return false;
+}
+
+// Level 1: Reuse (ThreadGCData*, LoadBad, MarkBad, StoreGood, StoreBad) across
+// multiple barriers in the same basic-block epoch segment, merging slow-path
+// reloads via PHIs at each barrier join block.
+static void cacheSameBlockGCEpoch(
+    Function &F, BarrierEpochTracker &Tracker,
+    const SmallPtrSetImpl<BasicBlock *> &HoistedLoopBlocks) {
+  Module *M = F.getParent();
+  LLVMContext &C = M->getContext();
+  Value *NullSlot = ConstantPointerNull::get(Type::getInt8PtrTy(C));
+
+  const size_t N = Tracker.Records.size();
+  size_t I = 0;
+  while (I < N) {
+    if (HoistedLoopBlocks.contains(Tracker.Records[I].EntryBB)) {
+      ++I;
+      continue;
+    }
+    size_t J = I;
+    while (J + 1 < N &&
+           !HoistedLoopBlocks.contains(Tracker.Records[J + 1].EntryBB) &&
+           !hasEpochBoundaryBetween(Tracker.Records[J], Tracker.Records[J + 1],
+                                    Tracker.KnownGCDataLoads)) {
+      ++J;
+    }
+    if (J == I) {
+      // Single barrier in this epoch segment: already minimal.
+      ++I;
+      continue;
+    }
+
+    const size_t Len = J - I + 1;
+    SmallVector<unsigned, 8> FutureSlots(Len, 0);
+    for (size_t K = Len - 1; K > 0; --K)
+      FutureSlots[K - 1] =
+          FutureSlots[K] | recordRequiredSlots(Tracker.Records[I + K]);
+
+    Value *Live[ES_Count] = {};
+    for (size_t K = 0; K < Len; ++K) {
+      LoweredBarrierRecord &Rec = Tracker.Records[I + K];
+      const unsigned Future = FutureSlots[K];
+
+      if (Rec.BarrierKind == LoweredBarrierRecord::ElidedWrite) {
+        if (Live[ES_StoreGood]) {
+          Rec.MaskLoad->replaceAllUsesWith(Live[ES_StoreGood]);
+          eraseReplacedInst(Rec.MaskLoad);
+          eraseReplacedInst(Rec.GCDataLoad);
+        } else if (Live[ES_GCData]) {
+          Rec.GCDataLoad->replaceAllUsesWith(Live[ES_GCData]);
+          eraseReplacedInst(Rec.GCDataLoad);
+          Live[ES_StoreGood] = Rec.MaskLoad;
+        } else {
+          Live[ES_GCData] = Rec.GCDataLoad;
+          Live[ES_StoreGood] = Rec.MaskLoad;
+        }
+        continue;
+      }
+
+      if (Rec.BarrierKind == LoweredBarrierRecord::ReadFast) {
+        EpochSlot MaskSlot = Rec.PrimaryMaskSlot;
+        if (Live[MaskSlot]) {
+          Rec.MaskLoad->replaceAllUsesWith(Live[MaskSlot]);
+          eraseReplacedInst(Rec.MaskLoad);
+          eraseReplacedInst(Rec.GCDataLoad);
+        } else if (Live[ES_GCData]) {
+          Rec.GCDataLoad->replaceAllUsesWith(Live[ES_GCData]);
+          eraseReplacedInst(Rec.GCDataLoad);
+          Live[MaskSlot] = Rec.MaskLoad;
+        } else {
+          Live[ES_GCData] = Rec.GCDataLoad;
+          Live[MaskSlot] = Rec.MaskLoad;
+        }
+
+        // Determine which currently live slots are needed by later barriers.
+        unsigned KeepBits = 0;
+        bool FutureNeedsUncachedMask = false;
+        for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+          if (!(Future & (1u << S)))
+            continue;
+          if (Live[S])
+            KeepBits |= (1u << S);
+          else
+            FutureNeedsUncachedMask = true;
+        }
+        if (Live[ES_GCData] &&
+            ((Future & (1u << ES_GCData)) || FutureNeedsUncachedMask))
+          KeepBits |= (1u << ES_GCData);
+
+        if (KeepBits == 0) {
+          std::fill(std::begin(Live), std::end(Live), nullptr);
+          continue;
+        }
+
+        // Reload kept slots on every slow edge (gcMarked, loadAccessor) after
+        // the slow call, then merge via PHI at JoinBB (loadFinish).
+        DenseMap<BasicBlock *, Value *> EdgeVals[ES_Count];
+        for (unsigned S = 0; S < ES_Count; ++S)
+          if (KeepBits & (1u << S))
+            EdgeVals[S][Rec.ReadFastArmBB] = Live[S];
+
+        for (BasicBlock *SlowBB : Rec.SlowBBs) {
+          IRBuilder<> SlowB(SlowBB->getTerminator());
+          Value *SlowGC = loadThreadGCData(SlowB, M, NullSlot);
+          SlowGC->setName("cj.gcdata.slow");
+          Tracker.KnownGCDataLoads.insert(cast<Instruction>(SlowGC));
+          if (KeepBits & (1u << ES_GCData))
+            EdgeVals[ES_GCData][SlowBB] = SlowGC;
+          for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+            if (!(KeepBits & (1u << S)))
+              continue;
+            EpochSlot Slot = static_cast<EpochSlot>(S);
+            EdgeVals[Slot][SlowBB] = loadThreadMaskTyped(
+                SlowB, SlowGC, getEpochMaskOffset(Slot),
+                getEpochSlotType(M, Slot),
+                (getEpochSlotName(Slot) + ".slow").str());
+          }
+        }
+
+        Value *NextLive[ES_Count] = {};
+        for (unsigned S = 0; S < ES_Count; ++S) {
+          if (!(KeepBits & (1u << S)))
+            continue;
+          EpochSlot Slot = static_cast<EpochSlot>(S);
+          PHINode *JoinPhi = PHINode::Create(
+              getEpochSlotType(M, Slot), pred_size(Rec.JoinBB),
+              getEpochSlotName(Slot) + ".epoch", &Rec.JoinBB->front());
+          for (BasicBlock *Pred : predecessors(Rec.JoinBB))
+            JoinPhi->addIncoming(EdgeVals[Slot].lookup(Pred), Pred);
+          NextLive[Slot] = JoinPhi;
+        }
+        std::copy(std::begin(NextLive), std::end(NextLive), std::begin(Live));
+        continue;
+      }
+
+      // StoreFast
+      if (Live[ES_GCData]) {
+        Rec.GCDataLoad->replaceAllUsesWith(Live[ES_GCData]);
+        eraseReplacedInst(Rec.GCDataLoad);
+      } else {
+        Live[ES_GCData] = Rec.GCDataLoad;
+      }
+      if (Live[ES_StoreBad]) {
+        Rec.MaskLoad->replaceAllUsesWith(Live[ES_StoreBad]);
+        eraseReplacedInst(Rec.MaskLoad);
+      } else {
+        Live[ES_StoreBad] = Rec.MaskLoad;
+      }
+
+      BasicBlock *StoreSlowBB = Rec.SlowBBs[0];
+      BasicBlock *StoreAccessorBB =
+          Rec.SlowBBs.size() > 1 ? Rec.SlowBBs[1] : nullptr;
+
+      // Determine masks to carry through StoreFinishBB.
+      unsigned FinishMaskBits = 0;
+      const bool ReusePreStoreGood = (Live[ES_StoreGood] != nullptr);
+      if (ReusePreStoreGood)
+        FinishMaskBits |= (1u << ES_StoreGood);
+      for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+        if (S == ES_StoreGood)
+          continue;
+        if (Live[S] && (Future & (1u << S)))
+          FinishMaskBits |= (1u << S);
+      }
+
+      // Reload needed masks in StoreSlowBB right after StoreSlowReload.
+      Value *SlowMaskVals[ES_Count] = {};
+      if (FinishMaskBits) {
+        IRBuilder<> SlowB(Rec.StoreSlowReload->getNextNode());
+        for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+          if (!(FinishMaskBits & (1u << S)))
+            continue;
+          EpochSlot Slot = static_cast<EpochSlot>(S);
+          SlowMaskVals[Slot] = loadThreadMaskTyped(
+              SlowB, Rec.StoreSlowReload, getEpochMaskOffset(Slot),
+              getEpochSlotType(M, Slot),
+              (getEpochSlotName(Slot) + ".slow").str());
+        }
+      }
+
+      Value *FinishVals[ES_Count] = {};
+      FinishVals[ES_GCData] = Rec.StoreFinishGCPhi;
+      for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+        if (!(FinishMaskBits & (1u << S)))
+          continue;
+        EpochSlot Slot = static_cast<EpochSlot>(S);
+        PHINode *FinPhi = PHINode::Create(
+            getEpochSlotType(M, Slot), pred_size(Rec.StoreFinishBB),
+            getEpochSlotName(Slot) + ".epoch", &Rec.StoreFinishBB->front());
+        for (BasicBlock *Pred : predecessors(Rec.StoreFinishBB))
+          FinPhi->addIncoming(
+              Pred == StoreSlowBB ? SlowMaskVals[Slot] : Live[Slot], Pred);
+        FinishVals[Slot] = FinPhi;
+      }
+
+      if (ReusePreStoreGood) {
+        Rec.StoreGoodLoad->replaceAllUsesWith(FinishVals[ES_StoreGood]);
+        eraseReplacedInst(Rec.StoreGoodLoad);
+      } else {
+        FinishVals[ES_StoreGood] = Rec.StoreGoodLoad;
+      }
+
+      // Determine what remains live at JoinBB (storeDone) for later barriers.
+      unsigned KeepBits = 0;
+      bool FutureNeedsUncachedMask = false;
+      for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+        if (!(Future & (1u << S)))
+          continue;
+        if (FinishVals[S])
+          KeepBits |= (1u << S);
+        else
+          FutureNeedsUncachedMask = true;
+      }
+      if ((Future & (1u << ES_GCData)) || FutureNeedsUncachedMask)
+        KeepBits |= (1u << ES_GCData);
+
+      if (KeepBits == 0) {
+        if (Rec.StoreFinishGCPhi && Rec.StoreFinishGCPhi->use_empty())
+          Rec.StoreFinishGCPhi->eraseFromParent();
+        std::fill(std::begin(Live), std::end(Live), nullptr);
+        continue;
+      }
+
+      if (!StoreAccessorBB) {
+        // storeFinish is the sole predecessor of storeDone.
+        for (unsigned S = 0; S < ES_Count; ++S)
+          Live[S] = (KeepBits & (1u << S)) ? FinishVals[S] : nullptr;
+        if (!(KeepBits & (1u << ES_GCData)) && Rec.StoreFinishGCPhi &&
+            Rec.StoreFinishGCPhi->use_empty())
+          Rec.StoreFinishGCPhi->eraseFromParent();
+      } else {
+        // Reload kept slots on storeAccessor after CJ_MCC_WriteRefField, then
+        // merge at storeDone.
+        Value *AccVals[ES_Count] = {};
+        IRBuilder<> AccB(StoreAccessorBB->getTerminator());
+        Value *AccGC = loadThreadGCData(AccB, M, NullSlot);
+        AccGC->setName("cj.gcdata.slow");
+        Tracker.KnownGCDataLoads.insert(cast<Instruction>(AccGC));
+        AccVals[ES_GCData] = AccGC;
+        for (unsigned S = ES_LoadBad; S < ES_Count; ++S) {
+          if (!(KeepBits & (1u << S)))
+            continue;
+          EpochSlot Slot = static_cast<EpochSlot>(S);
+          AccVals[Slot] = loadThreadMaskTyped(
+              AccB, AccGC, getEpochMaskOffset(Slot),
+              getEpochSlotType(M, Slot),
+              (getEpochSlotName(Slot) + ".slow").str());
+        }
+        Value *NextLive[ES_Count] = {};
+        for (unsigned S = 0; S < ES_Count; ++S) {
+          if (!(KeepBits & (1u << S)))
+            continue;
+          EpochSlot Slot = static_cast<EpochSlot>(S);
+          PHINode *DonePhi = PHINode::Create(
+              getEpochSlotType(M, Slot), pred_size(Rec.JoinBB),
+              getEpochSlotName(Slot) + ".epoch", &Rec.JoinBB->front());
+          for (BasicBlock *Pred : predecessors(Rec.JoinBB))
+            DonePhi->addIncoming(
+                Pred == StoreAccessorBB ? AccVals[Slot] : FinishVals[Slot],
+                Pred);
+          NextLive[Slot] = DonePhi;
+        }
+        std::copy(std::begin(NextLive), std::end(NextLive), std::begin(Live));
+      }
+    }
+    I = J + 1;
+  }
+}
+
+static void optimizeGCEpoch(Function &F, BarrierEpochTracker &Tracker) {
+  if (Tracker.Records.empty())
+    return;
+  SmallPtrSet<BasicBlock *, 32> HoistedLoopBlocks;
+  hoistCallFreeLoopsGCEpoch(F, Tracker, HoistedLoopBlocks);
+  cacheSameBlockGCEpoch(F, Tracker, HoistedLoopBlocks);
+}
 
 /// CJBarrierLowering - This pass rewrites calls to the llvm.gcread or
 /// llvm.gcwrite intrinsics, replacing them with simple loads and stores as
@@ -1606,10 +2413,9 @@ class CJBarrierLowering : public FunctionPass {
   void splitFastPathAndSlowPath(CallBase *ReadInst, BasicBlock *SplitBB,
                                 Value *Condition, Instruction *PtrToInt,
                                 const DebugLoc &Loc);
-  bool writeBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers,
-                            const SmallPtrSetImpl<CallInst *> &HeapSlots);
-  bool readBarrierFastPath(Function &F, SetVector<CallInst *> &Barriers,
-                            const SmallPtrSetImpl<CallInst *> &HeapSlots);
+  bool lowerFastPathBarriers(Function &F, SetVector<CallInst *> &Barriers,
+                             const SmallPtrSetImpl<CallInst *> &HeapSlots,
+                             BarrierEpochTracker &Tracker);
   void doLowering(Function &F);
 
 public:
@@ -1651,25 +2457,49 @@ void CJBarrierLowering::getAnalysisUsage(AnalysisUsage &AU) const {
   FunctionPass::getAnalysisUsage(AU);
 }
 
-bool CJBarrierLowering::writeBarrierFastPath(
+// Lower read and write barrier fast paths in strict program order so each
+// lowered barrier's EntryBB/JoinBB chain stays stable for GC-Epoch caching.
+bool CJBarrierLowering::lowerFastPathBarriers(
     Function &F, SetVector<CallInst *> &Barriers,
-    const SmallPtrSetImpl<CallInst *> &HeapSlots) {
+    const SmallPtrSetImpl<CallInst *> &HeapSlots,
+    BarrierEpochTracker &Tracker) {
   bool ReadsGCState = false;
   if (EnableTaggedPointer && !CangjieJIT) {
-    WriteBarrier WB(F);
+    ReadBarrier RB(F, Tracker);
+    WriteBarrier WB(F, Tracker);
     SmallVector<CallInst *, 8> Elided;
     for (CallInst *CI : Barriers) {
       if (!CI->getParent())
         continue;
-      if (CI->getIntrinsicID() != Intrinsic::cj_gcwrite_ref)
+      unsigned ID = CI->getIntrinsicID();
+      if (ID == Intrinsic::cj_gcread_ref ||
+          ID == Intrinsic::cj_gcread_weakref ||
+          ID == Intrinsic::cj_gcread_static_ref) {
+        Value *Slot = ID == Intrinsic::cj_gcread_weakref
+            ? CI->getArgOperand(GCReadRef::FieldPtr) : getPointerArg(CI);
+        ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
+        if (RB.readFastPath(CI, Slot, HeapSlots.contains(CI)))
+          Elided.push_back(CI);
         continue;
-      // Without an elision proof, unknown accesses use the runtime accessor.
-      if (storeStrength(CI) == GCWriteRef::Unknown &&
-          !CI->getMetadata(BarrierElidedMD))
+      }
+      if (ID == Intrinsic::cj_atomic_load) {
+        if (auto AO = dyn_cast<ConstantInt>(getAtomicOrder(CI))) {
+          ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
+          if (RB.readFastPath(CI, CI->getArgOperand(AtomicLoad::Field), false,
+                              AO->getZExtValue()))
+            Elided.push_back(CI);
+        }
         continue;
-      ReadsGCState = true;
-      if (WB.storeFastPath(CI, HeapSlots.contains(CI)))
-        Elided.push_back(CI);
+      }
+      if (ID == Intrinsic::cj_gcwrite_ref) {
+        // Without an elision proof, unknown accesses use the runtime accessor.
+        if (storeStrength(CI) == GCWriteRef::Unknown &&
+            !CI->getMetadata(BarrierElidedMD))
+          continue;
+        ReadsGCState = true;
+        if (WB.storeFastPath(CI, HeapSlots.contains(CI)))
+          Elided.push_back(CI);
+      }
     }
     for (CallInst *CI : Elided)
       Barriers.remove(CI);
@@ -1696,59 +2526,6 @@ bool CJBarrierLowering::writeBarrierFastPath(
       CI->eraseFromParent();
     }
   }
-  return ReadsGCState;
-}
-
-// do the following conversion:
-//   %val = call void @llvm.cj.gcread.ref
-// =====>
-//   %0 = load i8 addrspace1*, i8 addrspace1* addrspace1* %RefFieldPtr
-//   %1 = ptrtoint i8 addrspace1* %0 to i64
-//   %2 = and i64 %1, %thread.load_bad (weak uses thread.mark_bad)
-//   %3 = icmp eq i64 %2, 0
-//   br i1 %3, label %gcNoMarked label %gcMarked
-// gcNoMarked:
-//   %val1 = lshr %0, @g_cjLoadShift
-//   br label %loadFinish
-// gcMarked:
-//   %val2 = call @CJ_MCC_LoadBarrierOnOopFieldPreloaded(%0, %slot)
-//   br label %loadFinish
-// loadFinish:
-//   %val = phi [%val1, gcNoMarked], [%val2, gcMarked]
-bool CJBarrierLowering::readBarrierFastPath(
-    Function &F, SetVector<CallInst *> &Barriers,
-    const SmallPtrSetImpl<CallInst *> &HeapSlots) {
-  if (!EnableTaggedPointer || CangjieJIT)
-    return false;
-
-  bool ReadsGCState = false;
-  ReadBarrier RB(F);
-  SmallVector<CallInst *, 8> Elided;
-  for (CallInst *CI : Barriers) {
-    if (!CI->getParent())
-      continue;
-    unsigned ID = CI->getIntrinsicID();
-    if (ID == Intrinsic::cj_gcread_ref ||
-        ID == Intrinsic::cj_gcread_weakref ||
-        ID == Intrinsic::cj_gcread_static_ref) {
-      Value *Slot = ID == Intrinsic::cj_gcread_weakref
-          ? CI->getArgOperand(GCReadRef::FieldPtr) : getPointerArg(CI);
-      ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
-      if (RB.readFastPath(CI, Slot, HeapSlots.contains(CI)))
-        Elided.push_back(CI);
-      continue;
-    }
-    if (ID == Intrinsic::cj_atomic_load) {
-      if (auto AO = dyn_cast<ConstantInt>(getAtomicOrder(CI))) {
-        ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
-        if (RB.readFastPath(CI, CI->getArgOperand(AtomicLoad::Field), false,
-                            AO->getZExtValue()))
-          Elided.push_back(CI);
-      }
-    }
-  }
-  for (CallInst *CI : Elided)
-    Barriers.remove(CI);
   return ReadsGCState;
 }
 
@@ -1972,10 +2749,13 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
         HeapSlots.insert(CI);
     }
 
-  bool ReadsGCState = readBarrierFastPath(F, Barriers, HeapSlots);
-  ReadsGCState |= writeBarrierFastPath(F, Barriers, HeapSlots);
+  BarrierEpochTracker EpochTracker;
+  bool ReadsGCState =
+      lowerFastPathBarriers(F, Barriers, HeapSlots, EpochTracker);
   doLowering(F);
-  if (ReadsGCState)
+  if (ReadsGCState) {
+    optimizeGCEpoch(F, EpochTracker);
     modelGCStateAtCalls(F);
+  }
   return true;
 }

@@ -9,14 +9,13 @@ define void @p01_write(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK: storeFast:
 ; CHECK: load i16
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
-; CHECK: %cj.store.bad = and i64
+; CHECK: %cj.store.bad = and i32
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
 ; CHECK: storeFinish:
 ; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: [[VALUE:%.*]] = ptrtoint i8 addrspace(1)* %value to i64
-; CHECK: [[SHIFT:%.*]] = load i64, i64* @g_cjLoadShift
-; CHECK: [[ADDRESS:%.*]] = shl i64 [[VALUE]], [[SHIFT]]
+; CHECK: [[ADDRESS:%.*]] = shl i64 [[VALUE]], 16
 ; CHECK: [[WORD:%.*]] = or i64 [[ADDRESS]], %cj.storegoodmask
 ; CHECK: store atomic i64 [[WORD]]
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
@@ -32,8 +31,7 @@ define i8 addrspace(1)* @p01_read(i8 addrspace(1)* %base,
 ; CHECK: and i64 {{.*}}, %cj.loadbadmask
 ; CHECK: br i1 {{.*}}, label %gcNoMarked, label %gcMarked
 ; CHECK: gcNoMarked:
-; CHECK-NEXT: [[READSHIFT:%.*]] = load i64, i64* @g_cjLoadShift
-; CHECK-NEXT: [[READADDR:%.*]] = lshr i64 {{%.*}}, [[READSHIFT]]
+; CHECK-NEXT: [[READADDR:%.*]] = lshr i64 {{%.*}}, 16
 ; CHECK-NEXT: [[PLAIN:%.*]] = inttoptr i64 [[READADDR]] to i8 addrspace(1)*
   %value = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %base,
                        i8 addrspace(1)* addrspace(1)* %slot)

@@ -17,7 +17,7 @@ target datalayout = "e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 
 ; CHECK-LABEL: @half(
 ; CHECK: [[LEN:%.*]] = freeze i64 %n
-; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 2048
+; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 8192
 ; CHECK-NEXT: br i1 [[FITS]], label %array.fast, label %array.slow
 ; CHECK: [[PAY:%.*]] = shl nuw i64 [[LEN]], 1
 ; CHECK-NEXT: [[PAD:%.*]] = add i64 [[PAY]], 23
@@ -40,7 +40,7 @@ define i8 addrspace(1)* @half(i64 %n) alwaysinline gc "cangjie" {
 
 ; CHECK-LABEL: @word(
 ; CHECK: [[LEN:%.*]] = freeze i64 %n
-; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 1024
+; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 4096
 ; CHECK-NEXT: br i1 [[FITS]], label %array.fast, label %array.slow
 ; CHECK: [[PAY:%.*]] = shl nuw i64 [[LEN]], 2
 ; CHECK-NEXT: [[PAD:%.*]] = add i64 [[PAY]], 23
@@ -63,7 +63,7 @@ define i8 addrspace(1)* @word(i64 %n) alwaysinline gc "cangjie" {
 
 ; CHECK-LABEL: @wide(
 ; CHECK: [[LEN:%.*]] = freeze i64 %n
-; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 512
+; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 2048
 ; CHECK-NEXT: br i1 [[FITS]], label %array.fast, label %array.slow
 ; CHECK: [[PAY:%.*]] = shl nuw i64 [[LEN]], 3
 ; CHECK-NEXT: [[PAD:%.*]] = add i64 [[PAY]], 23
@@ -86,7 +86,7 @@ define i8 addrspace(1)* @wide(i64 %n) alwaysinline gc "cangjie" {
 
 ; CHECK-LABEL: @refs(
 ; CHECK: [[LEN:%.*]] = freeze i64 %n
-; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 512
+; CHECK-NEXT: [[FITS:%.*]] = icmp ult i64 [[LEN]], 2048
 ; CHECK-NEXT: br i1 [[FITS]], label %array.fast, label %array.slow
 ; CHECK: [[PAY:%.*]] = shl nuw i64 [[LEN]], 3
 ; CHECK-NEXT: [[PAD:%.*]] = add i64 [[PAY]], 23
@@ -118,19 +118,19 @@ define i8 addrspace(1)* @zero() gc "cangjie" {
 
 ; BOUND-LABEL: @last(
 ; BOUND-NOT: br i1
-; BOUND: @CJ_MCC_NewObjArray({{.*}}i64 511, i64 4104)
+; BOUND: @CJ_MCC_NewObjArray({{.*}}i64 2047, i64 16392)
 ; BOUND-NEXT: ret
 define i8 addrspace(1)* @last() gc "cangjie" {
-  %p = call i8 addrspace(1)* @refs(i64 511)
+  %p = call i8 addrspace(1)* @refs(i64 2047)
   ret i8 addrspace(1)* %p
 }
 
 ; BOUND-LABEL: @limit(
 ; BOUND-NOT: br i1
-; BOUND: @CJ_MCC_NewObjArray({{.*}}i64 512, i64 poison)
+; BOUND: @CJ_MCC_NewObjArray({{.*}}i64 2048, i64 poison)
 ; BOUND-NEXT: ret
 define i8 addrspace(1)* @limit() gc "cangjie" {
-  %p = call i8 addrspace(1)* @refs(i64 512)
+  %p = call i8 addrspace(1)* @refs(i64 2048)
   ret i8 addrspace(1)* %p
 }
 

@@ -24,18 +24,18 @@ declare void @llvm.cj.gcwrite.struct.p0i8.i64(i8 addrspace(1)*, i8 addrspace(1)*
 ; ASM-LABEL: clear_entry40:
 ; ASM: movq 96(%r15), [[OLD_DATA40_0:%[a-z0-9]+]]
 ; ASM: movzwl ([[SLOT40_0:%[a-z0-9]+]]), [[OLD40_0:%[a-z0-9]+]]
-; ASM-NEXT: testl [[OLD40_0]], 32([[OLD_DATA40_0]])
+; ASM: movl 32([[OLD_DATA40_0]]), [[BAD40:%[a-z0-9]+]]
+; ASM-NEXT: testl [[BAD40]], [[OLD40_0]]
 ; ASM: CJ_MCC_StoreBarrierOnHeapField@PLT
 ; ASM: movq 96(%r15), [[GOOD_DATA40_0:%[a-z0-9]+]]
 ; ASM: movq 24([[GOOD_DATA40_0]]), [[COLORED40_0:%[a-z0-9]+]]
 ; ASM-NEXT: movq [[COLORED40_0]], ([[SLOT40_0]])
-; ASM: movq 96(%r15), [[OLD_DATA40_1:%[a-z0-9]+]]
 ; ASM: movzwl ([[SLOT40_1:%[a-z0-9]+]]), [[OLD40_1:%[a-z0-9]+]]
-; ASM-NEXT: testl [[OLD40_1]], 32([[OLD_DATA40_1]])
+; ASM-NEXT: testl [[BAD40]], [[OLD40_1]]
 ; ASM: CJ_MCC_StoreBarrierOnHeapField@PLT
 ; ASM: movq 96(%r15), [[GOOD_DATA40_1:%[a-z0-9]+]]
 ; ASM: movq 24([[GOOD_DATA40_1]]), [[COLORED40_1:%[a-z0-9]+]]
-; ASM-NEXT: movq [[COLORED40_1]], ([[SLOT40_1]])
+; ASM: movq [[COLORED40_1]], ([[SLOT40_1]])
 ; ASM-COUNT-2: callq CJ_MCC_WriteRefField_Strong
 define void @clear_entry40(i8 addrspace(1)* %base) gc "cangjie" {
   %source = alloca %Entry40, align 8
@@ -54,18 +54,18 @@ define void @clear_entry40(i8 addrspace(1)* %base) gc "cangjie" {
 ; ASM-LABEL: clear_entry48:
 ; ASM: movq 96(%r15), [[OLD_DATA48_0:%[a-z0-9]+]]
 ; ASM: movzwl ([[SLOT48_0:%[a-z0-9]+]]), [[OLD48_0:%[a-z0-9]+]]
-; ASM-NEXT: testl [[OLD48_0]], 32([[OLD_DATA48_0]])
+; ASM: movl 32([[OLD_DATA48_0]]), [[BAD48:%[a-z0-9]+]]
+; ASM-NEXT: testl [[BAD48]], [[OLD48_0]]
 ; ASM: CJ_MCC_StoreBarrierOnHeapField@PLT
 ; ASM: movq 96(%r15), [[GOOD_DATA48_0:%[a-z0-9]+]]
 ; ASM: movq 24([[GOOD_DATA48_0]]), [[COLORED48_0:%[a-z0-9]+]]
 ; ASM-NEXT: movq [[COLORED48_0]], ([[SLOT48_0]])
-; ASM: movq 96(%r15), [[OLD_DATA48_1:%[a-z0-9]+]]
 ; ASM: movzwl ([[SLOT48_1:%[a-z0-9]+]]), [[OLD48_1:%[a-z0-9]+]]
-; ASM-NEXT: testl [[OLD48_1]], 32([[OLD_DATA48_1]])
+; ASM-NEXT: testl [[BAD48]], [[OLD48_1]]
 ; ASM: CJ_MCC_StoreBarrierOnHeapField@PLT
 ; ASM: movq 96(%r15), [[GOOD_DATA48_1:%[a-z0-9]+]]
 ; ASM: movq 24([[GOOD_DATA48_1]]), [[COLORED48_1:%[a-z0-9]+]]
-; ASM-NEXT: movq [[COLORED48_1]], ([[SLOT48_1]])
+; ASM: movq [[COLORED48_1]], ([[SLOT48_1]])
 ; ASM-COUNT-2: callq CJ_MCC_WriteRefField_Strong
 define void @clear_entry48(i8 addrspace(1)* %base) gc "cangjie" {
   %source = alloca %Entry48, align 8

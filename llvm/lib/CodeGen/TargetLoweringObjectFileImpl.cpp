@@ -115,6 +115,7 @@ TargetLoweringObjectFileELF::TargetLoweringObjectFileELF() {
 void TargetLoweringObjectFileELF::Initialize(MCContext &Ctx,
                                              const TargetMachine &TgtM) {
   TargetLoweringObjectFile::Initialize(Ctx, TgtM);
+  Used.clear();
 
   CodeModel::Model CM = TgtM.getCodeModel();
   InitializeELF(TgtM.Options.UseInitArray);
@@ -295,6 +296,7 @@ void TargetLoweringObjectFileELF::Initialize(MCContext &Ctx,
 }
 
 void TargetLoweringObjectFileELF::getModuleMetadata(Module &M) {
+  Used.clear();
   SmallVector<GlobalValue *, 4> Vec;
   collectUsedGlobalVariables(M, Vec, false);
   for (GlobalValue *GV : Vec)
@@ -373,6 +375,9 @@ void TargetLoweringObjectFileELF::emitModuleMetadata(MCStreamer &Streamer,
   }
 
   emitCGProfileMetadata(Streamer, M);
+  // Scope Used to the current module so a reused TargetMachine never retains
+  // GlobalObject pointers after doFinalization.
+  Used.clear();
 }
 
 MCSymbol *TargetLoweringObjectFileELF::getCFIPersonalitySymbol(

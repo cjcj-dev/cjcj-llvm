@@ -12,8 +12,7 @@ define i8 addrspace(1)* @roundtrip(i8 addrspace(1)* %value,
 ; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NEXT: [[LOADED:%.*]] = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %slot, {{.*}}!cj.colored.value
 ; CHECK-NEXT: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* [[LOADED]] to i64
-; CHECK-NEXT: %cj.load.shift = load i64, i64* @g_cjLoadShift
-; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], %cj.load.shift
+; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], 16
 ; CHECK-NEXT: [[PTR:%.*]] = inttoptr i64 %cj.load.address to i8 addrspace(1)*
 ; CHECK-NEXT: ret i8 addrspace(1)* [[PTR]]
   %slot = bitcast i8 addrspace(1)* %slot.raw to i8 addrspace(1)* addrspace(1)*

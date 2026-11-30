@@ -9,9 +9,9 @@ define void @strong(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK: storeFast:
 ; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: [[MASKADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 32
-; CHECK: [[MASKPTR:%.*]] = bitcast i8* [[MASKADDR]] to i64*
-; CHECK: %cj.storebadmask = load i64, i64* [[MASKPTR]]
-; CHECK: %cj.store.bad = and i64 %cj.store.prev.low, %cj.storebadmask
+; CHECK: [[MASKPTR:%.*]] = bitcast i8* [[MASKADDR]] to i32*
+; CHECK: %cj.storebadmask = load i32, i32* [[MASKPTR]]
+; CHECK: %cj.store.bad = and i32 %cj.store.prev.low, %cj.storebadmask
 ; CHECK: br i1 {{.*}}, label %storeFinish, label %storeMedium
 ; CHECK: storeMedium:
 ; CHECK: load i64, i64* @g_cjStoreBarrierBufferCurrentOffset

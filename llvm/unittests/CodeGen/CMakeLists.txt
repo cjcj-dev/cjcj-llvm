@@ -22,6 +22,7 @@ add_llvm_unittest(CodeGenTests
   DIEHashTest.cpp
   DIETest.cpp
   DwarfStringPoolEntryRefTest.cpp
+  ELFUsedMetadataIsolationTest.cpp
   InstrRefLDVTest.cpp
   LowLevelTypeTest.cpp
   LexicalScopesTest.cpp

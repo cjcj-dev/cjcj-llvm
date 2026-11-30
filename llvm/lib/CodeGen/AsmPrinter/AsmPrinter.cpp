@@ -2056,6 +2056,12 @@ bool AsmPrinter::doFinalization(Module &M) {
   // we can conditionalize accesses based on whether or not it is nullptr.
   MF = nullptr;
 
+  // Refresh module-level metadata (e.g. @llvm.used entries appended during
+  // FunctionPass lowering such as CJBarrierLowering) before emitting globals
+  // so ELF SHF_GNU_RETAIN is applied to late-added retained globals.
+  const_cast<TargetLoweringObjectFile &>(getObjFileLowering())
+      .getModuleMetadata(M);
+
   // Gather all GOT equivalent globals in the module. We really need two
   // passes over the globals: one to compute and another to avoid its emission
   // in EmitGlobalVariable, otherwise we would not be able to handle cases

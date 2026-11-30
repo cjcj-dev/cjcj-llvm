@@ -17,8 +17,7 @@ define void @elided_store(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
 ; CHECK: %cj.storegoodmask = load i64
 ; CHECK: %cj.store.new.bits = ptrtoint
-; CHECK: load i64, i64* @g_cjLoadShift
-; CHECK: shl i64 %cj.store.new.bits, %cj.store.shift
+; CHECK: shl i64 %cj.store.new.bits, 16
 ; CHECK: %cj.store.colored = or i64 {{.*}}, %cj.storegoodmask
 ; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NEXT: ret void
@@ -37,8 +36,7 @@ define void @elided_unknown_store(i8 addrspace(1)* %value, i8 addrspace(1)* %bas
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 24
 ; CHECK: %cj.storegoodmask = load i64
 ; CHECK: %cj.store.new.bits = ptrtoint
-; CHECK: load i64, i64* @g_cjLoadShift
-; CHECK: shl i64 %cj.store.new.bits, %cj.store.shift
+; CHECK: shl i64 %cj.store.new.bits, 16
 ; CHECK: %cj.store.colored = or i64 {{.*}}, %cj.storegoodmask
 ; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NEXT: ret void
@@ -52,7 +50,7 @@ define void @ordinary_store(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK-LABEL: define void @ordinary_store(
 ; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
-; CHECK: %cj.storebadmask = load i64
+; CHECK: %cj.storebadmask = load i32
 ; CHECK: load i64, i64* @g_cjStoreBarrierBufferCurrentOffset
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField(
 ; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
@@ -85,8 +83,7 @@ define i8 addrspace(1)* @elided_load(i8 addrspace(1)* %base, i8 addrspace(1)* %s
 ; CHECK-NEXT: %slot = bitcast i8 addrspace(1)* %slot.address to i8 addrspace(1)* addrspace(1)*
 ; CHECK-NEXT: [[LOAD:%.*]] = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %slot, {{.*}}!cj.colored.value
 ; CHECK-NEXT: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* [[LOAD]] to i64
-; CHECK-NEXT: %cj.load.shift = load i64, i64* @g_cjLoadShift
-; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], %cj.load.shift
+; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], 16
 ; CHECK-NEXT: [[VALUE:%.*]] = inttoptr i64 %cj.load.address to i8 addrspace(1)*
 ; CHECK-NEXT: ret i8 addrspace(1)* [[VALUE]]
   %value = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot), !cj.barrier.elided !0
@@ -111,8 +108,7 @@ define i8 addrspace(1)* @elided_static_load() gc "cangjie" {
 ; CHECK-LABEL: define i8 addrspace(1)* @elided_static_load(
 ; CHECK-NEXT: [[LOAD:%.*]] = load i8 addrspace(1)*, i8 addrspace(1)** @static_slot{{.*}}!cj.colored.value
 ; CHECK-NEXT: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* [[LOAD]] to i64
-; CHECK-NEXT: %cj.load.shift = load i64, i64* @g_cjLoadShift
-; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], %cj.load.shift
+; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], 16
 ; CHECK-NEXT: [[VALUE:%.*]] = inttoptr i64 %cj.load.address to i8 addrspace(1)*
 ; CHECK-NEXT: ret i8 addrspace(1)* [[VALUE]]
   %value = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** @static_slot), !cj.barrier.elided !0
@@ -125,8 +121,7 @@ define i8 addrspace(1)* @elided_atomic_load(i8 addrspace(1)* %base, i8 addrspace
 ; CHECK-NEXT: %slot = bitcast i8 addrspace(1)* %slot.address to i8 addrspace(1)* addrspace(1)*
 ; CHECK-NEXT: [[LOAD:%.*]] = load atomic i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %slot{{.*}}!cj.colored.value
 ; CHECK-NEXT: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* [[LOAD]] to i64
-; CHECK-NEXT: %cj.load.shift = load i64, i64* @g_cjLoadShift
-; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], %cj.load.shift
+; CHECK-NEXT: %cj.load.address = lshr i64 [[BITS]], 16
 ; CHECK-NEXT: [[VALUE:%.*]] = inttoptr i64 %cj.load.address to i8 addrspace(1)*
 ; CHECK-NEXT: ret i8 addrspace(1)* [[VALUE]]
   %value = call i8 addrspace(1)* @llvm.cj.atomic.load(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 5), !cj.barrier.elided !0

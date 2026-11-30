@@ -45,13 +45,13 @@
 ; COMMON-NEXT: br label %storeFinish
 ; COMMON: storeFinish:
 ; COMMON: %cj.storegoodmask = load i64,
-; COMMON: %cj.store.shift = load i64, i64* @g_cjLoadShift
+; COMMON: shl i64 %cj.store.new.bits, {{16|%cj.store.shift}}
 ; COMMON: %cj.store.colored = or i64 {{.*}}, %cj.storegoodmask
 ; COMMON: store atomic i64 %cj.store.colored
 ; ASM-LABEL: strong:
 ; ASM: 824(
 ; ASM: CJ_MCC_StoreBarrierOnHeapField
-; ASM: g_cjLoadShift
+; ASM: shlq $16,
 define void @strong(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
                     i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1)

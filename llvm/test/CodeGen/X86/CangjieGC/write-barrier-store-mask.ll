@@ -6,15 +6,14 @@
 ; CHECK: storeFast:
 ; CHECK: load i16
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
-; CHECK: %cj.store.bad = and i64
+; CHECK: %cj.store.bad = and i32
 ; CHECK: br i1 {{.*}}, label %storeFinish, label %storeMedium
 ; CHECK: storeSlow:
 ; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
 ; CHECK: storeFinish:
 ; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* %val to i64
-; CHECK: [[SHIFT:%.*]] = load i64, i64* @g_cjLoadShift
-; CHECK: [[NEW:%.*]] = shl i64 [[BITS]], [[SHIFT]]
+; CHECK: [[NEW:%.*]] = shl i64 [[BITS]], 16
 ; CHECK: [[WORD:%.*]] = or i64 [[NEW]], %cj.storegoodmask
 ; CHECK: store atomic i64 [[WORD]]
 ; CHECK-NOT: CJ_MCC_PostWriteRefField
