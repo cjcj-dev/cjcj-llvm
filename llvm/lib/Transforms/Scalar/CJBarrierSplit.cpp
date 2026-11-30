@@ -309,6 +309,16 @@ public:
     return false;
   }
 
+  // !cj.heap.slot on gcread.struct/gcwrite.struct states that the whole
+  // record storage is a managed-heap field; every split ref slot lies inside
+  // that storage, so the domain proof carries over unchanged. Only the
+  // BaseObj (gcread.ref/gcwrite.ref) forms consume it (CJBarrierLowering
+  // isHeapFieldSlot); static-ref forms have no owner and are left untagged.
+  void propagateHeapSlot(CallInst *Ref) {
+    if (MDNode *MD = Barrier->getMetadata("cj.heap.slot"))
+      Ref->setMetadata("cj.heap.slot", MD);
+  }
+
   void createReadRefByOffset(uint64_t RefPos) {
     auto [DstPtr, SrcPtr] = maybeCreateGEPByOffset(RefPos);
     Type *Int8AS1Ty = IRB.getInt8PtrTy(1);
@@ -318,6 +328,7 @@ public:
       SrcCast = IRB.CreateBitCast(SrcPtr, Int8AS1Ty->getPointerTo(1));
       Function *Callee = Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_ref);
       ReadRef = IRB.CreateCall(Callee, {BaseObj, SrcCast});
+      propagateHeapSlot(ReadRef);
     } else {
       SrcCast = IRB.CreateBitCast(SrcPtr, Int8AS1Ty->getPointerTo(0));
       Function *Callee =
@@ -362,6 +373,7 @@ public:
       // the holder's Reference type.
       WriteRef = IRB.CreateCall(
           Callee, {LI, BaseObj, DstCast, IRB.getInt32(GCWriteRef::Strong)});
+      propagateHeapSlot(WriteRef);
     } else {
       DstCast = IRB.CreateBitCast(DstPtr, Int8AS1Ty->getPointerTo());
       Function *Callee =
