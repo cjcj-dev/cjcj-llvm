@@ -95,3 +95,84 @@ cold:
   call void @throw_it(%String* %p)
   unreachable
 }
+
+%Pair = type { i8 addrspace(1)*, i8 addrspace(1)* }
+%Box = type { i8 addrspace(1)* }
+
+declare void @consume_pair(%Pair*)
+declare void @consume_box(%Box*)
+
+; A vector zero fills both slots but defines neither field for liveness.
+; CHECK-LABEL: define void @vector_pair(
+; CHECK: allocas:
+; CHECK: store <2 x i64> zeroinitializer
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
+define void @vector_pair(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Pair, align 8
+  %raw = bitcast %Pair* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 16, i1 false)
+  %v = bitcast %Pair* %s to <2 x i64>*
+  store <2 x i64> zeroinitializer, <2 x i64>* %v, align 8
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_pair(%Pair* %s)
+  ret void
+}
+
+; One recognized definition cannot justify moving either store.
+; CHECK-LABEL: define void @mixed_pair(
+; CHECK: allocas:
+; CHECK: store i8 addrspace(1)* null
+; CHECK: store double 0.000000e+00
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
+define void @mixed_pair(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Pair, align 8
+  %raw = bitcast %Pair* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 16, i1 false)
+  %first = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 0
+  store i8 addrspace(1)* null, i8 addrspace(1)** %first, align 8
+  %second = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 1
+  %d = bitcast i8 addrspace(1)** %second to double*
+  store double 0.0, double* %d, align 8
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_pair(%Pair* %s)
+  ret void
+}
+
+; SLP combines the two scalar zeros; the resulting vector is not a field def.
+; CHECK-LABEL: define void @slp_box(
+; CHECK: allocas:
+; CHECK: store <2 x i32> zeroinitializer
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
+define void @slp_box(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Box, align 8
+  %raw = bitcast %Box* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 8, i1 false)
+  %low = bitcast %Box* %s to i32*
+  %high = getelementptr inbounds i32, i32* %low, i64 1
+  store i32 0, i32* %low, align 8
+  store i32 0, i32* %high, align 4
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_box(%Box* %s)
+  ret void
+}

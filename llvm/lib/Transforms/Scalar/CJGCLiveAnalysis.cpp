@@ -12,6 +12,7 @@
 
 #include "llvm/Transforms/Scalar/CJGCLiveAnalysis.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Optional.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/CFG.h"
@@ -2138,6 +2139,7 @@ void LivenessData::recomputeLiveInValues(
 //  - the initializers are non-volatile zero stores or zero memsets in the
 //    entry block and every other use of the alloca is outside the entry block,
 //    so no use can observe the slot before the stores run;
+//  - these writes define every GC field for struct liveness;
 //  - every use is reached through bitcast/GEP only and the address is never
 //    stored, merged by a phi/select or cast to another address space, so all
 //    reads and writes of the slot are visible here;
@@ -2151,9 +2153,13 @@ void LivenessData::recomputeLiveInValues(
 static void sinkEntryStructInitializers(Function &F, DominatorTree &DT,
                                         AllocaAnalysisData &AllocaData) {
   BasicBlock &Entry = F.getEntryBlock();
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  const unsigned PtrSize = DL.getPointerSize(1);
+  StructLiveAnalysis DefAnalysis(F, DT, AllocaData);
   for (Value *V : AllocaData.Structs) {
     auto *AI = dyn_cast<AllocaInst>(V);
-    if (!AI || AI->getParent() != &Entry || AllocaData.LargeStructs.count(AI))
+    if (!AI || AI->isArrayAllocation() || AI->getParent() != &Entry ||
+        AllocaData.LargeStructs.count(AI))
       continue;
 
     SmallVector<Instruction *, 4> Inits;
@@ -2206,11 +2212,12 @@ static void sinkEntryStructInitializers(Function &F, DominatorTree &DT,
             Bail = true;
             break;
           }
-          if ((IID == Intrinsic::memset || IID == Intrinsic::cj_memset) &&
+          if (isa<CallInst>(CB) && IID == Intrinsic::memset &&
               CB->getArgOperand(0) == Ptr && CB->getParent() == &Entry) {
             auto *Val = dyn_cast<ConstantInt>(CB->getArgOperand(1));
             auto *Vol = dyn_cast<ConstantInt>(CB->getArgOperand(3));
-            if (Val && Val->isZero() && Vol && Vol->isZero()) {
+            if (Val && Val->isZero() && Vol && Vol->isZero() &&
+                isa<ConstantInt>(CB->getArgOperand(2))) {
               Inits.push_back(CB);
               continue;
             }
@@ -2224,6 +2231,47 @@ static void sinkEntryStructInitializers(Function &F, DominatorTree &DT,
       }
     }
     if (Bail || Inits.empty() || Uses.empty())
+      continue;
+
+    // Count only definitions the liveness visitors actually emit. For memset
+    // also require the write to include the entire pointer, not just its start.
+    SmallDenseSet<int64_t, 8> CoveredGCOffsets;
+    const auto &GCPtrMap = AllocaData.StructLayoutGCPtrMap[AI];
+    for (Instruction *Init : Inits) {
+      auto *SI = dyn_cast<StoreInst>(Init);
+      auto *MS = SI ? nullptr : cast<MemSetInst>(Init);
+      Value *Ptr = SI ? SI->getPointerOperand() : MS->getRawDest();
+      APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+      if (Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true) != AI ||
+          Offset.isNegative() || Offset.getActiveBits() > 63) {
+        Bail = true;
+        break;
+      }
+      uint64_t Off = Offset.getZExtValue(), LastDelta = 0;
+      if (MS) {
+        auto *Len = cast<ConstantInt>(MS->getLength());
+        // A previous lookup may have cached the destination without a size.
+        if (!DefAnalysis.isStackContainGCPtr(Ptr->stripPointerCasts()) ||
+            Len->getValue().getActiveBits() > 64 || Len->getZExtValue() < PtrSize)
+          continue;
+        LastDelta = Len->getZExtValue() - PtrSize;
+      } else if (SI->getValueOperand()->getType() == AI->getAllocatedType()) {
+        if (Off != 0)
+          continue;
+        LastDelta = UINT64_MAX;
+      }
+
+      SetVector<FieldInfo *> Defs, UsesIgnored;
+      DefAnalysis.hasMemoryDefineOrUseValue(Init, Defs, UsesIgnored);
+      for (FieldInfo *Field : Defs) {
+        uint64_t GCOff = Field->Offset;
+        if (Field->V == AI && GCPtrMap.lookup(GCOff) && GCOff >= Off &&
+            GCOff - Off <= LastDelta)
+          CoveredGCOffsets.insert(GCOff);
+      }
+    }
+    if (Bail || CoveredGCOffsets.empty() ||
+        CoveredGCOffsets.size() != AllocaData.StructGCFieldNum[AI])
       continue;
 
     BasicBlock *Target = nullptr;
