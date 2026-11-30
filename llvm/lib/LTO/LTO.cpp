@@ -1013,7 +1013,7 @@ Error LTO::checkPartiallySplit() {
 void LTO::checkCJBC() {
   bool IsCJBC = true;
   // scan modules for ThinLTO
-  StringRef sourceFileName;
+  std::string sourceFileName;
   for (auto &Mod : ThinLTO.ModuleMap) {
     LTOLLVMContext BackendContext(Conf);
     Expected<std::unique_ptr<Module>> MOrErr =
