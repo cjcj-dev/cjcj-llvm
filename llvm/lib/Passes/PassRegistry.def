@@ -146,7 +146,6 @@ MODULE_PASS("cj-exception-tail-outline", CJExceptionTailOutline())
 MODULE_PASS("cj-specific-opt", CJSpecificOpt())
 MODULE_PASS("cj-barrier-split", CJBarrierSplit())
 MODULE_PASS("cj-string-pool-merge", CJStringPoolMerge())
-MODULE_PASS("cj-rewrite-statepoint", CJRewriteStatepoint())
 MODULE_PASS("obf-data", DataObfuscator())
 MODULE_PASS("obf-layout", LayoutObfuscator())
 MODULE_PASS("obf-controlflow", ControlFlowObfuscator())
@@ -155,6 +154,10 @@ MODULE_PASS("obf-controlflow", ControlFlowObfuscator())
 #ifndef MODULE_PASS_WITH_PARAMS
 #define MODULE_PASS_WITH_PARAMS(NAME, CLASS, CREATE_PASS, PARSER, PARAMS)
 #endif
+MODULE_PASS_WITH_PARAMS("cj-rewrite-statepoint",
+                        "CJRewriteStatepoint",
+                        [](unsigned Level) { return CJRewriteStatepoint(Level); },
+                        parseCJRewriteStatepointLevel, "O0;O2")
 MODULE_PASS_WITH_PARAMS("loop-extract",
                         "LoopExtractorPass",
                         [](bool Single) {

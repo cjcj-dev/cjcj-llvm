@@ -1191,9 +1191,13 @@ private:
       Value *Data =
           IRB.CreateGEP(IRB.getInt8Ty(), IRB.CreateBitCast(AI, IRB.getInt8PtrTy()),
                         {IRB.getInt32(HeaderSize)});
+      Align PayloadAlign = commonAlignment(Align(8), HeaderSize);
+      // A merged box can be a stack root before the allocation site executes.
+      // Keep the allocation-site reset as well: loops reuse the same slot.
+      if (CI->getParent() != &EntryBB && containsGCPtrType(ST))
+        IRB.CreateMemSet(Data, IRB.getInt8(0), MemSize, PayloadAlign);
       IRB.SetInsertPoint(CI);
-      IRB.CreateMemSet(Data, IRB.getInt8(0), MemSize,
-                       commonAlignment(Align(8), HeaderSize));
+      IRB.CreateMemSet(Data, IRB.getInt8(0), MemSize, PayloadAlign);
     }
     Value *ASC = IRB.CreateAddrSpaceCast(AI, IRB.getInt8PtrTy(1));
     CI->replaceAllUsesWith(ASC);

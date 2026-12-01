@@ -9,8 +9,8 @@ declare %record @g1(%record %arg0, %record %arg1) #0 gc "cangjie"
 define %record @foo(%record addrspace(1)* %ptr2, i8 addrspace(1)* %ptr1, %record %arg0, i1 %b1, i1 %b2) #0 gc "cangjie" {
 ; CHECK:  entry:
 ; CHECK-NEXT:  %f = alloca %record, align 8
-; CHECK-NEXT:  %g = alloca %record, align 8
-; CHECK-NEXT:  %arg0.fca.0.extract3 = extractvalue %record %arg0, 0
+; CHECK:       %g = alloca %record, align 8
+; CHECK:       %arg0.fca.0.extract3 = extractvalue %record %arg0, 0
 ; CHECK-NEXT:  %arg0.fca.0.gep4 = getelementptr inbounds %record, %record* %f, i32 0, i32 0
 ; CHECK-NEXT:  store i64 %arg0.fca.0.extract3, i64* %arg0.fca.0.gep4, align 8
 ; CHECK-NEXT:  %arg0.fca.1.extract5 = extractvalue %record %arg0, 1

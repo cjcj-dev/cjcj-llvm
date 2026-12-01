@@ -703,6 +703,15 @@ Expected<bool> parseEntryExitInstrumenterPassOptions(StringRef Params) {
   return parseSinglePassOption(Params, "post-inline", "EntryExitInstrumenter");
 }
 
+Expected<unsigned> parseCJRewriteStatepointLevel(StringRef Params) {
+  if (Params.empty() || Params == "O0")
+    return 0;
+  if (Params == "O2")
+    return 2;
+  return make_error<StringError>("expected O0 or O2 for cj-rewrite-statepoint",
+                                 inconvertibleErrorCode());
+}
+
 Expected<bool> parseLoopExtractorPassOptions(StringRef Params) {
   return parseSinglePassOption(Params, "single", "LoopExtractor");
 }

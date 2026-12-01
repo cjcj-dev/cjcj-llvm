@@ -175,24 +175,78 @@ prepareStructData(Function &F, SetVector<Value *> &AllStructs,
   }
 }
 
+namespace {
+// A write covers a root only if its destination and extent are known and
+// include all bytes of the pointer. A header at offset zero is not a root.
+struct GCWrite {
+  AllocaInst *AI;
+  uint64_t Offset;
+  uint64_t Size;
+
+  bool covers(uint64_t Field, unsigned PtrSize) const {
+    return Size >= PtrSize && Field >= Offset &&
+           Field - Offset <= Size - PtrSize;
+  }
+};
+} // end anonymous namespace
+
+static Optional<GCWrite> getGCWrite(Instruction &I, const DataLayout &DL,
+                                    bool RequireZero) {
+  Value *Ptr;
+  uint64_t Size;
+  Type *StoreTy = nullptr;
+  if (auto *SI = dyn_cast<StoreInst>(&I)) {
+    Value *Val = SI->getValueOperand();
+    auto *C = dyn_cast<Constant>(Val);
+    if (RequireZero && (!C || !C->isNullValue()))
+      return None;
+    Ptr = SI->getPointerOperand();
+    StoreTy = Val->getType();
+    TypeSize Bits = DL.getTypeSizeInBits(StoreTy);
+    if (Bits.isScalable() || Bits.getFixedSize() % 8)
+      return None;
+    Size = Bits.getFixedSize() / 8;
+  } else if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
+    if (RequireZero) {
+      auto *MS = dyn_cast<MemSetInst>(MI);
+      if (!MS || !isa<ConstantInt>(MS->getValue()) ||
+          !cast<ConstantInt>(MS->getValue())->isZero())
+        return None;
+    }
+    auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+    if (!Len || Len->getValue().getActiveBits() > 64)
+      return None;
+    Ptr = MI->getRawDest();
+    Size = Len->getZExtValue();
+  } else {
+    return None;
+  }
+
+  APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+  auto *AI = dyn_cast<AllocaInst>(
+      Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true));
+  if (!AI || Offset.isNegative() || Offset.getActiveBits() > 63)
+    return None;
+  // An aggregate store need not write padding in its own layout.
+  if (StoreTy && StoreTy->isAggregateType() &&
+      (StoreTy != AI->getAllocatedType() || !Offset.isZero()))
+    return None;
+  return GCWrite{AI, Offset.getZExtValue(), Size};
+}
+
 using StructDefineTy = MapVector<Value *, SetVector<Instruction *>>;
 static void computeStructDefineSet(BasicBlock &BB, StructDefineTy &StructDefs,
-                                   SetVector<Value *> &AllStructs) {
+                                   AllocaAnalysisData &AllocaData) {
+  const DataLayout &DL = BB.getModule()->getDataLayout();
   for (Instruction &I : BB) {
-    Value *Base = nullptr;
-    if (auto SI = dyn_cast<StoreInst>(&I)) {
-      Base = findMemoryBasePointer(SI->getPointerOperand());
-    } else if (auto II = dyn_cast<IntrinsicInst>(&I)) {
-      Intrinsic::ID IID = II->getIntrinsicID();
-      if (IID == Intrinsic::memset || IID == Intrinsic::memcpy ||
-          IID == Intrinsic::memmove) {
-        Base = findMemoryBasePointer(II->getArgOperand(0));
-      }
-    }
-
-    if (Base != nullptr && AllStructs.count(Base)) {
-      StructDefs[Base].insert(&I);
-    }
+    auto Write = getGCWrite(I, DL, /*RequireZero=*/false);
+    if (!Write || !AllocaData.Structs.count(Write->AI))
+      continue;
+    const auto &Layout = AllocaData.StructLayoutGCPtrMap[Write->AI];
+    if (llvm::all_of(Layout, [&](const auto &Field) {
+          return !Field.second || Write->covers(Field.first, DL.getPointerSize(1));
+        }))
+      StructDefs[Write->AI].insert(&I);
   }
 }
 
@@ -203,7 +257,7 @@ static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
                                 SmallSet<Value *, 8> &InsertedMemset,
                                 SmallSet<Value *, 8> &StackPointeeObjects) {
   SetVector<Value *> &AllStructs = AllocaData.Structs;
-  if (AllStructs.empty()) {
+  if (InsertedMemset.empty() || AllStructs.empty()) {
     return;
   }
 
@@ -212,12 +266,15 @@ static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
   prepareStructData(F, AllStructs, CallStructSet, StructToMemsetMap,
                     InsertedMemset);
 
+  if (StructToMemsetMap.empty())
+    return;
+
   // record map <Struct, Set<Struct Defines>>
   MapVector<Value *, SetVector<Instruction *>> StructDefs;
 
   for (BasicBlock &BB : F) {
     if (!StructLives.KillSet[&BB].empty()) {
-      computeStructDefineSet(BB, StructDefs, AllStructs);
+      computeStructDefineSet(BB, StructDefs, AllocaData);
     }
   }
 
@@ -253,7 +310,20 @@ static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
       }
     }
 
+    // A later definition can post-dominate a safepoint that still reports
+    // the original slot. Require an overwrite before any possible observer.
+    bool Overwritten = false;
     if (CanDominate) {
+      for (Instruction *I = MI->getNextNode(); I; I = I->getNextNode()) {
+        if (P.second.count(I) && !I->mayReadFromMemory()) {
+          Overwritten = true;
+          break;
+        }
+        if (isa<CallBase>(I) || I->mayReadFromMemory())
+          break;
+      }
+    }
+    if (Overwritten) {
       DeadMemsets.insert(MI);
       RecordAIs.insert(V);
     }
@@ -718,12 +788,12 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
           LifetimeStarts[Base].push_back(CI);
         }
       } else if (CI->getIntrinsicID() == Intrinsic::memset) {
-        Value *Base = CI->getArgOperand(0)->stripPointerCasts();
-        if (isa<AllocaInst>(Base) &&
-            isMemoryContainsGCPtrType(Base->getType()) &&
-            isa<ConstantInt>(CI->getArgOperand(1))) {
-          Memsets[Base].push_back(CI);
-        }
+        // Only a whole-object zero can be reused at a lifetime start.
+        auto Write = getGCWrite(I, DL, /*RequireZero=*/true);
+        if (Write && !Write->Offset && !cast<MemSetInst>(CI)->isVolatile() &&
+            isMemoryContainsGCPtrType(Write->AI->getType()) &&
+            Write->Size == DL.getTypeAllocSize(Write->AI->getAllocatedType()))
+          Memsets[Write->AI].push_back(CI);
       }
       continue;
     }
@@ -771,6 +841,9 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
              isGCPointerType(AI->getAllocatedType()))
       AllocaGCPtrs.insert(AI);
   }
+
+  if (AllocaStructs.empty() && AllocaGCPtrs.empty())
+    return;
 
   SmallPtrSet<Instruction *, 8> ConsumedInitializers;
   for (auto &P : LifetimeStarts) {
@@ -847,6 +920,8 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
   // block: a store that appears after a call cannot keep the GC from
   // scanning uninitialized memory at that call.  Stop the scan at the first
   // call that is not a lifetime marker or a memory-init intrinsic.
+  DenseMap<Value *, SmallDenseSet<uint64_t, 8>> Covered;
+  const unsigned PtrSize = DL.getPointerSize(1);
   for (auto &I : F.getEntryBlock()) {
     if (auto *CB = dyn_cast<CallBase>(&I)) {
       auto *II = dyn_cast<IntrinsicInst>(CB);
@@ -857,20 +932,19 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
       if (!IsInitOrMarker)
         break;
     }
-    if (auto *SI = dyn_cast<StoreInst>(&I)) {
-      Value *Ptr = SI->getPointerOperand()->stripPointerCasts();
-      if (AllocaStructs.contains(Ptr)) {
-        AllocaStructs.remove(Ptr);
-      } else if (AllocaGCPtrs.contains(Ptr)) {
-        AllocaGCPtrs.remove(Ptr);
-      }
-    } else if (auto *II = dyn_cast<MemIntrinsic>(&I)) {
-      Value *Ptr = II->getArgOperand(0)->stripPointerCasts();
-      if (AllocaStructs.contains(Ptr)) {
-        AllocaStructs.remove(Ptr);
-      } else if (AllocaGCPtrs.contains(Ptr)) {
-        AllocaGCPtrs.remove(Ptr);
-      }
+    auto Write = getGCWrite(I, DL, /*RequireZero=*/true);
+    if (!Write)
+      continue;
+    AllocaInst *AI = Write->AI;
+    if (AllocaGCPtrs.contains(AI) && Write->covers(0, PtrSize)) {
+      AllocaGCPtrs.remove(AI);
+    } else if (AllocaStructs.contains(AI)) {
+      auto &Offsets = Covered[AI];
+      for (const auto &Field : AllocaData.StructLayoutGCPtrMap[AI])
+        if (Field.second && Write->covers(Field.first, PtrSize))
+          Offsets.insert(Field.first);
+      if (!Offsets.empty() && Offsets.size() == AllocaData.StructGCFieldNum[AI])
+        AllocaStructs.remove(AI);
     }
   }
 
@@ -2241,32 +2315,21 @@ static void sinkEntryStructInitializers(Function &F, DominatorTree &DT,
       auto *SI = dyn_cast<StoreInst>(Init);
       auto *MS = SI ? nullptr : cast<MemSetInst>(Init);
       Value *Ptr = SI ? SI->getPointerOperand() : MS->getRawDest();
-      APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
-      if (Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true) != AI ||
-          Offset.isNegative() || Offset.getActiveBits() > 63) {
+      auto Write = getGCWrite(*Init, DL, /*RequireZero=*/true);
+      if (!Write || Write->AI != AI) {
         Bail = true;
         break;
       }
-      uint64_t Off = Offset.getZExtValue(), LastDelta = 0;
-      if (MS) {
-        auto *Len = cast<ConstantInt>(MS->getLength());
-        // A previous lookup may have cached the destination without a size.
-        if (!DefAnalysis.isStackContainGCPtr(Ptr->stripPointerCasts()) ||
-            Len->getValue().getActiveBits() > 64 || Len->getZExtValue() < PtrSize)
-          continue;
-        LastDelta = Len->getZExtValue() - PtrSize;
-      } else if (SI->getValueOperand()->getType() == AI->getAllocatedType()) {
-        if (Off != 0)
-          continue;
-        LastDelta = UINT64_MAX;
-      }
+      // A previous lookup may have cached the destination without a size.
+      if (MS && !DefAnalysis.isStackContainGCPtr(Ptr->stripPointerCasts()))
+        continue;
 
       SetVector<FieldInfo *> Defs, UsesIgnored;
       DefAnalysis.hasMemoryDefineOrUseValue(Init, Defs, UsesIgnored);
       for (FieldInfo *Field : Defs) {
         uint64_t GCOff = Field->Offset;
-        if (Field->V == AI && GCPtrMap.lookup(GCOff) && GCOff >= Off &&
-            GCOff - Off <= LastDelta)
+        if (Field->V == AI && GCPtrMap.lookup(GCOff) &&
+            Write->covers(GCOff, PtrSize))
           CoveredGCOffsets.insert(GCOff);
       }
     }
