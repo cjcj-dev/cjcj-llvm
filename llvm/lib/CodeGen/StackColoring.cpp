@@ -42,6 +42,7 @@
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Use.h"
@@ -536,6 +537,12 @@ private:
   /// invalidates lifetime ranges which do not contain all of the instructions
   /// which access that frame slot.
   void removeInvalidSlotRanges();
+
+  /// In Cangjie GC functions, exclude slots referenced by statepoint/stackmap/
+  /// patchpoint instructions, statepoint spill slots, and pointer-containing
+  /// allocas from stack coloring so GC root stack maps and
+  /// CJStackPointerInserter type queries remain sound.
+  void removeCangjieGCProtectedSlotRanges(unsigned NumSlots);
 
   /// Map entries which point to other entries to their destination.
   ///   A->B->C becomes A->C.
@@ -1190,6 +1197,67 @@ void StackColoring::removeInvalidSlotRanges() {
     }
 }
 
+static bool typeContainsPointer(const Type *Ty) {
+  if (Ty->isPointerTy())
+    return true;
+  if (const auto *ST = dyn_cast<StructType>(Ty)) {
+    for (const Type *ET : ST->elements())
+      if (typeContainsPointer(ET))
+        return true;
+    return false;
+  }
+  if (const auto *AT = dyn_cast<ArrayType>(Ty))
+    return typeContainsPointer(AT->getElementType());
+  if (const auto *VT = dyn_cast<VectorType>(Ty))
+    return typeContainsPointer(VT->getElementType());
+  return false;
+}
+
+void StackColoring::removeCangjieGCProtectedSlotRanges(unsigned NumSlots) {
+  // In Cangjie GC functions:
+  // 1) STATEPOINT DirectMemRefOp encodes a raw frame-index immediate that
+  //    StackMaps::parseAllocaOperand / parseStructArgsOperand resolves via
+  //    MFI->getObjectAllocation(FI), and CJGCLiveAnalysis may initialize GC
+  //    allocas in the entry block and keep them struct-live at safepoints
+  //    outside inlined lifetime markers.
+  // 2) CJStackPointerInserter runs after StackColoring and classifies pointer
+  //    fields of local allocas via MFI->getObjectAllocation(FI) without
+  //    killing alloca slots on stores.
+  // Exclude statepoint spill slots, pointer-containing allocas, and any slot
+  // referenced by STATEPOINT/STACKMAP/PATCHPOINT from merging, while leaving
+  // pure non-pointer allocas used strictly within their lifetimes colorable.
+  for (unsigned Slot = 0; Slot < NumSlots; ++Slot) {
+    if (Intervals[Slot]->empty())
+      continue;
+    const AllocaInst *AI = MFI->getObjectAllocation(Slot);
+    if (MFI->isStatepointSpillSlotObjectIndex(Slot) || !AI ||
+        typeContainsPointer(AI->getAllocatedType())) {
+      Intervals[Slot]->clear();
+      LLVM_DEBUG(dbgs() << "Excluding Cangjie GC/pointer slot #" << Slot
+                        << " from stack coloring\n");
+    }
+  }
+
+  for (const MachineBasicBlock &BB : *MF) {
+    for (const MachineInstr &I : BB) {
+      if (!isStatepointOpcode(I.getOpcode()) &&
+          I.getOpcode() != TargetOpcode::STACKMAP &&
+          I.getOpcode() != TargetOpcode::PATCHPOINT)
+        continue;
+      for (const MachineOperand &MO : I.operands()) {
+        if (!MO.isFI())
+          continue;
+        int Slot = MO.getIndex();
+        if (Slot >= 0 && !Intervals[Slot]->empty()) {
+          Intervals[Slot]->clear();
+          LLVM_DEBUG(dbgs() << "Excluding statepoint-referenced slot #" << Slot
+                            << " from stack coloring\n");
+        }
+      }
+    }
+  }
+}
+
 void StackColoring::expungeSlotMap(DenseMap<int, int> &SlotRemap,
                                    unsigned NumSlots) {
   // Expunge slot remap map.
@@ -1272,8 +1340,11 @@ bool StackColoring::runOnMachineFunction(MachineFunction &Func) {
 
   // Search for allocas which are used outside of the declared lifetime
   // markers.
-  if (ProtectFromEscapedAllocas)
+  const bool IsCangjieGC = Func.getFunction().hasCangjieGC();
+  if (ProtectFromEscapedAllocas || IsCangjieGC)
     removeInvalidSlotRanges();
+  if (IsCangjieGC)
+    removeCangjieGCProtectedSlotRanges(NumSlots);
 
   // Maps old slots to new slots.
   DenseMap<int, int> SlotRemap;
