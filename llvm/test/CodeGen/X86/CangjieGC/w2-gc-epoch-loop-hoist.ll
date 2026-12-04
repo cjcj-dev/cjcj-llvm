@@ -1,8 +1,8 @@
 ; REQUIRES: x86-registered-target, aarch64-registered-target
-; RUN: llc --cangjie-pipeline -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=IR
-; RUN: llc --cangjie-pipeline -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=IR
-; RUN: llc --cangjie-pipeline -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs -o - < %s | FileCheck %s --check-prefix=X86
-; RUN: llc --cangjie-pipeline -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs -o - < %s | FileCheck %s --check-prefix=A64
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=IR
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=IR
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs -o - < %s | FileCheck %s --check-prefix=X86
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs -o - < %s | FileCheck %s --check-prefix=A64
 ;
 ; Verify Level 1 (same-BB GC-Epoch caching across reads, writes, scalar stores,
 ; and gc-leaf calls; reset at non-leaf calls / statepoints / side-effect asm)

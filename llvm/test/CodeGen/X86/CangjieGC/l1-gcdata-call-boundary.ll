@@ -1,10 +1,10 @@
-; RUN: llc --cangjie-pipeline -enable-gc-fast-path=false -print-module-scope -print-after=cj-barrier-lowering -filter-print-funcs=probe -o /dev/null %s 2> %t.dump
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -enable-gc-fast-path=false -print-module-scope -print-after=cj-barrier-lowering -filter-print-funcs=probe -o /dev/null %s 2> %t.dump
 ; RUN: sed '1d' %t.dump > %t.ll
 ; RUN: FileCheck %s --check-prefix=LOWER < %t.ll
 ; RUN: opt -passes='function(early-cse<memssa>,gvn,loop-mssa(licm)),verify' -S %t.ll | FileCheck %s --check-prefix=OPT
-; RUN: llc --cangjie-pipeline -enable-gc-fast-path=false -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=ASM
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -enable-gc-fast-path=false -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=ASM
 ; RUN: sed '/^  call void @ordinary()/d; /^  [%]sp = call token/d' %s > %t.nocall.ll
-; RUN: llc --cangjie-pipeline -enable-gc-fast-path=false -print-after=cj-barrier-lowering -filter-print-funcs=probe -o /dev/null %t.nocall.ll 2>&1 | FileCheck %s --check-prefix=NO-CALL
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -enable-gc-fast-path=false -print-after=cj-barrier-lowering -filter-print-funcs=probe -o /dev/null %t.nocall.ll 2>&1 | FileCheck %s --check-prefix=NO-CALL
 target triple = "x86_64-unknown-linux-gnu"
 
 ; The two first stores are in the same call-free interval. The following

@@ -1,8 +1,8 @@
-; RUN: llc --cangjie-pipeline -print-module-scope -print-after=cj-barrier-lowering -filter-print-funcs=unwind_interval -o /dev/null %s 2> %t.dump
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -print-module-scope -print-after=cj-barrier-lowering -filter-print-funcs=unwind_interval -o /dev/null %s 2> %t.dump
 ; RUN: sed '1d' %t.dump > %t.ll
 ; RUN: opt -passes='function(early-cse<memssa>,gvn,loop-mssa(licm)),verify' -S %t.ll -o %t.opt.ll
 ; RUN: FileCheck %s --check-prefix=IR < %t.opt.ll
-; RUN: llc --cangjie-pipeline -verify-machineinstrs %t.opt.ll -o - | FileCheck %s --check-prefix=ASM
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -verify-machineinstrs %t.opt.ll -o - | FileCheck %s --check-prefix=ASM
 target triple = "x86_64-unknown-linux-gnu"
 
 ; No stores in the loop. Give the fixture's slow read stub leaf/readonly

@@ -55,6 +55,9 @@ static cl::opt<bool> EnableGCFastPath("enable-gc-fast-path", cl::init(true),
 static cl::opt<bool> CJFixedLoadShift(
     "cj-fixed-load-shift", cl::init(true), cl::Hidden,
     cl::desc("Use fixed 16-bit colored pointer shift on 64-bit targets"));
+static cl::opt<bool> CJBarrierDomainReuse(
+    "cj-barrier-domain-reuse", cl::init(true), cl::Hidden,
+    cl::desc("Reuse a dominating slot-domain decision for the same object"));
 
 namespace llvm {
 extern cl::opt<bool> CangjieJIT;
@@ -1482,6 +1485,134 @@ static void eraseReplacedInst(Instruction *I) {
   }
 }
 
+// An allocation lies wholly inside or wholly outside the published ZGC
+// reservations: a stack, global or native object never shares pages with the
+// heap. Two slots reached from one SSA pointer through bitcasts and inbounds
+// GEPs address the same allocation (the rule hasHeapAllocationOrigin already
+// applies to allocation results), so they share one slot domain. The key is
+// the slot address, never the barrier's owner operand, and stops at phis,
+// selects, relocations, address-space casts and non-inbounds GEPs.
+static Value *getSlotDomainKey(Value *Slot) {
+  for (unsigned Depth = 0; Depth != 32; ++Depth) {
+    if (auto *GEP = dyn_cast<GEPOperator>(Slot)) {
+      if (!GEP->isInBounds())
+        break;
+      Slot = GEP->getPointerOperand();
+    } else if (auto *Cast = dyn_cast<BitCastOperator>(Slot)) {
+      Slot = Cast->getOperand(0);
+    } else {
+      break;
+    }
+  }
+  return Slot;
+}
+
+// The run-time domain decision of a lowered access, for the accesses to the
+// same object that it dominates. Join is the block every arm of the leader
+// re-enters; Plain is its accessor arm. The table of reservations is fixed
+// after startup and the key is one SSA value, so the decision also survives
+// calls and safepoints: only the masks are GC-phase state, not the domain.
+struct SlotDomainCache {
+  struct Decision {
+    BasicBlock *Join = nullptr;
+    BasicBlock *Plain = nullptr;
+    PHINode *InHeap = nullptr;
+  };
+  DenseMap<CallInst *, CallInst *> LeaderOf;
+  DenseMap<CallInst *, Decision> Decisions;
+
+  void record(CallInst *CI, BasicBlock *Join, BasicBlock *Plain) {
+    Decision D;
+    D.Join = Join;
+    D.Plain = Plain;
+    Decisions[CI] = D;
+  }
+
+  // Must run while Join still has a non-phi instruction to insert before.
+  Value *lookup(CallInst *CI) {
+    auto L = LeaderOf.find(CI);
+    if (L == LeaderOf.end())
+      return nullptr;
+    auto It = Decisions.find(L->second);
+    if (It == Decisions.end())
+      return nullptr;
+    Decision &D = It->second;
+    if (!D.InHeap) {
+      Instruction *At = D.Join->getFirstNonPHI();
+      if (!At)
+        return nullptr;
+      LLVMContext &Ctx = D.Join->getContext();
+      D.InHeap = PHINode::Create(Type::getInt1Ty(Ctx), pred_size(D.Join),
+                                 "cj.inheap.known", At);
+      for (BasicBlock *Pred : predecessors(D.Join))
+        D.InHeap->addIncoming(ConstantInt::getBool(Ctx, Pred != D.Plain), Pred);
+    }
+    return D.InHeap;
+  }
+};
+
+// Pair each reference access with the nearest dominating access to the same
+// object. A statically proven leader proves its follower (no CFG change); an
+// unproven leader lends its run-time decision. The leader dominates in the
+// CFG that precedes barrier lowering, which only splits blocks around each
+// access and rejoins, so the leader's join still dominates the follower.
+static void analyzeSlotDomainLeaders(Function &F,
+                                     const SetVector<CallInst *> &Barriers,
+                                     SmallPtrSetImpl<CallInst *> &HeapSlots,
+                                     SlotDomainCache &Domains) {
+  DenseMap<Value *, SmallVector<CallInst *, 4>> Seen;
+  Optional<DominatorTree> DT;
+  for (CallInst *CI : Barriers) {
+    if (!CI->getParent())
+      continue;
+    const unsigned ID = CI->getIntrinsicID();
+    const bool Read = ID == Intrinsic::cj_gcread_ref ||
+                      ID == Intrinsic::cj_gcread_weakref;
+    if (!Read && ID != Intrinsic::cj_gcwrite_ref)
+      continue;
+    Value *Slot = ID == Intrinsic::cj_gcread_weakref
+                      ? CI->getArgOperand(GCReadRef::FieldPtr)
+                      : getPointerArg(CI);
+    Value *Key = getSlotDomainKey(Slot);
+    if (!isa<Instruction>(Key) && !isa<Argument>(Key))
+      continue;
+    // Only these accesses receive a domain branch from the fast-path lowering.
+    const bool Elided = CI->getMetadata(BarrierElidedMD) != nullptr;
+    const bool Checked =
+        !Elided && (Read || storeStrength(CI) != GCWriteRef::Unknown);
+    SmallVectorImpl<CallInst *> &Earlier = Seen[Key];
+    CallInst *Leader = nullptr;
+    if (!Earlier.empty() && !HeapSlots.count(CI)) {
+      if (!DT)
+        DT.emplace(F);
+      if (DT->isReachableFromEntry(CI->getParent())) {
+        unsigned Budget = 16;
+        for (CallInst *Prev : reverse(Earlier)) {
+          if (DT->dominates(Prev, CI)) {
+            Leader = Prev;
+            break;
+          }
+          if (!--Budget)
+            break;
+        }
+      }
+    }
+    if (Leader) {
+      if (HeapSlots.count(Leader)) {
+        HeapSlots.insert(CI);
+      } else if (Checked) {
+        // Resolve the root before inserting: the insertion may rehash.
+        auto Root = Domains.LeaderOf.find(Leader);
+        CallInst *RootLeader =
+            Root != Domains.LeaderOf.end() ? Root->second : Leader;
+        Domains.LeaderOf[CI] = RootLeader;
+      }
+    }
+    if (HeapSlots.count(CI) || Checked)
+      Earlier.push_back(CI);
+  }
+}
+
 class ReadBarrier {
 public:
   ReadBarrier(Function &F, BarrierEpochTracker &Tracker)
@@ -1491,6 +1622,8 @@ public:
   }
 
   ~ReadBarrier() = default;
+
+  SlotDomainCache *Domains = nullptr;
 
   bool readFastPath(CallInst *ReadBarrier, Value *RefFieldPtr, bool HeapSlot,
                     uint64_t Order = 0) {
@@ -1508,14 +1641,20 @@ public:
     BasicBlock *OrigEntryBB = ReadInst->getParent();
     BasicBlock *Domain = nullptr;
     Value *InHeap = nullptr;
+    bool ReusedDomain = false;
     if ((ReadBarrier->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
          ReadBarrier->getIntrinsicID() == Intrinsic::cj_gcread_weakref) &&
         !HeapSlot) {
       // Value-type storage can be plain. Route it to the accessor before
       // entering the heap fast path, whose only predicate is the mask test.
-      Value *PlaceI = Builder.CreatePtrToInt(RefFieldPtr, Builder.getInt64Ty(),
-                                             "cj.read.place.i");
-      InHeap = emitReservedHeapSlot(Builder, M, PlaceI, "cj.read.inheap");
+      // A dominating access to the same object has already classified it.
+      InHeap = Domains ? Domains->lookup(ReadBarrier) : nullptr;
+      ReusedDomain = InHeap != nullptr;
+      if (!ReusedDomain) {
+        Value *PlaceI = Builder.CreatePtrToInt(
+            RefFieldPtr, Builder.getInt64Ty(), "cj.read.place.i");
+        InHeap = emitReservedHeapSlot(Builder, M, PlaceI, "cj.read.inheap");
+      }
       Domain = ReadInst->getParent();
       Domain->splitBasicBlock(ReadInst, "loadFast");
       Builder.SetInsertPoint(ReadInst);
@@ -1540,8 +1679,10 @@ public:
     const bool Erased = splitFastPathAndSlowPath(FastTestBB, CmpEQ, PtrToInt,
                                                  RefFieldPtr, Domain, InHeap,
                                                  Rec);
-    if (InHeap)
+    if (InHeap && !ReusedDomain)
       threadReservedHeapSlot(InHeap);
+    if (Domain && Domains)
+      Domains->record(ReadBarrier, Rec.JoinBB, Rec.SlowBBs.back());
     Tracker.addRecord(std::move(Rec));
     return Erased;
   }
@@ -1622,7 +1763,8 @@ public:
         ReadInst->moveBefore(Accessor->getTerminator());
         OldBranch = Domain->getTerminator();
         B.SetInsertPoint(OldBranch);
-        B.CreateCondBr(InHeap, SplitBB, Accessor);
+        B.CreateCondBr(InHeap, SplitBB, Accessor,
+                       MDBuilder(C).createBranchWeights(2000, 1));
         OldBranch->eraseFromParent();
       }
     }
@@ -1689,6 +1831,8 @@ public:
   WriteBarrier(Function &F, BarrierEpochTracker &Tracker)
       : M(F.getParent()), C(F.getContext()), Tracker(Tracker) {}
 
+  SlotDomainCache *Domains = nullptr;
+
   bool storeFastPath(CallInst *CI, bool HeapSlot) {
     IRBuilder<> B(CI);
     B.SetCurrentDebugLocation(CI->getDebugLoc());
@@ -1718,6 +1862,9 @@ public:
       CI->eraseFromParent();
       return true;
     }
+    // Resolve a dominating decision while this block still has a terminator.
+    Value *KnownInHeap =
+        !HeapSlot && Domains ? Domains->lookup(CI) : nullptr;
     Function *F = CI->getFunction();
     BasicBlock *Entry = CI->getParent();
     BasicBlock *Done = Entry->splitBasicBlock(CI, "storeDone");
@@ -1734,6 +1881,12 @@ public:
     unsigned Strength = storeStrength(CI);
     if (HeapSlot) {
       B.CreateBr(Fast);
+    } else if (KnownInHeap) {
+      B.CreateCondBr(KnownInHeap, Fast, Native,
+                     MDBuilder(C).createBranchWeights(2000, 1));
+      B.SetInsertPoint(Native);
+      B.CreateBr(Done);
+      CI->moveBefore(Native->getTerminator());
     } else {
       B.CreateBr(Done);
       B.SetInsertPoint(Entry->getTerminator());
@@ -1793,6 +1946,8 @@ public:
     Rec.StoreGoodLoad = cast<Instruction>(StoreGood);
     Rec.StoreSlowReload = cast<Instruction>(Reloaded);
     Rec.StoreFinishGCPhi = Current;
+    if (Native && Domains)
+      Domains->record(CI, Done, Native);
     Tracker.addRecord(std::move(Rec));
 
     if (HeapSlot)
@@ -2415,6 +2570,7 @@ class CJBarrierLowering : public FunctionPass {
                                 const DebugLoc &Loc);
   bool lowerFastPathBarriers(Function &F, SetVector<CallInst *> &Barriers,
                              const SmallPtrSetImpl<CallInst *> &HeapSlots,
+                             SlotDomainCache &Domains,
                              BarrierEpochTracker &Tracker);
   void doLowering(Function &F);
 
@@ -2462,11 +2618,14 @@ void CJBarrierLowering::getAnalysisUsage(AnalysisUsage &AU) const {
 bool CJBarrierLowering::lowerFastPathBarriers(
     Function &F, SetVector<CallInst *> &Barriers,
     const SmallPtrSetImpl<CallInst *> &HeapSlots,
+    SlotDomainCache &Domains,
     BarrierEpochTracker &Tracker) {
   bool ReadsGCState = false;
   if (EnableTaggedPointer && !CangjieJIT) {
     ReadBarrier RB(F, Tracker);
     WriteBarrier WB(F, Tracker);
+    RB.Domains = &Domains;
+    WB.Domains = &Domains;
     SmallVector<CallInst *, 8> Elided;
     for (CallInst *CI : Barriers) {
       if (!CI->getParent())
@@ -2749,9 +2908,12 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
         HeapSlots.insert(CI);
     }
 
+  SlotDomainCache Domains;
+  if (EnableTaggedPointer && !CangjieJIT && CJBarrierDomainReuse)
+    analyzeSlotDomainLeaders(F, Barriers, HeapSlots, Domains);
   BarrierEpochTracker EpochTracker;
   bool ReadsGCState =
-      lowerFastPathBarriers(F, Barriers, HeapSlots, EpochTracker);
+      lowerFastPathBarriers(F, Barriers, HeapSlots, Domains, EpochTracker);
   doLowering(F);
   if (ReadsGCState) {
     optimizeGCEpoch(F, EpochTracker);

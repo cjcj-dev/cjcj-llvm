@@ -1,6 +1,6 @@
 ; RUN: opt -passes=cj-ir-verifier -disable-output < %s
-; RUN: llc --cangjie-pipeline -mtriple=x86_64 -O0 -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s
-; RUN: llc --cangjie-pipeline -mtriple=x86_64 -O2 -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -mtriple=x86_64 -O0 -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s
+; RUN: llc -cj-barrier-domain-reuse=false --cangjie-pipeline -mtriple=x86_64 -O2 -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s
 ; Multiple marked accesses share the pass worklist. Removing a lowered load
 ; must not leave a stale entry for the following write-barrier sweep.
 ; ZGC z_x86_64.ad:61-99: retain color/store/load/uncolor as one data path.
