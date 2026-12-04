@@ -2330,9 +2330,18 @@ void AArch64AsmPrinter::emitCJReturnPoll() {
 }
 
 void AArch64AsmPrinter::emitCJReturnPollStubs() {
+  const Triple &TT = TM.getTargetTriple();
+  MCSymbol *MachODescSymbol = nullptr;
+  if (!CJReturnPolls.empty() && TT.isOSBinFormatMachO()) {
+    Metadata *MD =
+        MF->getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
+    if (auto *MDS = dyn_cast_or_null<MDString>(MD)) {
+      MachODescSymbol = OutContext.getOrCreateSymbol(
+          ".Lmethod_desc." + MDS->getString() + "." + CurrentFnSym->getName());
+    }
+  }
   for (const auto &Poll : CJReturnPolls) {
     OutStreamer->emitLabel(Poll.second);
-    const Triple &TT = TM.getTargetTriple();
     auto *HandlerSymbol =
         GetExternalSymbolSymbol("CJ_MCC_HandleReturnSafepoint");
     auto *Handler = MCSymbolRefExpr::create(HandlerSymbol, OutContext);
@@ -2365,6 +2374,26 @@ void AArch64AsmPrinter::emitCJReturnPollStubs() {
     EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ADR)
         .addReg(AArch64::X16)
         .addExpr(MCSymbolRefExpr::create(Poll.first, OutContext)));
+    // On Mach-O, weak/linkonce_odr coalescing can leave multiple __cjfuncmap
+    // pairs for the same startPC with different per-package descriptors.
+    // Pass this atom's own descriptor in x10 (AAPCS64 caller-saved, non-return,
+    // saved at .Lmrt_a64_all_x10 in HandleReturnSafepointStub.S).
+    if (MachODescSymbol) {
+      EmitToStreamer(
+          *OutStreamer,
+          MCInstBuilder(AArch64::ADRP)
+              .addReg(AArch64::X10)
+              .addExpr(MCSymbolRefExpr::create(
+                  MachODescSymbol, MCSymbolRefExpr::VK_PAGE, OutContext)));
+      EmitToStreamer(
+          *OutStreamer,
+          MCInstBuilder(AArch64::ADDXri)
+              .addReg(AArch64::X10)
+              .addReg(AArch64::X10)
+              .addExpr(MCSymbolRefExpr::create(
+                  MachODescSymbol, MCSymbolRefExpr::VK_PAGEOFF, OutContext))
+              .addImm(AArch64_AM::getShiftValue(0)));
+    }
     EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::BR).addReg(AArch64::X9));
   }
   CJReturnPolls.clear();

@@ -40,6 +40,7 @@
 ; X86: leaq {{.*}}func_begin{{[0-9]+}}(%rip), %r10
 ; X86-NEXT: leaq {{.*}}cj_return_pc{{[0-9]+}}(%rip), %r11
 ; X86-ELF-NEXT: jmpq *CJ_MCC_HandleReturnSafepoint@GOTPCREL(%rip)
+; X86-MACH-NEXT: leaq .Lmethod_desc.return_poll_formats._ref_ret(%rip), %r9
 ; X86-MACH-NEXT: jmpq *_CJ_MCC_HandleReturnSafepoint@GOTPCREL(%rip)
 ; X86-COFF-NEXT: jmpq *__imp_CJ_MCC_HandleReturnSafepoint(%rip)
 ; A64-LABEL: ref_ret:
@@ -53,6 +54,8 @@
 ; A64-MACH-NEXT: ldr x9, [x9, _CJ_MCC_HandleReturnSafepoint@GOTPAGEOFF]
 ; A64: adr x17, {{.*}}func_begin{{[0-9]+}}
 ; A64-NEXT: adr x16, {{.*}}cj_return_pc{{[0-9]+}}
+; A64-MACH-NEXT: adrp x10, .Lmethod_desc.return_poll_formats._ref_ret@PAGE
+; A64-MACH-NEXT: add x10, x10, .Lmethod_desc.return_poll_formats._ref_ret@PAGEOFF
 ; A64-NEXT: br x9
 define i8 addrspace(1)* @ref_ret(i8 addrspace(1)* %p) gc "cangjie" {
   ret i8 addrspace(1)* %p

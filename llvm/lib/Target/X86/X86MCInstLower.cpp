@@ -1489,6 +1489,16 @@ void X86AsmPrinter::emitCJReturnPoll() {
 }
 
 void X86AsmPrinter::emitCJReturnPollStubs() {
+  const Triple &TT = TM.getTargetTriple();
+  MCSymbol *MachODescSymbol = nullptr;
+  if (!CJReturnPolls.empty() && TT.isOSBinFormatMachO()) {
+    Metadata *MD =
+        MF->getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
+    if (auto *MDS = dyn_cast_or_null<MDString>(MD)) {
+      MachODescSymbol = OutContext.getOrCreateSymbol(
+          ".Lmethod_desc." + MDS->getString() + "." + CurrentFnSym->getName());
+    }
+  }
   for (const auto &Poll : CJReturnPolls) {
     OutStreamer->emitLabel(Poll.second);
     // startPC is the same label the frame stores (AsmPrinter.cpp:1039-1046).
@@ -1504,7 +1514,21 @@ void X86AsmPrinter::emitCJReturnPollStubs() {
                                .addReg(0)
                                .addExpr(MCSymbolRefExpr::create(Poll.first, OutContext))
                                .addReg(0));
-    const bool IsCOFF = TM.getTargetTriple().isOSBinFormatCOFF();
+    // On Mach-O, weak/linkonce_odr coalescing can leave multiple __cjfuncmap
+    // pairs for the same startPC with different per-package descriptors.
+    // Pass this atom's own descriptor in r9 (SysV x86_64 caller-saved,
+    // non-return, saved at -72(%rbp) in HandleReturnSafepointStub.S).
+    if (MachODescSymbol) {
+      EmitAndCountInstruction(
+          MCInstBuilder(X86::LEA64r)
+              .addReg(X86::R9)
+              .addReg(X86::RIP)
+              .addImm(1)
+              .addReg(0)
+              .addExpr(MCSymbolRefExpr::create(MachODescSymbol, OutContext))
+              .addReg(0));
+    }
+    const bool IsCOFF = TT.isOSBinFormatCOFF();
     auto *Handler = GetExternalSymbolSymbol(
         IsCOFF ? "__imp_CJ_MCC_HandleReturnSafepoint"
                : "CJ_MCC_HandleReturnSafepoint");
