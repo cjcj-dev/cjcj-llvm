@@ -879,8 +879,9 @@ PreservedAnalyses InlinerPass::run(LazyCallGraph::SCC &InitialC,
       const int InlineHistoryID = P.second;
       Function &Callee = *CB->getCalledFunction();
       if (InlineHistoryID != -1 &&
-          inlineHistoryIncludes(&Callee, InlineHistoryID, InlineHistory,
-                                MaxRecursionInl - 1)) {
+          inlineHistoryIncludes(
+              &Callee, InlineHistoryID, InlineHistory,
+              MaxRecursionInline.value_or(MaxRecursionInl.getValue()) - 1)) {
         LLVM_DEBUG(dbgs() << "Skipping inlining due to history: " << F.getName()
                           << " -> " << Callee.getName() << "\n");
         setInlineRemark(*CB, "recursive");
@@ -1134,11 +1135,13 @@ ModuleInlinerWrapperPass::ModuleInlinerWrapperPass(InlineParams Params,
   // For PreLinkThinLTO pass, we disable hot-caller heuristic for sample PGO
   // because it makes profile annotation in the backend inaccurate.
   if (MandatoryFirst) {
-    PM.addPass(InlinerPass(/*OnlyMandatory*/ true));
+    PM.addPass(InlinerPass(/*OnlyMandatory=*/true, ThinOrFullLTOPhase::None,
+                           Params.MaxRecursionInline));
     if (EnablePostSCCAdvisorPrinting)
       PM.addPass(InlineAdvisorAnalysisPrinterPass(dbgs()));
   }
-  PM.addPass(InlinerPass());
+  PM.addPass(InlinerPass(/*OnlyMandatory=*/false, ThinOrFullLTOPhase::None,
+                         Params.MaxRecursionInline));
   if (EnablePostSCCAdvisorPrinting)
     PM.addPass(InlineAdvisorAnalysisPrinterPass(dbgs()));
 }

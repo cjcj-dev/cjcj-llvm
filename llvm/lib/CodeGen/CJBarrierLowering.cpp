@@ -89,38 +89,32 @@ constexpr uint64_t StoreBadMask = 32;
 constexpr uint64_t StoreBarrierBuffer = 40;
 } // namespace ThreadGCDataABI
 
-// runtime/src/Heap/z/zStoreBarrierBuffer.hpp checks these constants against
-// the production layout. Unlike ThreadGCDataABI, current follows std::mutex:
-// this table is only the x86_64 Linux GNU LP64 ABI, not a generic 64-bit ABI.
-// Other targets retain the exported offsets, including unknown OS/libc triples.
+// runtime/src/Heap/z/zStoreBarrierBuffer.hpp declares 32 entries, two
+// uintptr_t colors, the platform mutex, and 32 base pointers before current.
+// The LP64 cursor is 784 + sizeof(std::mutex); the other offsets precede
+// the mutex or are relative to an entry.
 namespace StoreBarrierBufferABI {
-constexpr uint64_t Current = 824;
 constexpr uint64_t Buffer = 0;
 constexpr uint64_t EntrySize = 16;
 constexpr uint64_t EntryP = 0;
 constexpr uint64_t EntryPrev = 8;
+
+static Optional<uint64_t> getCurrentOffset(const Module &M) {
+  const Triple TT(M.getTargetTriple());
+  const DataLayout &DL = M.getDataLayout();
+  if (DL.getPointerSizeInBits(0) != 64 || DL.getPointerSizeInBits(1) != 64)
+    return None;
+  if (TT.isOSLinux() && TT.getEnvironment() == Triple::GNU) {
+    if (TT.getArch() == Triple::x86_64)
+      return 824; // glibc: 40-byte mutex
+    if (TT.getArch() == Triple::aarch64)
+      return 832; // glibc: 48-byte mutex
+  }
+  if (TT.getArch() == Triple::aarch64 && TT.isMacOSX())
+    return 848; // Darwin: 64-byte mutex
+  return None;
+}
 } // namespace StoreBarrierBufferABI
-
-static Value *loadBarrierABI(IRBuilder<> &B, Module *M, StringRef Symbol,
-                             uint64_t FixedOffset) {
-  const Triple TT(M->getTargetTriple());
-  const DataLayout &DL = M->getDataLayout();
-  if (TT.getArch() == Triple::x86_64 && TT.isOSLinux() &&
-      TT.getEnvironment() == Triple::GNU &&
-      DL.getPointerSizeInBits(0) == 64 && DL.getPointerSizeInBits(1) == 64)
-    return B.getInt64(FixedOffset);
-  return B.CreateLoad(B.getInt64Ty(), M->getOrInsertGlobal(Symbol, B.getInt64Ty()),
-                      Symbol.drop_front(2));
-}
-
-static Value *barrierField(IRBuilder<> &B, Module *M, Value *Base,
-                           StringRef Offset, uint64_t FixedOffset,
-                           Type *FieldTy) {
-  Value *Bytes = B.CreateBitCast(Base, B.getInt8PtrTy());
-  Value *Address = B.CreateGEP(B.getInt8Ty(), Bytes,
-                              loadBarrierABI(B, M, Offset, FixedOffset));
-  return B.CreateBitCast(Address, FieldTy->getPointerTo());
-}
 
 static Value *threadGCField(IRBuilder<> &B, Value *Base, uint64_t Offset,
                             Type *FieldTy) {
@@ -2008,31 +2002,47 @@ private:
 
   void storeBarrierBufferAdd(IRBuilder<> &B, Value *Data, Value *Place,
                              BasicBlock *Slow, BasicBlock *Store) {
-    Value *Buffer = B.CreateLoad(B.getInt8PtrTy(),
-        threadGCField(B, Data, ThreadGCDataABI::StoreBarrierBuffer, B.getInt8PtrTy()),
-        "cj.store.buffer");
-    Value *CurrentPtr = barrierField(B, M, Buffer,
-        "g_cjStoreBarrierBufferCurrentOffset", StoreBarrierBufferABI::Current,
-        B.getInt64Ty());
+    auto CurrentOffset = StoreBarrierBufferABI::getCurrentOffset(*M);
+    auto GetOffset = [&](StringRef Symbol, uint64_t Offset) -> Value * {
+      if (CurrentOffset)
+        return B.getInt64(Offset);
+      return B.CreateLoad(B.getInt64Ty(),
+                          M->getOrInsertGlobal(Symbol, B.getInt64Ty()),
+                          Symbol.drop_front(2));
+    };
+    auto GetField = [&](Value *Base, StringRef Symbol, uint64_t Offset,
+                        Type *FieldTy) {
+      Value *Address =
+          B.CreateGEP(B.getInt8Ty(), Base, GetOffset(Symbol, Offset));
+      return B.CreateBitCast(Address, FieldTy->getPointerTo());
+    };
+    Value *Buffer =
+        B.CreateLoad(B.getInt8PtrTy(),
+                     threadGCField(B, Data, ThreadGCDataABI::StoreBarrierBuffer,
+                                   B.getInt8PtrTy()),
+                     "cj.store.buffer");
+    Value *CurrentPtr = GetField(Buffer, "g_cjStoreBarrierBufferCurrentOffset",
+                                CurrentOffset.value_or(0), B.getInt64Ty());
     Value *Current = B.CreateLoad(B.getInt64Ty(), CurrentPtr, "cj.store.current");
-    BasicBlock *Append = BasicBlock::Create(C, "storeAppend", Slow->getParent(), Slow);
+    BasicBlock *Append =
+        BasicBlock::Create(C, "storeAppend", Slow->getParent(), Slow);
     B.CreateCondBr(B.CreateICmpEQ(Current, B.getInt64(0)), Slow, Append);
     B.SetInsertPoint(Append);
-    Value *Next = B.CreateSub(Current,
-        loadBarrierABI(B, M, "g_cjStoreBarrierEntrySize",
-                       StoreBarrierBufferABI::EntrySize), "cj.store.next");
+    Value *Next = B.CreateSub(
+        Current, GetOffset("g_cjStoreBarrierEntrySize",
+                           StoreBarrierBufferABI::EntrySize),
+        "cj.store.next");
     B.CreateStore(Next, CurrentPtr);
-    Value *Entries = barrierField(B, M, Buffer,
-        "g_cjStoreBarrierBufferBufferOffset", StoreBarrierBufferABI::Buffer,
-        B.getInt8Ty());
+    Value *Entries = GetField(Buffer, "g_cjStoreBarrierBufferBufferOffset",
+                              StoreBarrierBufferABI::Buffer, B.getInt8Ty());
     Value *Entry = B.CreateGEP(B.getInt8Ty(), Entries, Next, "cj.store.entry");
     B.CreateStore(B.CreatePtrToInt(Place, B.getInt64Ty()),
-        barrierField(B, M, Entry, "g_cjStoreBarrierEntryPOffset",
-                     StoreBarrierBufferABI::EntryP, B.getInt64Ty()));
+                  GetField(Entry, "g_cjStoreBarrierEntryPOffset",
+                           StoreBarrierBufferABI::EntryP, B.getInt64Ty()));
     Value *Prev = B.CreateLoad(B.getInt64Ty(), Place, "cj.store.buffer.prev");
-    B.CreateStore(Prev,
-        barrierField(B, M, Entry, "g_cjStoreBarrierEntryPrevOffset",
-                     StoreBarrierBufferABI::EntryPrev, B.getInt64Ty()));
+    B.CreateStore(Prev, GetField(Entry, "g_cjStoreBarrierEntryPrevOffset",
+                                 StoreBarrierBufferABI::EntryPrev,
+                                 B.getInt64Ty()));
     B.CreateBr(Store);
   }
 
@@ -2571,7 +2581,8 @@ class CJBarrierLowering : public FunctionPass {
   bool lowerFastPathBarriers(Function &F, SetVector<CallInst *> &Barriers,
                              const SmallPtrSetImpl<CallInst *> &HeapSlots,
                              SlotDomainCache &Domains,
-                             BarrierEpochTracker &Tracker);
+                             BarrierEpochTracker &Tracker,
+                             bool UseTaggedPointer);
   void doLowering(Function &F);
 
 public:
@@ -2584,6 +2595,55 @@ public:
 
   bool runOnFunction(Function &F) override;
 };
+
+class CJRemoveTypeKeepers : public ModulePass {
+public:
+  static char ID;
+  CJRemoveTypeKeepers() : ModulePass(ID) {}
+
+  bool runOnModule(Module &M) override {
+    SmallPtrSet<GlobalValue *, 4> Keepers;
+    for (Function &F : M) {
+      StringRef Name = F.getName();
+      if (!F.hasLocalLinkage() || !F.hasFnAttribute(Attribute::OptimizeNone) ||
+          !Name.consume_front("0_for_keeping_some_types"))
+        continue;
+      // Full LTO may give the private functions numeric suffixes.
+      unsigned Suffix;
+      if (Name.empty() ||
+          (Name.consume_front(".") && !Name.getAsInteger(10, Suffix)))
+        Keepers.insert(&F);
+    }
+    if (Keepers.empty())
+      return false;
+
+    bool Changed = false;
+    for (bool CompilerUsed : {false, true}) {
+      SmallVector<GlobalValue *, 16> Used;
+      auto *List = collectUsedGlobalVariables(M, Used, CompilerUsed);
+      auto End = std::remove_if(
+          Used.begin(), Used.end(),
+          [&](GlobalValue *GV) { return Keepers.contains(GV); });
+      if (End == Used.end())
+        continue;
+      Used.erase(End, Used.end());
+      List->eraseFromParent();
+      if (CompilerUsed)
+        appendToCompilerUsed(M, Used);
+      else
+        appendToUsed(M, Used);
+      Changed = true;
+    }
+    for (GlobalValue *GV : Keepers) {
+      GV->removeDeadConstantUsers();
+      if (GV->use_empty()) {
+        cast<Function>(GV)->eraseFromParent();
+        Changed = true;
+      }
+    }
+    return Changed;
+  }
+};
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -2592,6 +2652,14 @@ INITIALIZE_PASS_BEGIN(CJBarrierLowering, "cj-barrier-lowering",
                       "Cangjie Barrier Lowering", false, false)
 INITIALIZE_PASS_END(CJBarrierLowering, "cj-barrier-lowering",
                     "Cangjie Barrier Lowering", false, false)
+
+INITIALIZE_PASS(CJRemoveTypeKeepers, "cj-remove-type-keepers",
+                "Remove Cangjie type-keeping functions", false, false)
+
+char CJRemoveTypeKeepers::ID = 0;
+ModulePass *llvm::createCJRemoveTypeKeepersPass() {
+  return new CJRemoveTypeKeepers();
+}
 
 char CJBarrierLowering::ID = 0;
 char &llvm::CJBarrierLoweringID = CJBarrierLowering::ID;
@@ -2619,9 +2687,9 @@ bool CJBarrierLowering::lowerFastPathBarriers(
     Function &F, SetVector<CallInst *> &Barriers,
     const SmallPtrSetImpl<CallInst *> &HeapSlots,
     SlotDomainCache &Domains,
-    BarrierEpochTracker &Tracker) {
+    BarrierEpochTracker &Tracker, bool UseTaggedPointer) {
   bool ReadsGCState = false;
-  if (EnableTaggedPointer && !CangjieJIT) {
+  if (UseTaggedPointer) {
     ReadBarrier RB(F, Tracker);
     WriteBarrier WB(F, Tracker);
     RB.Domains = &Domains;
@@ -2850,10 +2918,9 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
     return Changed;
 
   const Triple TT(F.getParent()->getTargetTriple());
-  if (TT.isArch32Bit()){
-    EnableTaggedPointer = false;
-    EnableGCFastPath = false;
-  }
+  const bool UseTaggedPointer =
+      EnableTaggedPointer && !TT.isArch32Bit() && !CangjieJIT;
+  const bool UseGCFastPath = EnableGCFastPath && !TT.isArch32Bit();
 
   SetVector<CallInst *> Barriers;
   SetVector<GCStatepointInst *> News;
@@ -2863,7 +2930,7 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
     for (Instruction &I : llvm::make_early_inc_range(BB)) {
       if (isCJBarrier(&I))
         Barriers.insert(cast<CallInst>(&I));
-      else if (EnableGCFastPath && isNewObj(&I))
+      else if (UseGCFastPath && isNewObj(&I))
         News.insert(cast<GCStatepointInst>(&I));
       else if (EnableSafepointOutline && isSafepointCall(&I))
         Safepoints.insert(cast<GCStatepointInst>(&I));
@@ -2871,11 +2938,11 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   }
 
   // Analyze the final statepoints before allocation expansion changes the CFG.
-  if (EnableTaggedPointer && !CangjieJIT)
+  if (UseTaggedPointer)
     analyzeDominatingBarriers(F);
 
   if (!News.empty()) {
-    Changed = doNewFastPath(F, News);
+    Changed |= doNewFastPath(F, News);
   }
 
   if (!Safepoints.empty() && !TT.isARM())
@@ -2895,7 +2962,7 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   // managed reference read becomes an inttoptr when its color is stripped;
   // that implementation detail is not a fabricated pointer in the input.
   SmallPtrSet<CallInst *, 16> HeapSlots;
-  if (EnableTaggedPointer && !CangjieJIT)
+  if (UseTaggedPointer)
     for (CallInst *CI : Barriers) {
       unsigned ID = CI->getIntrinsicID();
       if (ID != Intrinsic::cj_gcread_ref && ID != Intrinsic::cj_gcread_weakref &&
@@ -2909,11 +2976,12 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
     }
 
   SlotDomainCache Domains;
-  if (EnableTaggedPointer && !CangjieJIT && CJBarrierDomainReuse)
+  if (UseTaggedPointer && CJBarrierDomainReuse)
     analyzeSlotDomainLeaders(F, Barriers, HeapSlots, Domains);
   BarrierEpochTracker EpochTracker;
   bool ReadsGCState =
-      lowerFastPathBarriers(F, Barriers, HeapSlots, Domains, EpochTracker);
+      lowerFastPathBarriers(F, Barriers, HeapSlots, Domains, EpochTracker,
+                            UseTaggedPointer);
   doLowering(F);
   if (ReadsGCState) {
     optimizeGCEpoch(F, EpochTracker);

@@ -92,6 +92,7 @@
 #include "llvm/Support/InstructionCost.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 #include "llvm/Transforms/Utils/BuildLibCalls.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -491,10 +492,20 @@ LoopIdiomRecognize::isLegalStore(StoreInst *SI) {
 
   Value *StoredVal = SI->getValueOperand();
   Value *StorePtr = SI->getPointerOperand();
+  Type *StoredScalarTy = StoredVal->getType()->getScalarType();
+
+  // CJGCInstrRestore needs a typed store to recover the heap write barrier.
+  // A memory idiom would hide the reference slots, including null stores.
+  if (SI->getCJStoreStrength() ||
+      SI->getMetadata(CJGCInstrReplace::GC_WRITE_REF_IID) ||
+      (SI->getFunction()->hasCangjieGC() &&
+       SI->getPointerAddressSpace() == 1 && StoredScalarTy->isPointerTy() &&
+       StoredScalarTy->getPointerAddressSpace() == 1))
+    return LegalStoreKind::None;
 
   // Don't convert stores of non-integral pointer types to memsets (which stores
   // integers).
-  if (DL->isNonIntegralPointerType(StoredVal->getType()->getScalarType()))
+  if (DL->isNonIntegralPointerType(StoredScalarTy))
     return LegalStoreKind::None;
 
   // Reject stores that are so large that they overflow an unsigned.

@@ -5,10 +5,10 @@
 ; RUN: opt '-passes=default<O0>' --cangjie-pipeline -disable-output < %t/ok.ll
 ; RUN: opt '-passes=default<O0>' --cangjie-pipeline -disable-output < %t/declaration.ll
 ;
-; A global variable is diagnosed by its own (demangled) name, not by a
-; function name, because it has no enclosing function.
+; The global variable diagnostic identifies the global itself. Source-only
+; builds use the passthrough demangler.
 ; OVERFLOW: The value type size exceeds the maximum representable size in global variable
-; MANGLED: The value type size exceeds the maximum representable size in global variable default::hugeGlobal
+; MANGLED: The value type size exceeds the maximum representable size in global variable {{(default::hugeGlobal|_CN7default10hugeGlobalEl)}}
 
 ;--- overflow.ll
 ; A global whose value type size overflows uint64 bits is rejected; the

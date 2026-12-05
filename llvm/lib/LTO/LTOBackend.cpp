@@ -42,15 +42,8 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/IPO/WholeProgramDevirt.h"
-#include "llvm/Transforms/Scalar/CJAnnotationOutline.h"
-#include "llvm/Transforms/Scalar/CJBarrierOpt.h"
-#include "llvm/Transforms/Scalar/CJBarrierSplit.h"
-#include "llvm/Transforms/Scalar/CJRewriteStatepoint.h"
-#include "llvm/Transforms/Scalar/CJRuntimeLowering.h"
-#include "llvm/Transforms/Scalar/CJSimpleOpt.h"
-#include "llvm/Transforms/Scalar/CJSpecificOpt.h"
+#include "llvm/Transforms/Scalar/CJWasmRoots.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
-#include "llvm/Transforms/Scalar/PlaceSafepoints.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
 
@@ -81,9 +74,6 @@ static cl::opt<bool> ThinLTOAssumeMerged(
     cl::desc("Assume the input has already undergone ThinLTO function "
              "importing and the other pre-optimization pipeline changes."));
 
-extern cl::opt<int> MaxRecursionInl;
-extern cl::opt<int> CountedLoopTripWidth;
-
 namespace llvm {
 enum class CJPGOKind { NoPGO, InstrGen, InstrUse };
 cl::opt<CJPGOKind> CJPGOKindFlag(
@@ -99,8 +89,6 @@ cl::opt<std::string> CJProfileFile("cj-profile-file",
                                    cl::Hidden);
 extern cl::opt<bool> NoPGOWarnMismatch;
 extern cl::opt<bool> CJPipeline;
-extern cl::opt<bool> EnableCJBarrierSplit;
-extern cl::opt<bool> RunPartialInlining;
 }
 
 [[noreturn]] static void reportOpenError(StringRef Path, Twine Msg) {
@@ -330,40 +318,6 @@ static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
   if (!Conf.DisableVerify)
     MPM.addPass(VerifierPass());
 
-  if (CJPipeline) {
-    // Customize parameters for cangjie-pipeline.
-    if (OptLevel > 1 && !MaxRecursionInl.getPosition()) {
-      MaxRecursionInl = 1;
-    }
-    // We put 64-bit safepoint optimization to O3 level for safety.
-    if (OptLevel > 2) {
-      CountedLoopTripWidth = 64;
-    } else {
-      CountedLoopTripWidth = 16;
-    }
-
-    // Only enable partial inlining for PGO.
-    if (PGOOpt)
-      RunPartialInlining = true;
-
-    MPM.addPass(CJRuntimeLowering());
-    if (EnableCJBarrierSplit)
-      MPM.addPass(CJBarrierSplit());
-    if (OptLevel > 1) {
-      MPM.addPass(createModuleToFunctionPassAdaptor(CJSimpleOpt()));
-    }
-  }
-
-  auto addCangjiePasses = [&]() {
-    if (CJPipeline) {
-      MPM.addPass(CJSpecificOpt(OptLevel));
-      MPM.addPass(CJAnnotationOutline());
-      MPM.addPass(PlaceSafepoints());
-      MPM.addPass(CJBarrierOpt());
-      MPM.addPass(CJRewriteStatepoint(OptLevel));
-    }
-  };
-
   OptimizationLevel OL;
 
   switch (OptLevel) {
@@ -383,9 +337,13 @@ static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
     break;
   }
 
-  // Parse a custom pipeline if asked to.
+  if (CJPipeline)
+    PB.addCangjiePreOptPasses(MPM, OL);
+
+  // Parse a custom pipeline if asked to. The Cangjie passes wrap it once.
   if (!Conf.OptPipeline.empty()) {
-    if (auto Err = PB.parsePassPipeline(MPM, Conf.OptPipeline)) {
+    if (auto Err = PB.parsePassPipeline(
+            MPM, Conf.OptPipeline, /*RunCangjiePasses=*/false)) {
       report_fatal_error(Twine("unable to parse pass pipeline description '") +
                          Conf.OptPipeline + "': " + toString(std::move(Err)));
     }
@@ -397,7 +355,10 @@ static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
     MPM.addPass(PB.buildLTODefaultPipeline(OL, ExportSummary));
   }
 
-  addCangjiePasses();
+  if (CJPipeline) {
+    PB.addCangjiePostOptPasses(MPM, OL);
+    MPM.addPass(CJWasmRootsPass());
+  }
 
   if (!Conf.DisableVerify)
     MPM.addPass(VerifierPass());

@@ -176,7 +176,6 @@ cl::opt<AttributorRunOption> AttributorRun(
 extern cl::opt<bool> EnableKnowledgeRetention;
 } // namespace llvm
 extern cl::opt<int> MaxRecursionInl;
-extern cl::opt<int> CountedLoopTripWidth;
 PassManagerBuilder::PassManagerBuilder() {
     OptLevel = 2;
     SizeLevel = 0;
@@ -606,12 +605,6 @@ void PassManagerBuilder::populateModulePassManager(
     if (OptLevel > 1 && !MaxRecursionInl.getPosition()) {
       MaxRecursionInl = 1;
     }
-    // We put 64-bit safepoint optimization to O3 level for safety.
-    if (OptLevel > 2) {
-      CountedLoopTripWidth = 64;
-    } else {
-      CountedLoopTripWidth = 16;
-    }
     SLPVectorize = true;
 
     // Fill Klass at the beginning since related structs may be optimized later
@@ -627,7 +620,7 @@ void PassManagerBuilder::populateModulePassManager(
       // Must precede CJRewriteStatepoint: the Remove call is a potential
       // safepoint, so the object pointer it takes has to be relocated.
       MPM.add(createCJInsertRemoveLocalFinalizerLegacyPass());
-      MPM.add(createPlaceSafepointsLegacyPass());
+      MPM.add(createPlaceSafepointsLegacyPass(OptLevel > 2 ? 64 : 16));
       MPM.add(createCJRewriteStatepointLegacyPass(OptLevel));
     }
   };

@@ -1,12 +1,12 @@
 ; RUN: split-file %s %t
-; RUN: opt -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/allocation.ll 2>&1 | FileCheck %s --check-prefix=ALLOC
-; RUN: not --crash opt -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/gcread.ll 2>&1 | FileCheck %s --check-prefix=GCREAD
-; RUN: opt -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/language.ll 2>&1 | FileCheck %s --check-prefix=LANGUAGE
-; RUN: opt -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/indirect.ll 2>&1 | FileCheck %s --check-prefix=INDIRECT
-; RUN: opt -cj-ir-verifier-mode=report -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/allocation.ll 2>&1 | FileCheck %s --check-prefix=REPORT-ALLOC
-; RUN: opt -cj-ir-verifier-mode=report -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/gcread.ll 2>&1 | FileCheck %s --check-prefix=REPORT-GCREAD
-; RUN: opt -cj-ir-verifier-mode=report -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/language.ll 2>&1 | FileCheck %s --check-prefix=REPORT-LANGUAGE
-; RUN: opt -cj-ir-verifier-mode=report -passes='cj-typed-call-return-copy,cj-ir-verifier' -disable-output < %t/indirect.ll 2>&1 | FileCheck %s --check-prefix=REPORT-INDIRECT
+; RUN: opt -passes='cj-ir-verifier' -disable-output < %t/allocation.ll 2>&1 | FileCheck %s --check-prefix=ALLOC
+; RUN: not --crash opt -passes='cj-ir-verifier' -disable-output < %t/gcread.ll 2>&1 | FileCheck %s --check-prefix=GCREAD
+; RUN: opt -passes='cj-ir-verifier' -disable-output < %t/language.ll 2>&1 | FileCheck %s --check-prefix=LANGUAGE
+; RUN: opt -passes='cj-ir-verifier' -disable-output < %t/indirect.ll 2>&1 | FileCheck %s --check-prefix=INDIRECT
+; RUN: opt -cj-ir-verifier-mode=report -passes='cj-ir-verifier' -disable-output < %t/allocation.ll 2>&1 | FileCheck %s --check-prefix=REPORT-ALLOC
+; RUN: opt -cj-ir-verifier-mode=report -passes='cj-ir-verifier' -disable-output < %t/gcread.ll 2>&1 | FileCheck %s --check-prefix=REPORT-GCREAD
+; RUN: opt -cj-ir-verifier-mode=report -passes='cj-ir-verifier' -disable-output < %t/language.ll 2>&1 | FileCheck %s --check-prefix=REPORT-LANGUAGE
+; RUN: opt -cj-ir-verifier-mode=report -passes='cj-ir-verifier' -disable-output < %t/indirect.ll 2>&1 | FileCheck %s --check-prefix=REPORT-INDIRECT
 
 ; ALLOC: Bare memcpy/memmove payload provenance is unknown; use cj_array_copy_ref, a typed helper, or supply typed provenance. [unknown-payload:report]
 ; ALLOC-NEXT: call void @llvm.memcpy.p0i8.p1i8.i64

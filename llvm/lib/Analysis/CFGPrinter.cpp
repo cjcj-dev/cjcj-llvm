@@ -281,38 +281,6 @@ PreservedAnalyses CFGOnlyPrinterPass::run(Function &F,
   return PreservedAnalyses::all();
 }
 
-namespace {
-struct CJCFGViewerLegacyPass : public FunctionPass {
-  static char ID; // Pass identifcation, replacement for typeid
-  CJCFGViewerLegacyPass() : FunctionPass(ID) {
-    initializeCJCFGViewerLegacyPassPass(*PassRegistry::getPassRegistry());
-  }
-
-  bool runOnFunction(Function &F) override {
-    if (!CFGFuncName.empty() && !F.getName().contains(CFGFuncName))
-      return false;
-    setNameCJDFX(F);
-    auto *BPI = &getAnalysis<BranchProbabilityInfoWrapperPass>().getBPI();
-    auto *BFI = &getAnalysis<BlockFrequencyInfoWrapperPass>().getBFI();
-    viewCFG(F, BFI, BPI, getMaxFreq(F, BFI));
-    return false;
-  }
-
-  void print(raw_ostream &OS, const Module * = nullptr) const override {}
-
-  void getAnalysisUsage(AnalysisUsage &AU) const override {
-    FunctionPass::getAnalysisUsage(AU);
-    AU.addRequired<BlockFrequencyInfoWrapperPass>();
-    AU.addRequired<BranchProbabilityInfoWrapperPass>();
-    AU.setPreservesAll();
-  }
-};
-} // namespace
-
-char CJCFGViewerLegacyPass::ID = 0;
-INITIALIZE_PASS(CJCFGViewerLegacyPass, "view-cj-cfg", "View CJ CFG of function",
-                false, true)
-
 PreservedAnalyses CJCFGViewerPass::run(Function &F,
                                        FunctionAnalysisManager &AM) {
   if (!CFGFuncName.empty() && !F.getName().contains(CFGFuncName))
@@ -323,38 +291,6 @@ PreservedAnalyses CJCFGViewerPass::run(Function &F,
   viewCFG(F, BFI, BPI, getMaxFreq(F, BFI));
   return PreservedAnalyses::all();
 }
-
-namespace {
-struct CJCFGPrinterLegacyPass : public FunctionPass {
-  static char ID; // Pass identification, replacement for typeid
-  CJCFGPrinterLegacyPass() : FunctionPass(ID) {
-    initializeCJCFGPrinterLegacyPassPass(*PassRegistry::getPassRegistry());
-  }
-
-  bool runOnFunction(Function &F) override {
-    if (!CFGFuncName.empty() && !F.getName().contains(CFGFuncName))
-      return false;
-    setNameCJDFX(F);
-    auto *BPI = &getAnalysis<BranchProbabilityInfoWrapperPass>().getBPI();
-    auto *BFI = &getAnalysis<BlockFrequencyInfoWrapperPass>().getBFI();
-    writeCFGToDotFile(F, BFI, BPI, getMaxFreq(F, BFI));
-    return false;
-  }
-
-  void print(raw_ostream &OS, const Module * = nullptr) const override {}
-
-  void getAnalysisUsage(AnalysisUsage &AU) const override {
-    FunctionPass::getAnalysisUsage(AU);
-    AU.addRequired<BlockFrequencyInfoWrapperPass>();
-    AU.addRequired<BranchProbabilityInfoWrapperPass>();
-    AU.setPreservesAll();
-  }
-};
-} // namespace
-
-char CJCFGPrinterLegacyPass::ID = 0;
-INITIALIZE_PASS(CJCFGPrinterLegacyPass, "dot-cj-cfg",
-                "Print CJ CFG of function to 'dot' file", false, true)
 
 PreservedAnalyses CJCFGPrinterPass::run(Function &F,
                                         FunctionAnalysisManager &AM) {
@@ -400,14 +336,6 @@ FunctionPass *llvm::createCFGPrinterLegacyPassPass() {
 
 FunctionPass *llvm::createCFGOnlyPrinterLegacyPassPass() {
   return new CFGOnlyPrinterLegacyPass();
-}
-
-FunctionPass *llvm::createCJCFGViewerLegacyPassPass() {
-  return new CJCFGViewerLegacyPass();
-}
-
-FunctionPass *llvm::createCJCFGPrinterLegacyPassPass() {
-  return new CJCFGPrinterLegacyPass();
 }
 
 /// Find all blocks on the paths which terminate with a deoptimize or 

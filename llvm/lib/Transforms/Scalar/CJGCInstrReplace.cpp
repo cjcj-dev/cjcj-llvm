@@ -36,10 +36,6 @@ using namespace llvm;
 constexpr StringRef llvm::CJGCInstrReplace::GC_READ_REF_IID;
 constexpr StringRef llvm::CJGCInstrReplace::GC_WRITE_REF_IID;
 
-SmallDenseMap<Intrinsic::ID, StringRef> CJGCInstrReplace::GCIntrinsicIDToLabel =
-    {{Intrinsic::cj_gcread_ref, CJGCInstrReplace::GC_READ_REF_IID},
-     {Intrinsic::cj_gcwrite_ref, CJGCInstrReplace::GC_WRITE_REF_IID}};
-
 PreservedAnalyses CJGCInstrReplace::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
   if (runImpl(F)) {
@@ -78,6 +74,9 @@ void CJGCInstrReplace::initContainer() {
 
 inline void CJGCInstrReplace::dispatchGCInstr(CallBase *CB) {
   auto IID = CB->getIntrinsicID();
+  if (IID == Intrinsic::cj_gcwrite_ref && CB->arg_size() > 3 &&
+      !isa<ConstantInt>(CB->getArgOperand(3)))
+    return;
   if (GCInstrDispatchMap.count(IID)) {
     GCInstrDispatchMap[IID]->push_back(CB);
     LLVM_DEBUG(dbgs() << "dispatchGCInstr: " << *CB << "\n");
@@ -86,7 +85,7 @@ inline void CJGCInstrReplace::dispatchGCInstr(CallBase *CB) {
 
 void CJGCInstrReplace::collectGCInstr(Function &F) {
   for (auto &I : instructions(F)) {
-    if (auto *CB = dyn_cast<CallBase>(&I)) {
+    if (auto *CB = dyn_cast<CallInst>(&I)) {
       dispatchGCInstr(CB);
     }
   }
@@ -100,12 +99,11 @@ void addGCInstrMetadata(Instruction *Inst, CallBase *SourceGCInstr) {
   Constant *ConstVal = ConstantInt::get(Type::getInt64Ty(Ctx), uint64_t(IID));
   ConstantAsMetadata *CAM = ConstantAsMetadata::get(ConstVal);
   MDNode *Node = MDNode::get(Ctx, CAM);
-  Inst->setMetadata(CJGCInstrReplace::GCIntrinsicIDToLabel[IID], Node);
-  SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
-  SourceGCInstr->getAllMetadata(MDs);
-  for (const auto &MD : MDs) {
-    Inst->setMetadata(MD.first, MD.second);
-  }
+  Inst->copyMetadata(*SourceGCInstr);
+  Inst->setMetadata(IID == Intrinsic::cj_gcread_ref
+                        ? CJGCInstrReplace::GC_READ_REF_IID
+                        : CJGCInstrReplace::GC_WRITE_REF_IID,
+                    Node);
 }
 
 bool changeGCReadRef(SmallVector<CallBase *, 4> *GCInstrs) {

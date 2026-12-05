@@ -344,6 +344,13 @@ public:
   /// preferred when a pipeline is largely of one type, but one or just a few
   /// passes are of different types(See PassBuilder.cpp for examples).
   Error parsePassPipeline(ModulePassManager &MPM, StringRef PipelineText);
+  Error parsePassPipeline(ModulePassManager &MPM, StringRef PipelineText,
+                          bool RunCangjiePasses);
+
+  /// Wrap the LLVM optimizer after any frontend-only Cangjie passes have run.
+  void addCangjiePreOptPasses(ModulePassManager &MPM, OptimizationLevel Level);
+  void addCangjiePostOptPasses(ModulePassManager &MPM, OptimizationLevel Level,
+                               bool PreLink = false);
 
   /// {{@ Parse a textual pass pipeline description into a specific PassManager
   ///
@@ -593,7 +600,8 @@ private:
   static Optional<std::vector<PipelineElement>>
   parsePipelineText(StringRef Text);
 
-  Error parseModulePass(ModulePassManager &MPM, const PipelineElement &E);
+  Error parseModulePass(ModulePassManager &MPM, const PipelineElement &E,
+                         bool RunCangjiePasses);
   Error parseCGSCCPass(CGSCCPassManager &CGPM, const PipelineElement &E);
   Error parseFunctionPass(FunctionPassManager &FPM, const PipelineElement &E);
   Error parseLoopPass(LoopPassManager &LPM, const PipelineElement &E);
@@ -606,7 +614,8 @@ private:
   Error parseCGSCCPassPipeline(CGSCCPassManager &CGPM,
                                ArrayRef<PipelineElement> Pipeline);
   Error parseModulePassPipeline(ModulePassManager &MPM,
-                                ArrayRef<PipelineElement> Pipeline);
+                                ArrayRef<PipelineElement> Pipeline,
+                                bool RunCangjiePasses);
 
   void addPGOInstrPasses(ModulePassManager &MPM, OptimizationLevel Level,
                          bool RunProfileGen, bool IsCS, std::string ProfileFile,

@@ -922,10 +922,6 @@ public:
 
 char CJBarrierOptLegacyPass::ID = 0;
 
-ModulePass *llvm::createCJBarrierOptLegacyPass() {
-  return new CJBarrierOptLegacyPass();
-}
-
 INITIALIZE_PASS_BEGIN(CJBarrierOptLegacyPass, "cj-barrier-opt",
                       "CJ Barrier Opt", false, false)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)

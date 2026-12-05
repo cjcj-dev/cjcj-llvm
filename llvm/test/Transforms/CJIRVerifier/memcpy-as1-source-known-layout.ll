@@ -5,7 +5,6 @@
 ; RUN: opt -passes=cj-ir-verifier -disable-output %t/unsigned-allocation-size.ll
 ; RUN: opt -passes=cj-ir-verifier -disable-output %t/partial-plain.ll
 ; RUN: opt -passes=cj-ir-verifier -disable-output %t/partial-plain-memmove.ll
-; RUN: opt -passes=cj-ir-verifier -disable-output %t/helper.ll
 ; RUN: not --crash opt -passes=cj-ir-verifier -disable-output %t/legacy-ref-carrier.ll 2>&1 | FileCheck %s --check-prefix=REF
 ; RUN: opt -passes=cj-ir-verifier -disable-output %t/before-ref.ll
 ; RUN: opt -passes=cj-ir-verifier -disable-output %t/after-ref.ll
@@ -33,8 +32,6 @@
 ; RUN: env CJ_IR_VERIFIER_MODE=report CJ_IR_VERIFIER_REPORT=%t/control.tsv opt -passes=cj-ir-verifier -disable-output %t/partial-plain.ll
 ; RUN: cat %t/control.tsv | count 1
 ; RUN: FileCheck %s --check-prefix=HEADER < %t/control.tsv
-; RUN: opt -passes=cj-ir-verifier,cj-typed-read-helper -S %t/helper.ll | FileCheck %s --check-prefix=HELPER
-; RUN: opt -passes='default<O0>' --cangjie-pipeline -S %t/helper.ll | FileCheck %s --check-prefix=HELPERPIPE
 ;
 ; A Plain carrier is not independent evidence against a known allocation TI.
 ; TI uses the retained official 1005 declaration (52-frontend@cjcj.bc).
@@ -55,9 +52,6 @@
 ; REPORT-NEXT: {{.*}}target{{[[:space:]]}}Bare memcpy/memmove of reference payload must use cj_array_copy_ref or another typed GC barrier.{{[[:space:]]}}memcpy{{[[:space:]]}}0{{[[:space:]]}}1{{[[:space:]]}}16
 ; REPORT-NOT: unknown-payload
 ; HEADER: module{{[[:space:]]}}function{{[[:space:]]}}rule{{[[:space:]]}}instruction{{[[:space:]]}}dest_as{{[[:space:]]}}src_as{{[[:space:]]}}length{{[[:space:]]}}dest_root{{[[:space:]]}}src_root{{[[:space:]]}}source_type
-; HELPER: call void @llvm.cj.gcread.struct.i64
-; HELPER-NOT: call void @llvm.memcpy
-; HELPERPIPE: call i8 addrspace(1)* @llvm.cj.gcread.ref
 
 ;--- ref.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -239,40 +233,6 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memmove.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
-
-;--- helper.ll
-target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-target triple = "x86_64-unknown-linux-gnu"
-%TypeInfo = type { i8*, i8, i8, i16, i32, %BitMap*, i32, i8, i8, i16, i32*, i8*, i8*, i8*, %TypeInfo*, %ExtensionDef**, i8*, i8* }
-%BitMap = type { i32, [0 x i8] }
-%ExtensionDef = type { i32, i8, i8, i16, i8*, i8*, i8*, i8* }
-%Plain16 = type { i64, i64 }
-%Plain8 = type { i64 }
-%OtherRef = type { i64, i8 addrspace(1)* }
-%Layout = type { i64, i8 addrspace(1)* }
-@layout.anchor = external global %Layout
-@layout.ti = external global %TypeInfo, !RelatedType !0
-
-define void @target(i64 %offset, i32 %allocation) gc "cangjie" {
-entry:
-  %dst = alloca %Layout, align 8
-  %obj = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @layout.ti to i8*), i32 16)
-  %carrier = bitcast i8 addrspace(1)* %obj to i8* addrspace(1)*
-  %header = getelementptr i8*, i8* addrspace(1)* %carrier, i32 1
-  %payload = bitcast i8* addrspace(1)* %header to i8 addrspace(1)*
-  %typed = bitcast i8 addrspace(1)* %payload to %Layout addrspace(1)*
-  %d = bitcast %Layout* %dst to i8*
-  call void @llvm.cj.memset(i8* %d, i8 0, i64 16, i1 false)
-  %s = bitcast %Layout addrspace(1)* %typed to i8 addrspace(1)*
-  call void @llvm.memcpy.p0i8.p1i8.i64(i8* align 8 %d, i8 addrspace(1)* align 1 %s, i64 16, i1 false)
-  call void @use(i8* %d)
-  ret void
-}
-declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
-declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
-declare void @use(i8*)
-declare void @llvm.cj.memset(i8*, i8, i64, i1)
 !0 = !{!"Layout"}
 
 ;--- legacy-ref-carrier.ll

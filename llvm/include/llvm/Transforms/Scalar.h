@@ -470,7 +470,7 @@ FunctionPass *createStraightLineStrengthReducePass();
 // RewriteStatepointsForGC which can be run at an arbitrary point in the pass
 // order following this pass.
 //
-ModulePass *createPlaceSafepointsLegacyPass();
+ModulePass *createPlaceSafepointsLegacyPass(unsigned TripWidth = 0);
 
 //===----------------------------------------------------------------------===//
 //
@@ -570,10 +570,8 @@ FunctionPass *createCJSimpleRangeAnalysis();
 
 //===----------------------------------------------------------------------===//
 //
-// CJFillMetadata - Fill size/bitmap/flag fields for klass global varible
-// CJFillMetadata - Fill size/bitmap/flag fields for klass global varible
+// CJFillMetadata - Fill size/bitmap/flag fields for klass global variable
 //
-ModulePass *createCJFillMetadataLegacyPass();
 ModulePass *createCJFillMetadataLegacyPass();
 
 //===----------------------------------------------------------------------===//
@@ -598,12 +596,6 @@ ModulePass *createCJRewriteStatepointLegacyPass(unsigned OptLevel);
 
 //===----------------------------------------------------------------------===//
 //
-// CJBarrierOpt - optimizes cangjie write barriers
-//
-ModulePass *createCJBarrierOptLegacyPass();
-
-//===----------------------------------------------------------------------===//
-//
 // CJBarrierSplit - Splitting the cangjie barriers
 //
 ModulePass *createCJBarrierSplitLegacyPass();
@@ -620,12 +612,6 @@ FunctionPass *createCJGenericIntrinsicOptLegacyPass();
 // CJ_MCC_RemoveLocalFinalizer at the end of the object's live range.
 //
 FunctionPass *createCJInsertRemoveLocalFinalizerLegacyPass();
-
-//===----------------------------------------------------------------------===//
-//
-// InsertCJTBAA - insert Cangjie TBAA Metadata
-//
-FunctionPass *createInsertCJTBAALegacyPass();
 } // namespace llvm
 
 #endif

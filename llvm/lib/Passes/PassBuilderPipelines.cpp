@@ -81,7 +81,6 @@
 #include "llvm/Transforms/Scalar/CJBarrierSplit.h"
 #include "llvm/Transforms/Scalar/CJDevirtualOpt.h"
 #include "llvm/Transforms/Scalar/CJSimpleOpt.h"
-#include "llvm/Transforms/Scalar/CJStringPoolMerge.h"
 #include "llvm/Transforms/Scalar/CJObjectReuseOpt.h"
 #include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Scalar/CJGenericIntrinsicOpt.h"
@@ -201,7 +200,6 @@ static cl::opt<bool> EnableCJDevirtual("enable-cj-devirtual", cl::init(true),
                                        cl::desc("Enable CJ Devirtual"));
 
 extern cl::opt<int> MaxRecursionInl;
-extern cl::opt<int> CountedLoopTripWidth;
 extern cl::opt<bool> CangjieLTOPreOpt;
 extern cl::opt<bool> EnableCJPtrAuthBackwardCFI;
 extern cl::opt<bool> DisableCJLTOReflection;
@@ -817,7 +815,11 @@ void PassBuilder::addPGOInstrPassesForO0(ModulePassManager &MPM,
 }
 
 static InlineParams getInlineParamsFromOptLevel(OptimizationLevel Level) {
-  return getInlineParams(Level.getSpeedupLevel(), Level.getSizeLevel());
+  auto Params = getInlineParams(Level.getSpeedupLevel(), Level.getSizeLevel());
+  if (CJPipeline && Level.getSpeedupLevel() >= 2 &&
+      !MaxRecursionInl.getPosition())
+    Params.MaxRecursionInline = 1;
+  return Params;
 }
 
 ModuleInlinerWrapperPass
@@ -1289,7 +1291,7 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
 
   // Run partial inlining pass to partially inline functions that have
   // large bodies.
-  if (RunPartialInlining)
+  if (RunPartialInlining || (CJPipeline && PGOOpt))
     MPM.addPass(PartialInlinerPass());
 
   // Remove avail extern fns and globals definitions since we aren't compiling
@@ -1556,7 +1558,7 @@ PassBuilder::buildThinLTOPreLinkDefaultPipeline(OptimizationLevel Level) {
   // phase that will run after the thin link, running this here ends up with
   // less information than will be available later and it may grow functions in
   // ways that aren't beneficial.
-  if (RunPartialInlining)
+  if (RunPartialInlining || (CJPipeline && PGOOpt))
     MPM.addPass(PartialInlinerPass());
 
   // Reduce the size of the IR as much as possible.
@@ -1585,22 +1587,6 @@ ModulePassManager PassBuilder::buildThinLTODefaultPipeline(
   ModulePassManager MPM;
 
   setSLPVectorization(PTO);
-
-  // Merge per-string cjstring buffers once per linked unit, before anything
-  // that could fold the placeholder literal fields. ThinLTO runs one
-  // backend per module and private cjstring buffers are never imported, so
-  // each backend merges its own module's buffers, mirroring the non-LTO
-  // per-module placement in the cjc pipeline.
-  if (CJPipeline) {
-    // Drop globals that are dead in IR but were kept live by the summary
-    // index (e.g. interface implementations of unused types, referenced only
-    // via !type metadata): their cjstring bytes would otherwise be frozen
-    // into the merged pool below. O0 is excluded: O0 pipelines carry no
-    // GlobalDCE historically, and O0+LTO is not a supported combination.
-    if (Level != OptimizationLevel::O0)
-      MPM.addPass(GlobalDCEPass());
-    MPM.addPass(CJStringPoolMerge());
-  }
 
   // Convert @llvm.global.annotations to !annotation metadata.
   MPM.addPass(Annotation2MetadataPass());
@@ -1675,19 +1661,6 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
   ModulePassManager MPM;
 
   setSLPVectorization(PTO);
-
-  // Merge per-string cjstring buffers once per linked unit, before anything
-  // that could fold the placeholder literal fields.
-  if (CJPipeline) {
-    // Drop globals that are dead in IR but were kept live by the summary
-    // index (e.g. interface implementations of unused types, referenced only
-    // via !type metadata): their cjstring bytes would otherwise be frozen
-    // into the merged pool below. O0 is excluded: O0 pipelines carry no
-    // GlobalDCE historically, and O0+LTO is not a supported combination.
-    if (Level != OptimizationLevel::O0)
-      MPM.addPass(GlobalDCEPass());
-    MPM.addPass(CJStringPoolMerge());
-  }
 
   // Convert @llvm.global.annotations to !annotation metadata.
   MPM.addPass(Annotation2MetadataPass());
@@ -1902,7 +1875,7 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
         PTO.EagerlyInvalidateAnalyses));
   }
 
-  if (RunPartialInlining)
+  if (RunPartialInlining || (CJPipeline && PGOOpt))
     MPM.addPass(PartialInlinerPass());
 
   FunctionPassManager FPM;

@@ -156,8 +156,6 @@
 #include "llvm/Transforms/Scalar/CJAnnotationOutline.h"
 #include "llvm/Transforms/Scalar/CJBarrierOpt.h"
 #include "llvm/Transforms/Scalar/CJBarrierSplit.h"
-#include "llvm/Transforms/Scalar/CJBoxedValueBarrier.h"
-#include "llvm/Transforms/Scalar/CJTypedCallReturnCopy.h"
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
 #include "llvm/Transforms/Scalar/CJDevirtualOpt.h"
 #include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
@@ -176,9 +174,7 @@
 #include "llvm/Transforms/Scalar/CallSiteSplitting.h"
 #include "llvm/Transforms/Scalar/CJAllocationSizeCheck.h"
 #include "llvm/Transforms/Scalar/CJIRVerifier.h"
-#include "llvm/Transforms/Scalar/CJTypedReadHelper.h"
 #include "llvm/Transforms/Scalar/CJSpecificOpt.h"
-#include "llvm/Transforms/Scalar/CJStringPoolMerge.h"
 #include "llvm/Transforms/Scalar/ConstantHoisting.h"
 #include "llvm/Transforms/Scalar/ConstraintElimination.h"
 #include "llvm/Transforms/Scalar/CorrelatedValuePropagation.h"
@@ -287,9 +283,6 @@
 
 using namespace llvm;
 
-extern cl::opt<int> MaxRecursionInl;
-extern cl::opt<int> CountedLoopTripWidth;
-
 static const Regex DefaultAliasRegex(
     "^(default|thinlto-pre-link|thinlto|lto-pre-link|lto)<(O[0123sz])>$");
 
@@ -348,7 +341,6 @@ cl::opt<bool> PrintPipelinePasses(
 extern cl::opt<bool> CJPipeline;
 extern cl::opt<bool> EnableCJBarrierSplit;
 extern cl::opt<bool> EnableCJGCInstrTransform;
-extern cl::opt<bool> RunPartialInlining;
 extern cl::opt<bool> IVCallInstrEnable;
 } // namespace llvm
 
@@ -1171,8 +1163,70 @@ PassBuilder::parsePipelineText(StringRef Text) {
   return {std::move(ResultPipeline)};
 }
 
+static void addCangjieFrontendPasses(ModulePassManager &MPM,
+                                     OptimizationLevel Level) {
+  // Check allocation sizes even on targets where CJIRVerifier is skipped.
+  MPM.addPass(CJAllocationSizeCheck());
+  // Normalize load/store/debug-only spill slots before verifying frontend IR.
+  MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
+  MPM.addPass(CJIRVerifier());
+  if (Level.getSpeedupLevel() >= 2)
+    MPM.addPass(createModuleToFunctionPassAdaptor(InsertCJTBAA()));
+  // Fill Klass before optimization can discard the related structs.
+  MPM.addPass(CJFillMetadata());
+  if (Level.getSpeedupLevel() >= 2)
+    MPM.addPass(CJTypeInfoContext());
+}
+
+static bool transformCangjieGCInstructions(OptimizationLevel Level) {
+  return Level.getSpeedupLevel() >= 2 && EnableCJGCInstrTransform;
+}
+
+void PassBuilder::addCangjiePreOptPasses(ModulePassManager &MPM,
+                                        OptimizationLevel Level) {
+  unsigned SpeedupLevel = Level.getSpeedupLevel();
+  MPM.addPass(CJRuntimeLowering());
+  if (EnableCJBarrierSplit)
+    MPM.addPass(CJBarrierSplit());
+  if (transformCangjieGCInstructions(Level))
+    MPM.addPass(createModuleToFunctionPassAdaptor(CJGCInstrReplace()));
+  if (SpeedupLevel >= 2)
+    MPM.addPass(createModuleToFunctionPassAdaptor(CJSimpleOpt()));
+}
+
+void PassBuilder::addCangjiePostOptPasses(ModulePassManager &MPM,
+                                         OptimizationLevel Level, bool PreLink) {
+  unsigned SpeedupLevel = Level.getSpeedupLevel();
+  // Outlining shrinks bodies, so wait until the last inliner has run.
+  if (!PreLink && SpeedupLevel > 0)
+    MPM.addPass(CJExceptionTailOutline());
+  // Pre-link bitcode must carry barriers across the LTO boundary.
+  if (transformCangjieGCInstructions(Level))
+    MPM.addPass(createModuleToFunctionPassAdaptor(CJGCInstrRestore()));
+  if (PreLink)
+    return;
+
+  MPM.addPass(ManagedABIGateVerifierPass());
+  MPM.addPass(CJSpecificOpt(SpeedupLevel));
+  MPM.addPass(CJAnnotationOutline());
+  // Removing a finalizer can safepoint; generate the call before rewriting
+  // statepoints so its object argument can be relocated.
+  MPM.addPass(createModuleToFunctionPassAdaptor(CJInsertRemoveLocalFinalizer()));
+  // Enable 64-bit counted-loop safepoint optimization at O3.
+  MPM.addPass(PlaceSafepoints(SpeedupLevel > 2 ? 64 : 16));
+  MPM.addPass(CJBarrierOpt());
+  MPM.addPass(CJRewriteStatepoint(SpeedupLevel));
+  if (EnableConfigFlatten || EnableConfigBcf)
+    MPM.addPass(ControlFlowObfuscator());
+  if (EnableConfigObfString || EnableConfigObfConst)
+    MPM.addPass(DataObfuscator());
+  if (EnableObfLayout)
+    MPM.addPass(LayoutObfuscator());
+}
+
 Error PassBuilder::parseModulePass(ModulePassManager &MPM,
-                                   const PipelineElement &E) {
+                                   const PipelineElement &E,
+                                   bool RunCangjiePasses) {
   auto &Name = E.Name;
   auto &InnerPipeline = E.InnerPipeline;
 
@@ -1180,7 +1234,8 @@ Error PassBuilder::parseModulePass(ModulePassManager &MPM,
   if (!InnerPipeline.empty()) {
     if (Name == "module") {
       ModulePassManager NestedMPM;
-      if (auto Err = parseModulePassPipeline(NestedMPM, InnerPipeline))
+      if (auto Err = parseModulePassPipeline(NestedMPM, InnerPipeline,
+                                             RunCangjiePasses))
         return Err;
       MPM.addPass(std::move(NestedMPM));
       return Error::success();
@@ -1202,7 +1257,8 @@ Error PassBuilder::parseModulePass(ModulePassManager &MPM,
     }
     if (auto Count = parseRepeatPassName(Name)) {
       ModulePassManager NestedMPM;
-      if (auto Err = parseModulePassPipeline(NestedMPM, InnerPipeline))
+      if (auto Err = parseModulePassPipeline(NestedMPM, InnerPipeline,
+                                             RunCangjiePasses))
         return Err;
       MPM.addPass(createRepeatedPass(*Count, std::move(NestedMPM)));
       return Error::success();
@@ -1237,107 +1293,20 @@ Error PassBuilder::parseModulePass(ModulePassManager &MPM,
                               .Case("Os", OptimizationLevel::Os)
                               .Case("Oz", OptimizationLevel::Oz);
 
-    if (CJPipeline) {
-      // Customize parameters for cangjie-pipeline.
-      if (L.getSpeedupLevel() > 1 && !MaxRecursionInl.getPosition()) {
-        MaxRecursionInl = 1;
-      }
-      // We put 64-bit safepoint optimization to O3 level for safety.
-      if (L.getSpeedupLevel() > 2) {
-        CountedLoopTripWidth = 64;
-      } else {
-        CountedLoopTripWidth = 16;
-      }
-      if (PGOOpt) {
-        // Enable partial inlining for PGO.
-        RunPartialInlining = true;
-      }
-      // Reject oversized stack allocations whose size computation overflows,
-      // target-independently (also on ARM, where CJIRVerifier is skipped).
-      MPM.addPass(CJAllocationSizeCheck());
-      // Repair the exact dynamically-sized boxed-payload copy emitted by the
-      // frontend before CJIRVerifier rejects untyped AS0-to-AS1 memcpy.
-      MPM.addPass(CJBoxedValueBarrier());
-      // Preserve the concrete CType carried by the exact direct-cj2c return
-      // materialization sequence before the verifier sees the opaque call.
-      MPM.addPass(CJTypedCallReturnCopy());
-      // Promote load/store/dbg-only spill slots (e.g. %this.debug) back to SSA
-      // before verification.  mem2reg does not lift typed allocas that still
-      // have bitcast/memcpy users, which the verifier families depend on.
-      // ZGC inserts barriers on the C2-optimized ideal graph
-      // (zBarrierSetC2.cpp ZBarrierSetC2::optimize_loops / late expansion);
-      // equivalent here: normalize then verify.
-      MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
-      // Verify that ir generated by the front end of the cangjie is correct.
-      MPM.addPass(CJIRVerifier());
-      MPM.addPass(CJTypedReadHelper());
-      if (L.getSpeedupLevel() > 1)
-        MPM.addPass(createModuleToFunctionPassAdaptor(InsertCJTBAA()));
-      // Fill Klass at the beginning since related structs may be optimized
-      // later.
-      MPM.addPass(CJFillMetadata());
-      if (L.getSpeedupLevel() > 1)
-        MPM.addPass(CJTypeInfoContext());
-      MPM.addPass(CJRuntimeLowering());
-      if (EnableCJBarrierSplit)
-        MPM.addPass(CJBarrierSplit());
-      if (CJPipeline && L.getSpeedupLevel() == 2 && EnableCJGCInstrTransform) {
-        MPM.addPass(createModuleToFunctionPassAdaptor(CJGCInstrReplace()));
-      }
-
-      if (L.getSpeedupLevel() > 1)
-        MPM.addPass(createModuleToFunctionPassAdaptor(CJSimpleOpt()));
-
-      if (EnableCJPtrAuthBackwardCFI)
+    const bool PreLink = CangjieLTOPreOpt || Matches[1].endswith("-pre-link");
+    if (CJPipeline && RunCangjiePasses) {
+      addCangjieFrontendPasses(MPM, L);
+      addCangjiePreOptPasses(MPM, L);
+      if (EnableCJPtrAuthBackwardCFI && Matches[1] != "lto")
         MPM.addPass(PtrAuthBackwardCFI());
-
-      // Merge per-string cjstring buffers once per linked unit. With LTO
-      // the per-module pre-opt pipeline has CangjieLTOPreOpt set and the
-      // merge runs in LTOBackend instead; without LTO this is the only run.
-      if (!CangjieLTOPreOpt) {
-        // Drop globals that are dead in IR (their cjstring bytes would
-        // otherwise be frozen into the merged pool). O0 is excluded, in line
-        // with the O0 pipelines carrying no GlobalDCE historically.
-        if (L != OptimizationLevel::O0)
-          MPM.addPass(GlobalDCEPass());
-        MPM.addPass(CJStringPoolMerge());
-      }
     }
-    auto addCangjiePasses = [&]() {
-      // Runs here rather than next to CJRuntimeLowering: extraction shrinks
-      // function bodies, and doing it before the inliner skews the inlining
-      // cost model. By this point inlining is done, and the throw tails it
-      // duplicated are visible too.
-      if (CJPipeline && !CangjieLTOPreOpt && L.getSpeedupLevel() > 0)
-        MPM.addPass(CJExceptionTailOutline());
-      if (CJPipeline && L.getSpeedupLevel() == 2 && EnableCJGCInstrTransform) {
-        MPM.addPass(createModuleToFunctionPassAdaptor(CJGCInstrRestore()));
-      }
-      if (CJPipeline && !CangjieLTOPreOpt) {
-        MPM.addPass(ManagedABIGateVerifierPass());
-        MPM.addPass(CJSpecificOpt(L.getSpeedupLevel()));
-        MPM.addPass(CJAnnotationOutline());
-        // Must precede CJRewriteStatepoint: the Remove call is a potential
-        // safepoint, so the object pointer it takes has to be relocated.
-        MPM.addPass(
-            createModuleToFunctionPassAdaptor(CJInsertRemoveLocalFinalizer()));
-        MPM.addPass(PlaceSafepoints());
-        MPM.addPass(CJBarrierOpt());
-        MPM.addPass(CJRewriteStatepoint(L.getSpeedupLevel()));
-        if (EnableConfigFlatten || EnableConfigBcf)
-          MPM.addPass(ControlFlowObfuscator());
-        if (EnableConfigObfString || EnableConfigObfConst)
-          MPM.addPass(DataObfuscator());
-        if (EnableObfLayout)
-          MPM.addPass(LayoutObfuscator());
-      }
-    };
 
     if (L == OptimizationLevel::O0 && Matches[1] != "thinlto" &&
         Matches[1] != "lto") {
       MPM.addPass(buildO0DefaultPipeline(L, Matches[1] == "thinlto-pre-link" ||
                                                 Matches[1] == "lto-pre-link"));
-      addCangjiePasses();
+      if (CJPipeline && RunCangjiePasses)
+        addCangjiePostOptPasses(MPM, L, PreLink);
       return Error::success();
     }
 
@@ -1361,7 +1330,8 @@ Error PassBuilder::parseModulePass(ModulePassManager &MPM,
       assert(Matches[1] == "lto" && "Not one of the matched options!");
       MPM.addPass(buildLTODefaultPipeline(L, nullptr));
     }
-    addCangjiePasses();
+    if (CJPipeline && RunCangjiePasses)
+      addCangjiePostOptPasses(MPM, L, PreLink);
     return Error::success();
   }
 
@@ -1815,9 +1785,10 @@ void PassBuilder::crossRegisterProxies(LoopAnalysisManager &LAM,
 }
 
 Error PassBuilder::parseModulePassPipeline(ModulePassManager &MPM,
-                                           ArrayRef<PipelineElement> Pipeline) {
+                                           ArrayRef<PipelineElement> Pipeline,
+                                           bool RunCangjiePasses) {
   for (const auto &Element : Pipeline) {
-    if (auto Err = parseModulePass(MPM, Element))
+    if (auto Err = parseModulePass(MPM, Element, RunCangjiePasses))
       return Err;
   }
   return Error::success();
@@ -1828,6 +1799,11 @@ Error PassBuilder::parseModulePassPipeline(ModulePassManager &MPM,
 // pre-populate the analysis managers with target-specific stuff?
 Error PassBuilder::parsePassPipeline(ModulePassManager &MPM,
                                      StringRef PipelineText) {
+  return parsePassPipeline(MPM, PipelineText, /*RunCangjiePasses=*/true);
+}
+
+Error PassBuilder::parsePassPipeline(ModulePassManager &MPM,
+                                     StringRef PipelineText, bool RunCangjiePasses) {
   auto Pipeline = parsePipelineText(PipelineText);
   if (!Pipeline || Pipeline->empty())
     return make_error<StringError>(
@@ -1868,12 +1844,12 @@ Error PassBuilder::parsePassPipeline(ModulePassManager &MPM,
     }
   }
 
-  if (auto Err = parseModulePassPipeline(MPM, *Pipeline))
+  if (auto Err = parseModulePassPipeline(MPM, *Pipeline, RunCangjiePasses))
     return Err;
   // The WASI root pass is the last IR pass of every Cangjie pipeline, after
   // the default pipeline and any pass appended to it, so its liveness is that
   // of the final IR and only the code generator follows (I-BACKEND).
-  if (CJPipeline && !CangjieLTOPreOpt)
+  if (CJPipeline && RunCangjiePasses && !CangjieLTOPreOpt)
     MPM.addPass(CJWasmRootsPass());
   return Error::success();
 }

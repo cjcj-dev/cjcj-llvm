@@ -16,6 +16,7 @@
 
 #include "llvm/Transforms/Scalar/CJGCInstrRestore.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -25,6 +26,7 @@
 #include "llvm/IR/Value.h"
 #include "llvm/Pass.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 
 using namespace llvm;
 
@@ -32,7 +34,7 @@ using namespace llvm;
 
 PreservedAnalyses CJGCInstrRestore::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
-  if (runImpl(F)) {
+  if (F.hasCangjieGC() && runImpl(F)) {
     return PreservedAnalyses::none();
   }
   return PreservedAnalyses::all();
@@ -67,19 +69,13 @@ void CJGCInstrRestore::initContainer() {
   LSInstrDispatchMap[Intrinsic::cj_gcwrite_ref] = &StoreForGCWriteRefs;
 }
 
-// should use metadata to restore LSInstr more precisely
-inline void CJGCInstrRestore::dispatchLSInstr(Instruction *Instr) {
-  if (isa<StoreInst>(Instr)) {
-    LSInstrDispatchMap[Intrinsic::cj_gcwrite_ref]->push_back(Instr);
-  } else if (isa<LoadInst>(Instr)) {
-    LSInstrDispatchMap[Intrinsic::cj_gcread_ref]->push_back(Instr);
-  }
-}
-
-void CJGCInstrRestore::collectLSInstr(Function &F) {
-  for (auto &I : instructions(F)) {
-    dispatchLSInstr(&I);
-  }
+static bool hasGCInstrMarker(const Instruction &I, StringRef Kind,
+                             Intrinsic::ID IID) {
+  auto *Tag = I.getMetadata(Kind);
+  if (!Tag || Tag->getNumOperands() != 1)
+    return false;
+  auto *ID = mdconst::dyn_extract<ConstantInt>(Tag->getOperand(0));
+  return ID && ID->equalsInt(IID);
 }
 
 namespace {
@@ -115,20 +111,12 @@ bool isFromAlloc(Value *V, std::set<Value *> &Visited) {
   return true;
 }
 
-bool shouldRestore(Instruction *Instr) {
-  if (isa<StoreInst>(Instr)) {
-    std::set<Value *> Visited;
-    return operandTypeCheck(Instr->getOperand(0)->getType()) &&
-           operandTypeCheck(Instr->getOperand(1)->getType()) &&
-           !isFromAlloc(Instr->getOperand(1), Visited);
-  }
-  if (isa<LoadInst>(Instr)) {
-    std::set<Value *> Visited;
-    return operandTypeCheck(Instr->getOperand(0)->getType()) &&
-           operandTypeCheck(Instr->getType()) &&
-           !isFromAlloc(Instr->getOperand(0), Visited);
-  }
-  return false;
+bool shouldRestore(Value *Reference, Value *Slot) {
+  if (!operandTypeCheck(Reference->getType()) ||
+      !operandTypeCheck(Slot->getType()))
+    return false;
+  std::set<Value *> Visited;
+  return !isFromAlloc(Slot, Visited);
 }
 
 Value *castToTargetType(Value *V, IRBuilder<> &IRB, Type *TargetType) {
@@ -219,18 +207,16 @@ Value *getBasePointer(Value *V, Function *F,
 }
 
 void addMetadataToGCInstr(CallBase *RestoreGCInstr, Instruction *Inst) {
-  SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
-  Inst->getAllMetadata(MDs);
-  for (const auto &MD : MDs) {
-    RestoreGCInstr->setMetadata(MD.first, MD.second);
-  }
+  RestoreGCInstr->copyMetadata(*Inst);
+  RestoreGCInstr->setMetadata(CJGCInstrReplace::GC_READ_REF_IID, nullptr);
+  RestoreGCInstr->setMetadata(CJGCInstrReplace::GC_WRITE_REF_IID, nullptr);
 }
 
 bool restoreGCReadRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Value *, Value *> &ValueToBasePointer) {
   bool Changed = false;
   SmallVector<Instruction *, 4> ToBeErased;
   for (auto *LI : *Instrs) {
-    if (shouldRestore(LI)) {
+    if (shouldRestore(LI, LI->getOperand(0))) {
       Changed = true;
       IRBuilder<> IRB(LI);
       Module *M = IRB.GetInsertBlock()->getModule();
@@ -260,7 +246,7 @@ bool restoreGCWriteRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Valu
   bool Changed = false;
   SmallVector<Instruction *, 4> ToBeErased;
   for (auto *SI : *Instrs) {
-    if (shouldRestore(SI)) {
+    if (shouldRestore(SI->getOperand(0), SI->getOperand(1))) {
       Changed = true;
       IRBuilder<> IRB(SI);
       Module *M = IRB.GetInsertBlock()->getModule();
@@ -287,6 +273,30 @@ bool restoreGCWriteRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Valu
 }
 
 } // namespace
+
+void CJGCInstrRestore::dispatchLSInstr(Instruction *Instr) {
+  // Use explicit tags when present. LLVM passes can drop arbitrary metadata
+  // or introduce scalar accesses, so keep the typed fallback for managed IR.
+  // Both paths retain the type and provenance check at restoration.
+  if (auto *Store = dyn_cast<StoreInst>(Instr)) {
+    if (Store->isSimple() &&
+        (hasGCInstrMarker(*Store, CJGCInstrReplace::GC_WRITE_REF_IID,
+                          Intrinsic::cj_gcwrite_ref) ||
+         operandTypeCheck(Store->getValueOperand()->getType())))
+      StoreForGCWriteRefs.push_back(Store);
+  } else if (auto *Load = dyn_cast<LoadInst>(Instr)) {
+    if (Load->isSimple() &&
+        (hasGCInstrMarker(*Load, CJGCInstrReplace::GC_READ_REF_IID,
+                          Intrinsic::cj_gcread_ref) ||
+         operandTypeCheck(Load->getType())))
+      LoadForGCReadRefs.push_back(Load);
+  }
+}
+
+void CJGCInstrRestore::collectLSInstr(Function &F) {
+  for (auto &I : instructions(F))
+    dispatchLSInstr(&I);
+}
 
 bool CJGCInstrRestore::restoreLSInstrToGCInstr() {
   bool Changed = false;

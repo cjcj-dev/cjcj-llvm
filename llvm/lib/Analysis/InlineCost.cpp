@@ -428,6 +428,7 @@ protected:
 
   /// Whether we allow inlining for recursive call.
   bool AllowRecursiveCall = false;
+  int MaxRecursionInline = MaxRecursionInl;
 
   SmallPtrSet<Value *, 16> LoadAddrSet;
 
@@ -1190,6 +1191,8 @@ public:
         CostBenefitAnalysisEnabled(isCostBenefitAnalysisEnabled()),
         Writer(this) {
     AllowRecursiveCall = *Params.AllowRecursiveCall;
+    MaxRecursionInline =
+        Params.MaxRecursionInline.value_or(MaxRecursionInl.getValue());
   }
 
   /// Annotation Writer for instruction details
@@ -2404,7 +2407,7 @@ bool CallAnalyzer::visitCallBase(CallBase &Call) {
     }
   }
 
-  if (MaxRecursionInl == 0 && F == Call.getFunction()) {
+  if (MaxRecursionInline == 0 && F == Call.getFunction()) {
     // This flag will fully abort the analysis, so don't bother with anything
     // else.
     IsRecursiveCall = true;

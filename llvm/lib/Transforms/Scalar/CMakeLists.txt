@@ -7,13 +7,10 @@ add_llvm_component_library(LLVMScalarOpts
   CJAnnotationOutline.cpp
   CJIRVerifier.cpp
   CJBarrierSplit.cpp
-  CJBoxedValueBarrier.cpp
-  CJTypedCallReturnCopy.cpp
   CJDevirtualOpt.cpp
   CJExceptionTailOutline.cpp
   CJRuntimeLowering.cpp
   CJWasmRoots.cpp
-  CJTypedReadHelper.cpp
   CallSiteSplitting.cpp
   ConstantHoisting.cpp
   ConstraintElimination.cpp
@@ -34,7 +31,6 @@ add_llvm_component_library(LLVMScalarOpts
   CJLoopFloatOpt.cpp
   CJObjectReuseOpt.cpp
   CJSpecificOpt.cpp
-  CJStringPoolMerge.cpp
   CJRewriteStatepoint.cpp
   CJFillMetadata.cpp
   CJGCLiveAnalysis.cpp

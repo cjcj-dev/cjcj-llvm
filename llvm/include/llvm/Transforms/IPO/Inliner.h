@@ -96,8 +96,10 @@ protected:
 class InlinerPass : public PassInfoMixin<InlinerPass> {
 public:
   InlinerPass(bool OnlyMandatory = false,
-              ThinOrFullLTOPhase LTOPhase = ThinOrFullLTOPhase::None)
-      : OnlyMandatory(OnlyMandatory), LTOPhase(LTOPhase) {}
+              ThinOrFullLTOPhase LTOPhase = ThinOrFullLTOPhase::None,
+              Optional<int> MaxRecursionInline = None)
+      : OnlyMandatory(OnlyMandatory), LTOPhase(LTOPhase),
+        MaxRecursionInline(MaxRecursionInline) {}
   InlinerPass(InlinerPass &&Arg) = default;
 
   PreservedAnalyses run(LazyCallGraph::SCC &C, CGSCCAnalysisManager &AM,
@@ -112,6 +114,7 @@ private:
   std::unique_ptr<InlineAdvisor> OwnedAdvisor;
   const bool OnlyMandatory;
   const ThinOrFullLTOPhase LTOPhase;
+  const Optional<int> MaxRecursionInline;
 };
 
 /// Module pass, wrapping the inliner pass. This works in conjunction with the

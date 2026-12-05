@@ -127,14 +127,17 @@ struct PlaceBackedgeSafepointsImpl : public FunctionPass {
   /// True unless we're running spp-no-calls in which case we need to disable
   /// the call-dependent placement opts.
   bool CallSafepointsEnabled;
+  unsigned TripWidth;
 
   ScalarEvolution *SE = nullptr;
   DominatorTree *DT = nullptr;
   LoopInfo *LI = nullptr;
   TargetLibraryInfo *TLI = nullptr;
 
-  PlaceBackedgeSafepointsImpl(bool CallSafepoints = false)
-      : FunctionPass(ID), CallSafepointsEnabled(CallSafepoints) {
+  PlaceBackedgeSafepointsImpl(bool CallSafepoints = false,
+                             unsigned TripWidth = CountedLoopTripWidth)
+      : FunctionPass(ID), CallSafepointsEnabled(CallSafepoints),
+        TripWidth(TripWidth) {
     initializePlaceBackedgeSafepointsImplPass(*PassRegistry::getPassRegistry());
   }
 
@@ -216,14 +219,16 @@ static void removeGCSafepointPoll(Module &M) {
   F->eraseFromParent();
 }
 
-bool placeSafepoint(Function &F, const TargetLibraryInfo &TLI);
+static bool placeSafepoint(Function &F, const TargetLibraryInfo &TLI,
+                           unsigned TripWidth);
 
 namespace {
 class PlaceSafepointsLegacyPass : public ModulePass {
 public:
   static char ID; // Pass identification, replacement for typeid
 
-  PlaceSafepointsLegacyPass() : ModulePass(ID) {
+  explicit PlaceSafepointsLegacyPass(unsigned TripWidth = 0)
+      : ModulePass(ID), TripWidth(TripWidth) {
     initializePlaceSafepointsLegacyPassPass(*PassRegistry::getPassRegistry());
   }
   ~PlaceSafepointsLegacyPass() = default;
@@ -242,7 +247,7 @@ public:
     for (auto &F : M) {
       const TargetLibraryInfo &TLI =
           getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F);
-      Changed |= placeSafepoint(F, TLI);
+      Changed |= placeSafepoint(F, TLI, TripWidth);
     }
     if (IsCreated) {
       removeGCSafepointPoll(M);
@@ -257,6 +262,9 @@ public:
     // if that was worth doing
     AU.addRequired<TargetLibraryInfoWrapperPass>();
   }
+
+private:
+  unsigned TripWidth;
 };
 } // namespace
 
@@ -338,7 +346,8 @@ static bool containsUnconditionalCallSafepoint(Loop *L, BasicBlock *Header,
 }
 
 static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
-                                      BasicBlock *Pred, APInt &LoopCount) {
+                                      BasicBlock *Pred, APInt &LoopCount,
+                                      unsigned TripWidth) {
   APInt MaxSubLoopCount(64, 1);
   for (const auto &SubL : L->getSubLoops()) {
     SmallVector<BasicBlock*, 16> LoopLatches;
@@ -346,7 +355,7 @@ static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
     for (BasicBlock *SubPred : LoopLatches) {
       assert(SubL->contains(SubPred));
       APInt SubLoopCount(64, 1);
-      if (!mustBeCJFiniteCountedLoop(SubL, SE, SubPred, SubLoopCount)) {
+      if (!mustBeCJFiniteCountedLoop(SubL, SE, SubPred, SubLoopCount, TripWidth)) {
         return false;
       }
       if (SubLoopCount.getZExtValue() > MaxSubLoopCount.getZExtValue()) {
@@ -359,7 +368,7 @@ static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
   if (!isa<SCEVCouldNotCompute>(MaxTrips)) {
     APInt LCount = SE->getUnsignedRange(MaxTrips).getUnsignedMax();
     APInt SumCount(64, LCount.getZExtValue() * MaxSubLoopCount.getZExtValue());
-    if (SumCount.isIntN(CountedLoopTripWidth)) {
+    if (SumCount.isIntN(TripWidth)) {
       LoopCount = SumCount;
       return true;
     }
@@ -370,7 +379,7 @@ static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
     if (!isa<SCEVCouldNotCompute>(MaxExec)) {
       APInt LCount = SE->getUnsignedRange(MaxExec).getUnsignedMax();
       APInt SumCount(64, LCount.getZExtValue() * MaxSubLoopCount.getZExtValue());
-      if (SumCount.isIntN(CountedLoopTripWidth)) {
+      if (SumCount.isIntN(TripWidth)) {
         LoopCount = SumCount;
         return true;
       }
@@ -407,12 +416,12 @@ static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
 /// does actual terminate in a finite constant number of iterations due to
 /// conservatism in the analysis.
 static bool mustBeFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
-                                    BasicBlock *Pred) {
+                                    BasicBlock *Pred, unsigned TripWidth) {
   // A conservative bound on the loop as a whole.
   const SCEV *MaxTrips = SE->getConstantMaxBackedgeTakenCount(L);
   if (!isa<SCEVCouldNotCompute>(MaxTrips) &&
       SE->getUnsignedRange(MaxTrips).getUnsignedMax().isIntN(
-          CountedLoopTripWidth))
+          TripWidth))
     return true;
 
   // If this is a conditional branch to the header with the alternate path
@@ -424,7 +433,7 @@ static bool mustBeFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
     const SCEV *MaxExec = SE->getExitCount(L, Pred);
     if (!isa<SCEVCouldNotCompute>(MaxExec) &&
         SE->getUnsignedRange(MaxExec).getUnsignedMax().isIntN(
-            CountedLoopTripWidth))
+            TripWidth))
         return true;
   }
 
@@ -490,13 +499,13 @@ bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
     if (!AllBackedges) {
       APInt LoopCount(64, 1);
       if (CJPipeline) {
-        if (mustBeCJFiniteCountedLoop(L, SE, Pred, LoopCount)) {
+        if (mustBeCJFiniteCountedLoop(L, SE, Pred, LoopCount, TripWidth)) {
           LLVM_DEBUG(dbgs() << "skipping safepoint placement in finite loop\n");
           FiniteExecution++;
           continue;
         }
       } else {
-        if (mustBeFiniteCountedLoop(L, SE, Pred)) {
+        if (mustBeFiniteCountedLoop(L, SE, Pred, TripWidth)) {
           LLVM_DEBUG(dbgs() << "skipping safepoint placement in finite loop\n");
           FiniteExecution++;
           continue;
@@ -670,7 +679,8 @@ static void InsertFunctionCheck(Instruction *InsertBefore,
   CallInst::Create(Func->getFunctionType(), Func, "", InsertBefore);
 }
 
-bool placeSafepoint(Function &F, const TargetLibraryInfo &TLI) {
+static bool placeSafepoint(Function &F, const TargetLibraryInfo &TLI,
+                           unsigned TripWidth) {
   if (F.isDeclaration() || F.empty()) {
     // This is a declaration, nothing to do.  Must exit early to avoid crash in
     // dom tree calculation
@@ -712,7 +722,8 @@ bool placeSafepoint(Function &F, const TargetLibraryInfo &TLI) {
     // with for the moment.
     legacy::FunctionPassManager FPM(F.getParent());
     bool CanAssumeCallSafepoints = enableCallSafepoints(F);
-    auto *PBS = new PlaceBackedgeSafepointsImpl(CanAssumeCallSafepoints);
+    auto *PBS = new PlaceBackedgeSafepointsImpl(
+        CanAssumeCallSafepoints, TripWidth ? TripWidth : CountedLoopTripWidth);
     FPM.add(PBS);
     FPM.run(F);
 
@@ -821,7 +832,7 @@ PreservedAnalyses PlaceSafepoints::run(Module &M,
     auto &FAM =
         AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
     auto &TLI = FAM.getResult<TargetLibraryAnalysis>(F);
-    Changed |= placeSafepoint(F, TLI);
+    Changed |= placeSafepoint(F, TLI, TripWidth);
   }
   if (IsCreated) {
     removeGCSafepointPoll(M);
@@ -838,8 +849,8 @@ PreservedAnalyses PlaceSafepoints::run(Module &M,
 char PlaceBackedgeSafepointsImpl::ID = 0;
 char PlaceSafepointsLegacyPass::ID = 0;
 
-ModulePass *llvm::createPlaceSafepointsLegacyPass() {
-  return new PlaceSafepointsLegacyPass();
+ModulePass *llvm::createPlaceSafepointsLegacyPass(unsigned TripWidth) {
+  return new PlaceSafepointsLegacyPass(TripWidth);
 }
 
 INITIALIZE_PASS_BEGIN(PlaceBackedgeSafepointsImpl,

@@ -23,7 +23,11 @@ namespace llvm {
 class Module;
 
 struct PlaceSafepoints : public PassInfoMixin<PlaceSafepoints> {
+  explicit PlaceSafepoints(unsigned TripWidth = 0) : TripWidth(TripWidth) {}
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) const;
+
+private:
+  unsigned TripWidth;
 };
 } // namespace llvm
 

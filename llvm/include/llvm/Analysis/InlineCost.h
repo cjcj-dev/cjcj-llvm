@@ -221,6 +221,9 @@ struct InlineParams {
 
   /// Indicate whether we allow inlining for recursive call.
   Optional<bool> AllowRecursiveCall = false;
+
+  /// Override the command-line limit for the default pipeline.
+  Optional<int> MaxRecursionInline = None;
 };
 
 Optional<int> getStringFnAttrAsInt(CallBase &CB, StringRef AttrKind);

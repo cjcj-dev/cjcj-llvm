@@ -1690,12 +1690,8 @@ processGlobal(GlobalValue &GV,
   if (!GVar)
     return Changed;
 
-  // cjstring literal records are deliberately emitted as non-constant
-  // globals whose fields are placeholders: only CJStringPoolMerge at link
-  // time fixes the final pool layout and rewrites the initializer. Folding
-  // loads of such a global into immediates here would bake the placeholders
-  // into consumers, so leave it completely alone (no scalarization,
-  // const-fold, or any other rewrite).
+  // Cangjie String literal caches are populated by runtime materialization.
+  // Keep their storage intact for the Cangjie global barrier and root tables.
   if (GVar->isConstant() || !GVar->hasInitializer() ||
       GVar->hasAttribute(CJSTRING_LITERAL_ATTR))
     return Changed;

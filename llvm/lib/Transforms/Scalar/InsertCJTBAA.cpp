@@ -941,9 +941,5 @@ public:
 
 char InsertCJTBAALegacyPass::ID = 0;
 
-FunctionPass *llvm::createInsertCJTBAALegacyPass() {
-  return new InsertCJTBAALegacyPass();
-}
-
 INITIALIZE_PASS(InsertCJTBAALegacyPass, "insert-cj-tbaa", "Insert CJ TBAA",
                 false, false)

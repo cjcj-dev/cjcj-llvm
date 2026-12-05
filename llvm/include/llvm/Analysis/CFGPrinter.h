@@ -604,8 +604,6 @@ namespace llvm {
 class FunctionPass;
 FunctionPass *createCFGPrinterLegacyPassPass();
 FunctionPass *createCFGOnlyPrinterLegacyPassPass();
-FunctionPass *createCJCFGViewerLegacyPassPass();
-FunctionPass *createCJCFGPrinterLegacyPassPass();
 } // End llvm namespace
 
 #endif
