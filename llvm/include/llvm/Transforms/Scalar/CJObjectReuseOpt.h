@@ -15,6 +15,7 @@
 #ifndef LLVM_TRANSFORMS_CJ_OBJECT_REUSE_OPT_H
 #define LLVM_TRANSFORMS_CJ_OBJECT_REUSE_OPT_H
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CJFunctionVarLifeTime.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -55,6 +56,7 @@ private:
   CJVarToLiveIntervalMap HeapCJVarToLiveInterval;
   CJVarToLiveIntervalMap StackCJVarToLiveInterval;
   CJVarToMemEquivalenceVarsMap CJVarToMemEquivalenceVars;
+  SmallDenseMap<Value *, bool, 4> CacheAnalysis;
 };
 
 } // end namespace llvm

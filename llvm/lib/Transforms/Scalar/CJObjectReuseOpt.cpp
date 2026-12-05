@@ -50,6 +50,7 @@ void CJObjectReuseOpt::clearMap() {
   HeapCJVarToLiveInterval.clear();
   StackCJVarToLiveInterval.clear();
   CJVarToMemEquivalenceVars.clear();
+  CacheAnalysis.clear();
 }
 
 /*
@@ -134,7 +135,6 @@ PreservedAnalyses CJObjectReuseOpt::run(Function &F,
 }
 
 bool CJObjectReuseOpt::isHeapZoneValue(Value *Val) {
-  static SmallDenseMap<Value *, bool, 4> CacheAnalysis;
   if (CacheAnalysis.count(Val)) {
     return CacheAnalysis[Val];
   }

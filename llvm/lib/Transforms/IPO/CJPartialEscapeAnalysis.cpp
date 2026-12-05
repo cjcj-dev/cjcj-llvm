@@ -240,8 +240,9 @@ class NonEscapeRewriter : public InstVisitor<NonEscapeRewriter> {
   friend class InstVisitor<NonEscapeRewriter>;
 
 public:
-  explicit NonEscapeRewriter(CallGraphUpdater *CGUpdater, Module *M)
-      : CGUpdater(CGUpdater), M(M) {
+  NonEscapeRewriter(CallGraphUpdater *CGUpdater, Module *M,
+                    CJEscapeAnalysis::PhiRewriteMap &RewritePhiIncoming)
+      : CGUpdater(CGUpdater), M(M), RewritePhiIncoming(RewritePhiIncoming) {
     CJMemset = Intrinsic::getDeclaration(
         M, Intrinsic::cj_memset,
         {IntegerType::getInt8PtrTy(M->getContext(), 0)});
@@ -265,10 +266,6 @@ public:
 
   void setStructAS1Flag() {
     StructAS1Replace = true;
-  }
-
-  static void clearRewritePhiIncoming() {
-    RewritePhiIncoming.clear();
   }
 
 private:
@@ -644,14 +641,11 @@ private:
   SmallVector<Instruction *, 8> Queue;
   SmallSetVector<User *, 8> Visited;
   bool StructAS1Replace = false;
-  static DenseMap<PHINode *, SmallSetVector<Instruction *, 8>> RewritePhiIncoming;
+  CJEscapeAnalysis::PhiRewriteMap &RewritePhiIncoming;
   DenseMap<SelectInst *, SmallSetVector<Instruction *, 8>> RewriteSIIncoming;
   DenseMap<CallInst *, SmallSetVector<Instruction *, 8>> RewriteArrayCopy;
 };
 } // end namespace llvm
-
-DenseMap<PHINode *, SmallSetVector<Instruction *, 8>>
-    NonEscapeRewriter::RewritePhiIncoming;
 
 namespace {
 enum EscapeType : unsigned {
@@ -1153,10 +1147,10 @@ public:
     }
   }
 
-  bool finishAll(CallGraphUpdater *CGUpdater) {
+  bool finishAll(CJEscapeAnalysis::PhiRewriteMap &RewritePhiIncoming) {
     recordParamEscapeInfos();
     bool Changed = false;
-    NonEscapeRewriter Rewriter(CGUpdater, M);
+    NonEscapeRewriter Rewriter(CGUpdater, M, RewritePhiIncoming);
     for (unsigned i = ArgsObjectNum; i < MayReplaceObjectNum + ArgsObjectNum;
          i++) {
       // New Obj in loop can't handle now.
@@ -1187,7 +1181,7 @@ public:
     return Changed;
   }
 
-  bool run() {
+  bool run(CJEscapeAnalysis::PhiRewriteMap &RewritePhiIncoming) {
     if (AllLocations.size() == 0 && StructCastToAS1.size() == 0 &&
         Queue.empty()) {
       return false;
@@ -1224,7 +1218,7 @@ public:
       }
     }
 
-    return finishAll(CGUpdater);
+    return finishAll(RewritePhiIncoming);
   }
 
   bool isGCReadIntrinsic(Value *Base) {
@@ -3014,7 +3008,7 @@ public:
       LLVM_DEBUG(dbgs() << "  " << *Partial << "\n");
     }
 #endif
-    NonEscapeRewriter Rewriter(&CGUpdater, M);
+    NonEscapeRewriter Rewriter(&CGUpdater, M, RewritePhiIncoming);
     for (auto &Partial : GCNew) {
       if (!OnceEscapedValue.count(Partial.first)) {
         LLVM_DEBUG(dbgs() << "not escaped obj:");
@@ -3749,6 +3743,8 @@ static bool escapeAnalysisImpl(LazyCallGraph::SCC &C, LazyCallGraph &CG,
   CallGraphUpdater CGUpdater;
   CGUpdater.initialize(CG, C, AM, UR);
   Module &M = *C.begin()->getFunction().getParent();
+  // Both phases can rewrite incoming values of the same PHI.
+  EscapeAnalysisImpl PEA(CGUpdater, &M, LookLoop);
   EADepthImpl EA(&CGUpdater, &M, LookLoop);
   for (LazyCallGraph::Node &N : C) {
     Function *F = &N.getFunction();
@@ -3756,7 +3752,7 @@ static bool escapeAnalysisImpl(LazyCallGraph::SCC &C, LazyCallGraph &CG,
       EA.insertSCCFunctions(F);
   }
   EA.initialize();
-  bool Changed = EA.run();
+  bool Changed = EA.run(PEA.RewritePhiIncoming);
   bool Simplified = false;
   if (Changed) {
     SimplifyCFGOptions Options;
@@ -3772,7 +3768,6 @@ static bool escapeAnalysisImpl(LazyCallGraph::SCC &C, LazyCallGraph &CG,
   }
   if (CJDisablePEA)
     return Changed;
-  EscapeAnalysisImpl PEA(CGUpdater, &M, LookLoop);
   for (LazyCallGraph::Node &N : C) {
     Function *F = &N.getFunction();
     if (skipLargeFunction(F)) {
@@ -3796,7 +3791,6 @@ static bool escapeAnalysisImpl(LazyCallGraph::SCC &C, LazyCallGraph &CG,
 
 PreservedAnalyses CJPartialEscapeAnalysisPass::run(LazyCallGraph::SCC &C,
     CGSCCAnalysisManager &AM, LazyCallGraph &CG, CGSCCUpdateResult &UR) const {
-  NonEscapeRewriter::clearRewritePhiIncoming();
   bool Changed = escapeAnalysisImpl(C, CG, AM, UR);
   if (Changed) {
     return PreservedAnalyses::none();
@@ -3810,6 +3804,7 @@ bool escapeAnalysisFuncImpl(Function *F,
   EADepthImpl EA(nullptr, F->getParent(), LookLoop);
   EA.insertSCCFunctions(F);
   EA.initialize();
-  return EA.run();
+  CJEscapeAnalysis::PhiRewriteMap RewritePhiIncoming;
+  return EA.run(RewritePhiIncoming);
 }
 }

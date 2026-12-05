@@ -21,6 +21,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -39,6 +40,8 @@ struct CJPartialEscapeAnalysisPass
 
 class CJEscapeAnalysis {
 public:
+  using PhiRewriteMap = DenseMap<PHINode *, SmallSetVector<Instruction *, 8>>;
+
   Value *getBaseValue(Value *CV, int &Offset);
   void setInfoEscaped(GCPtr *, BasicBlock *);
   bool isEscapedValue(Value *V);
@@ -72,6 +75,7 @@ public:
   DenseMap<Value *, GCPtr *> AllPtrLocInfo;
   DenseMap<std::pair<Value *, int>, MemPtr *> AllMemLocInfo;
   DenseMap<BasicBlock *, MapVector<GCPtr *, unsigned>> EscapeBBInfo;
+  PhiRewriteMap RewritePhiIncoming;
 
 private:
   unsigned NextId = 0;
