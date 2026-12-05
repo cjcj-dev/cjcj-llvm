@@ -491,8 +491,9 @@ struct GenericCopyOpt {
   bool isConstantEqual(Value *LHS, Value *RHS) {
     if (!isa<ConstantInt>(LHS) || !isa<ConstantInt>(RHS))
       return false;
-    return cast<ConstantInt>(LHS)->getSExtValue() ==
-           cast<ConstantInt>(RHS)->getSExtValue();
+    unsigned Bits = DL.getIndexSizeInBits(1);
+    return cast<ConstantInt>(LHS)->getValue().sextOrTrunc(Bits) ==
+           cast<ConstantInt>(RHS)->getValue().sextOrTrunc(Bits);
   }
 
   bool hasSameOffsetValue(Value *LHS, Value *RHS) {
@@ -541,7 +542,8 @@ struct GenericCopyOpt {
     }
 
     auto *GEP = dyn_cast<GetElementPtrInst>(Ptr);
-    if (!GEP || GEP->getNumIndices() != 1)
+    if (!GEP || GEP->getNumIndices() != 1 ||
+        !GEP->getSourceElementType()->isIntegerTy(8))
       return nullptr;
 
     Offsets.push_back({GEP->getOperand(1), true});
@@ -594,6 +596,10 @@ struct GenericCopyOpt {
     SmallVector<std::pair<Value *, bool>, 4> Offsets;
     auto *BV = getDerivedOffset(const_cast<Value *>(Loc.Ptr), Offsets);
     if (BV && BV != Base)
+      return {nullptr, nullptr, nullptr};
+    // An unrecognized field address cannot be treated as byte offset zero.
+    if (Base && !BV &&
+        Loc.Ptr->stripPointerCasts() != Base->stripPointerCasts())
       return {nullptr, nullptr, nullptr};
     const Value *InitPtr = Loc.Ptr;
     bool LastBase = Base != nullptr;
@@ -779,11 +785,16 @@ struct GenericCopyOpt {
         Base = Base ? Base : const_cast<Value *>(Loc.Ptr);
         auto *BC =
             IRB.CreateBitOrPointerCast(Base, IRB.getInt8Ty()->getPointerTo(1));
-        Value *Offset = Offsets.front().first;
+        // GEP sign-extends or truncates its index before address arithmetic.
+        // Compose byte offsets in that same width, including the box header.
+        Type *IndexTy = DL.getIndexType(BC->getType());
+        Value *Offset = IRB.CreateSExtOrTrunc(Offsets.front().first, IndexTy);
         assert(Offsets.front().second == true);
-        for (unsigned I = 1; I < Offsets.size(); ++I)
-          Offset = Offsets[I].second ? IRB.CreateAdd(Offset, Offsets[I].first)
-                                     : IRB.CreateSub(Offset, Offsets[I].first);
+        for (unsigned I = 1; I < Offsets.size(); ++I) {
+          Value *Term = IRB.CreateSExtOrTrunc(Offsets[I].first, IndexTy);
+          Offset = Offsets[I].second ? IRB.CreateAdd(Offset, Term)
+                                     : IRB.CreateSub(Offset, Term);
+        }
         Ptr = IRB.CreateGEP(IRB.getInt8Ty(), BC, {Offset});
         Changed = true;
       }

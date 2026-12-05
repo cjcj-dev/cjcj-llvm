@@ -581,24 +581,16 @@ private:
     return Func;
   }
 
-  // The named struct allocated by the stack or global side of a struct copy,
-  // if every such operand agrees and its alloc size equals the constant copy
-  // size. Heap (addrspace 1) operands carry no type and are ignored.
+  // Recover the complete named record from native stack or global storage.
+  // All native operands must agree on the layout and the full copy size.
   StructType *getCopiedStructType(IntrinsicInst *II) const {
     const DataLayout &DL = M.getDataLayout();
-    const ConstantInt *Size = nullptr;
-    for (Value *Arg : II->args())
-      if (auto *CI = dyn_cast<ConstantInt>(Arg)) {
-        if (Size)
-          return nullptr;
-        Size = CI;
-      }
+    auto *Size = dyn_cast<ConstantInt>(getSize(II));
     if (!Size)
       return nullptr;
     StructType *Found = nullptr;
-    for (Value *Arg : II->args()) {
-      auto *PT = dyn_cast<PointerType>(Arg->getType());
-      if (!PT || PT->getAddressSpace() != 0)
+    for (Value *Arg : {getSource(II), getDest(II)}) {
+      if (Arg->getType()->getPointerAddressSpace() != 0)
         continue;
       const Value *Base = Arg->stripPointerCasts();
       Type *Ty = nullptr;
@@ -607,10 +599,11 @@ private:
       else if (auto *GV = dyn_cast<GlobalVariable>(Base))
         Ty = GV->getValueType();
       auto *Cand = dyn_cast_or_null<StructType>(Ty);
-      if (!Cand || Cand->isOpaque() || !Cand->hasName() ||
-          DL.getTypeAllocSize(Cand).getFixedSize() != Size->getZExtValue())
+      if (!Cand || !Cand->hasName() || !Cand->isSized())
         return nullptr;
-      if (Found && Found != Cand)
+      TypeSize Bytes = DL.getTypeAllocSize(Cand);
+      if (Bytes.isScalable() || Size->getValue() != Bytes.getFixedSize() ||
+          (Found && Found != Cand))
         return nullptr;
       Found = Cand;
     }
@@ -618,30 +611,38 @@ private:
   }
 
   Constant *getOrInsertGCTib(IntrinsicInst *II) const {
-    const MDNode *Metadata = II->getMetadata("AggType");
-    assert(Metadata && "Missing AggType Metadata.");
-    assert(Metadata->getNumOperands() == 1 &&
-           "AggType meta's size should be equal to 1!");
-
-    auto STName =
-        dyn_cast<MDString>(Metadata->getOperand(0).get())->getString();
-    auto *ST = StructType::getTypeByName(C, STName);
-    std::string BitMapName = STName.str();
-    if (!ST) {
-      // The frontend names the AggType by its own LLVM struct type. A named
-      // struct that no value references is not serialized into bitcode, so a
-      // separate llc may not see it. Recover the exact layout from the
-      // non-heap side of the copy, and never guess a bitmap.
-      ST = getCopiedStructType(II);
-      if (!ST)
-        report_fatal_error(Twine("CJBarrierLowering: AggType '") + STName +
-                           "' of '" + II->getCalledFunction()->getName() +
-                           "' in '" + II->getFunction()->getName() +
-                           "' names no struct type in this module, and the "
-                           "copy does not prove a struct layout of its size",
-                           /*gen_crash_diag=*/false);
-      BitMapName = ST->getName().str();
+    StringRef STName;
+    StructType *ST = nullptr;
+    if (const MDNode *MD = II->getMetadata(LLVMContext::MD_cj_agg)) {
+      auto *Name = MD->getNumOperands() == 1
+                       ? dyn_cast_or_null<MDString>(MD->getOperand(0))
+                       : nullptr;
+      if (!Name || Name->getString().empty())
+        report_fatal_error("CJBarrierLowering: malformed AggType", false);
+      STName = Name->getString();
+      ST = StructType::getTypeByName(C, STName);
+      if (ST && !ST->isSized())
+        report_fatal_error(Twine("CJBarrierLowering: unsized AggType '") +
+                               STName + "'", false);
     }
+
+    // A non-static barrier can omit AggType, and a metadata-only type name
+    // can disappear when bitcode is serialized. Require a proven layout in
+    // both cases before selecting a runtime bitmap.
+    if (!ST) {
+      ST = getCopiedStructType(II);
+      if (!ST) {
+        std::string Problem = STName.empty() ? "missing AggType"
+                                             : ("AggType '" + STName + "'").str();
+        report_fatal_error("CJBarrierLowering: " + Twine(Problem) + " of '" +
+                               II->getCalledFunction()->getName() + "' in '" +
+                               II->getFunction()->getName() +
+                               "' names no struct type in this module, and the "
+                               "copy does not prove a struct layout of its size",
+                           /*gen_crash_diag=*/false);
+      }
+    }
+    std::string BitMapName = ST->getName().str();
 
     Type *DstType = Type::getInt8PtrTy(C);
     Constant *BitMapGV = M.getGlobalVariable(BitMapName + ".bitmap");

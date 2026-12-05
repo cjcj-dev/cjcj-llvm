@@ -630,7 +630,11 @@ public:
     } else if (auto *Allocation = dyn_cast<IntrinsicInst>(Base)) {
       if (Allocation->getIntrinsicID() == Intrinsic::cj_malloc_object) {
         Storage = getCJPointeeType(Allocation);
-        Offset -= DL.getPointerSize();
+        // Wasm objects reserve eight bytes even with a four-byte TypeInfo
+        // pointer (CJW_OBJECT_HEADER_SIZE).
+        Offset -= Triple(Allocation->getModule()->getTargetTriple()).isWasm()
+                      ? ObjectHeadSize
+                      : DL.getPointerSize();
       }
     }
     return !Storage ||

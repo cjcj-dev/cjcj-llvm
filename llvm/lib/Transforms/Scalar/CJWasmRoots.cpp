@@ -29,7 +29,8 @@
 // I-INB: AS1 values point into [base, base + size] of their object. Rule 4
 //   publishes the root of GEP/cast chains. A PHI/select with a non-inbounds or
 //   inttoptr leaf also publishes that leaf's base when the base is an object
-//   start dominating the site; any other unpublished base is rejected.
+//   start dominating the site or a published PHI selects the corresponding
+//   object start on every incoming edge.
 // I-BACKEND: this is the last IR pass; only llc follows, and the calls it
 //   introduces are libc/compiler-rt leaves that do not allocate managed memory.
 //
@@ -272,6 +273,31 @@ bool dominatesSite(const DominatorTree &DT, const Value *V,
   return I && DT.dominates(I, At);
 }
 
+// SimplifyCFG can sink both an object and its field address into parallel
+// PHIs. An incoming base need only dominate its edge if the published base
+// PHI selects that same object on every edge.
+bool hasPublishedBasePhi(PHINode &Derived, const BitVector &Pub,
+                         const RootLiveness &L) {
+  for (PHINode &Base : Derived.getParent()->phis()) {
+    unsigned Id = L.indexOf(&Base);
+    if (&Base == &Derived || !managed(Base.getType()) || Id == ~0u ||
+        !Pub.test(Id))
+      continue;
+    bool Matches = true;
+    for (unsigned I = 0; I < Derived.getNumIncomingValues(); ++I) {
+      Value *Root = rootOf(Derived.getIncomingValue(I));
+      if (!objectStart(Root) ||
+          Base.getIncomingValueForBlock(Derived.getIncomingBlock(I)) != Root) {
+        Matches = false;
+        break;
+      }
+    }
+    if (Matches)
+      return true;
+  }
+  return false;
+}
+
 // I-INB residue: a published PHI/select whose (transitive) incoming chain
 // contains a non-inbounds GEP or an inttoptr is only covered when the base of
 // that chain is published at the same site. With DT, a base that is an object
@@ -282,6 +308,10 @@ bool mergedLeavesCovered(Value *R, const BitVector &Pub, const RootLiveness &L,
                          const DominatorTree *DT = nullptr,
                          const Instruction *At = nullptr,
                          SmallVectorImpl<unsigned> *Publish = nullptr) {
+  if (auto *P = dyn_cast<PHINode>(R))
+    if (hasPublishedBasePhi(*P, Pub, L))
+      return true;
+
   SmallPtrSet<Value *, 16> Seen;
   SmallVector<Value *, 16> Work;
   auto Push = [&](Value *M) {

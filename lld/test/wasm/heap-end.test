@@ -1,0 +1,17 @@
+# RUN: llvm-mc -filetype=obj -triple=wasm32 %p/Inputs/stack-first.s -o %t.o
+# RUN: wasm-ld --export=__heap_end %t.o -o %t.wasm
+# RUN: obj2yaml %t.wasm | FileCheck %s -DPAGES=2 -DEND=131072
+# RUN: wasm-ld --stack-first --shared-memory --features=atomics,bulk-memory --initial-memory=196608 --max-memory=262144 --export=__heap_end %t.o -o %t.wasm
+# RUN: obj2yaml %t.wasm | FileCheck %s -DPAGES=3 -DEND=196608
+
+# CHECK:      - Type:            MEMORY
+# CHECK:        Minimum:         0x[[PAGES]]
+# CHECK:      - Type:            GLOBAL
+# CHECK:        - Index:           [[IDX:1]]
+# CHECK-NEXT:       Type:            I32
+# CHECK-NEXT:       Mutable:         false
+# CHECK:            Opcode:          I32_CONST
+# CHECK-NEXT:       Value:           [[END]]
+# CHECK:        - Name:            __heap_end
+# CHECK-NEXT:     Kind:            GLOBAL
+# CHECK-NEXT:     Index:           [[IDX]]
