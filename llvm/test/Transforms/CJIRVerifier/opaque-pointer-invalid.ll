@@ -6,7 +6,31 @@
 ; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/root.ll 2>&1 | FileCheck %s --check-prefixes=ROOT,ABORT
 ; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/malformed-agg.ll 2>&1 | FileCheck %s --check-prefixes=MALFORMED,ABORT
 ; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/missing-init.ll 2>&1 | FileCheck %s --check-prefixes=INIT,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/ref-slot.ll 2>&1 | FileCheck %s --check-prefixes=REFSLOT,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/native-result.ll 2>&1 | FileCheck %s --check-prefixes=NATIVERESULT,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/array-layout.ll 2>&1 | FileCheck %s --check-prefixes=ARRAYLAYOUT,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/heap-range.ll 2>&1 | FileCheck %s --check-prefixes=HEAPRANGE,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/byval-root.ll 2>&1 | FileCheck %s --check-prefixes=BYVALROOT,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/no-ref-layout.ll 2>&1 | FileCheck %s --check-prefixes=NOREFLAYOUT,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/scalar-cast.ll 2>&1 | FileCheck %s --check-prefixes=SCALARCAST,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/stack-byte.ll 2>&1 | FileCheck %s --check-prefixes=BYTE,ABORT
 
+; BYTE: Store disagrees with the GC slots in stack storage.
+; BYTE: in function stack_byte
+; REFSLOT: Reference barrier requires an addrspace(1) reference slot.
+; REFSLOT: in function ref_slot
+; NATIVERESULT: CJ_MCC_NewObject requires native TypeInfo and a managed result.
+; NATIVERESULT: in function native_result
+; ARRAYLAYOUT: Array copy GEP disagrees with the known array layout.
+; ARRAYLAYOUT: in function array_layout
+; HEAPRANGE: Bare memcpy/memmove of reference payload must use
+; HEAPRANGE: in function heap_range
+; BYVALROOT: Bare memcpy/memmove of reference payload must use
+; BYVALROOT: in function byval_root
+; NOREFLAYOUT: AggType disagrees with operand layout.
+; NOREFLAYOUT: in function no_ref_layout
+; SCALARCAST: Addrspacecast can only be used for struct* or array* conversion.
+; SCALARCAST: in function scalar_cast
 ; MALFORMED: AggType
 ; MALFORMED: in function malformed_layout
 ; INIT: Missing cj.memset in allocation of structure.
@@ -78,3 +102,94 @@ define void @uninitialized_record() gc "cangjie" {
   %slot = alloca %R
   ret void
 }
+
+;--- ref-slot.ll
+%R = type { ptr }
+define void @ref_slot(ptr addrspace(1) %base, ptr addrspace(1) %ref) gc "cangjie" {
+  %slot = getelementptr %R, ptr addrspace(1) %base, i32 0, i32 0
+  call void (ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ...) @llvm.cj.gcwrite.ref(ptr addrspace(1) %ref, ptr addrspace(1) %base, ptr addrspace(1) %slot)
+  ret void
+}
+declare void @llvm.cj.gcwrite.ref(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ...)
+
+;--- native-result.ll
+define ptr @native_result(ptr %typeinfo) gc "cangjie" {
+  %obj = call ptr @CJ_MCC_NewObject(ptr %typeinfo, i32 16)
+  ret ptr %obj
+}
+declare ptr @CJ_MCC_NewObject(ptr, i32)
+
+;--- array-layout.ll
+%ArrayBase = type { ptr, i64 }
+%ArrayLayout.Refs = type { %ArrayBase, [0 x ptr addrspace(1)] }
+%ArrayLayout.Plain = type { %ArrayBase, [0 x i64] }
+@layout = external global %ArrayLayout.Refs
+@ti = external global i8, !RelatedType !0
+define void @array_layout(i64 %n) gc "cangjie" {
+  %array = call ptr addrspace(1) @llvm.cj.malloc.array(ptr @ti, i64 %n, i64 8)
+  %slot = getelementptr %ArrayLayout.Plain, ptr addrspace(1) %array, i64 0, i32 1, i64 0
+  %tmp = alloca i64
+  call void @llvm.memcpy.p0.p1.i64(ptr %tmp, ptr addrspace(1) %slot, i64 8, i1 false)
+  ret void
+}
+declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
+declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
+!0 = !{!"ArrayLayout.Refs"}
+
+;--- heap-range.ll
+%R = type { ptr addrspace(1) }
+@layout = external global %R
+@ti = external global i8, !RelatedType !0
+define void @heap_range() gc "cangjie" {
+  %obj = call ptr addrspace(1) @llvm.cj.malloc.object(ptr @ti, i32 8)
+  %payload = getelementptr ptr, ptr addrspace(1) %obj, i32 1
+  %tmp = alloca i64
+  call void @llvm.memcpy.p0.p1.i64(ptr %tmp, ptr addrspace(1) %payload, i64 8, i1 false)
+  ret void
+}
+declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
+declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
+!0 = !{!"R"}
+
+;--- byval-root.ll
+%R = type { ptr addrspace(1) }
+define void @byval_root(ptr noalias byval(%R) %src) gc "cangjie" {
+  %tmp = alloca %R
+  call void @llvm.cj.memset(ptr %tmp, i8 0, i64 8, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %tmp, ptr %src, i64 8, i1 false)
+  ret void
+}
+declare void @llvm.cj.memset(ptr, i8, i64, i1)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+;--- no-ref-layout.ll
+%R = type { ptr addrspace(1) }
+%Plain = type { i64 }
+@src = external global %R
+@dst = external global %Plain
+define void @no_ref_layout() gc "cangjie" {
+  %bytes = getelementptr i8, ptr @src, i64 0
+  call void @llvm.cj.copy.no.ref.struct(ptr @dst, ptr %bytes, i64 8), !AggType !0
+  ret void
+}
+declare void @llvm.cj.copy.no.ref.struct(ptr, ptr, i64)
+!0 = !{!"Plain"}
+
+;--- scalar-cast.ll
+define void @scalar_cast() gc "cangjie" {
+  %scalar = alloca i64
+  %ref = addrspacecast ptr %scalar to ptr addrspace(1)
+  call void @consume(ptr addrspace(1) %ref)
+  ret void
+}
+declare void @consume(ptr addrspace(1))
+
+;--- stack-byte.ll
+%R = type { ptr addrspace(1) }
+define void @stack_byte() gc "cangjie" {
+  %slot = alloca %R
+  call void @llvm.cj.memset(ptr %slot, i8 0, i64 8, i1 false)
+  store i8 1, ptr %slot
+  ret void
+}
+declare void @llvm.cj.memset(ptr, i8, i64, i1)

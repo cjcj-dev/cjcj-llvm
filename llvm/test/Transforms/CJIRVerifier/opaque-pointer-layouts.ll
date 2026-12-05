@@ -4,6 +4,7 @@
 target datalayout = "e-p:64:64-p1:64:64"
 %Record = type { ptr addrspace(1), i64 }
 %Plain = type { i32, i32 }
+%ArrayLayout.Refs = type { %ArrayBase, [0 x ptr addrspace(1)] }
 %ArrayBase = type { ptr, i64 }
 %ArrayLayout.Plain = type { %ArrayBase, [0 x %Plain] }
 @shared = global %Record zeroinitializer
@@ -48,6 +49,30 @@ define void @aggregate_cast(ptr byval(%Plain) %src) gc "cangjie" {
   ret void
 }
 
+define void @copy_reference_array(ptr addrspace(1) %dst, ptr addrspace(1) %src, i64 %size) gc "cangjie" {
+  %d = getelementptr %ArrayLayout.Refs, ptr addrspace(1) %dst, i32 0, i32 1, i32 0
+  %s = getelementptr %ArrayLayout.Refs, ptr addrspace(1) %src, i32 0, i32 1, i32 0
+  call void @llvm.cj.array.copy.ref.i64(ptr addrspace(1) %dst, ptr addrspace(1) %d, ptr addrspace(1) %src, ptr addrspace(1) %s, i64 %size)
+  ret void
+}
+
+; AggType describes the subobject beginning at the GEP, eight bytes into storage.
+%Outer = type { i64, %Record }
+@nested = global %Outer zeroinitializer
+define void @nested_barrier(ptr addrspace(1) %owner) gc "cangjie" {
+  %field = getelementptr i8, ptr @nested, i64 8
+  call void @llvm.cj.gcwrite.struct.p0.i64(ptr addrspace(1) %owner, ptr addrspace(1) %owner, ptr %field, i64 16), !AggType !0
+  ret void
+}
+
+define void @forward_record(ptr noalias sret(%Record) %out, ptr noalias %in) gc "cangjie" {
+  %record = getelementptr %Record, ptr %in, i32 0
+  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %record, i64 16, i1 false)
+  ret void
+}
+
+declare void @llvm.cj.array.copy.ref.i64(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), i64)
+declare void @llvm.cj.gcwrite.struct.p0.i64(ptr addrspace(1), ptr addrspace(1), ptr, i64)
 declare void @use_aggregate(ptr addrspace(1))
 declare ptr addrspace(1) @CJ_MCC_NewObject(ptr, i32)
 declare void @llvm.cj.memset(ptr, i8, i64, i1)

@@ -20,18 +20,19 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
-#include "llvm/IR/Dominators.h"
-#include "llvm/IR/IntrinsicInst.h"
-#include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/CJIntrinsics.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
-#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstVisitor.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/Operator.h"
@@ -118,6 +119,31 @@ static std::string printReportValue(const Value *V, const Module &M) {
   return OS.str();
 }
 
+// A typed bitcast can deliberately change the verifier's view of a value.
+// In opaque IR the declaration or selecting instruction supplies that view.
+static Type *getAccessType(const Value *V) {
+  auto *PT = dyn_cast<PointerType>(V->getType());
+  if (!PT)
+    return nullptr;
+  if (Type *Ty = getCJTypedPointeeType(PT))
+    return Ty;
+  if (auto *Arg = dyn_cast<Argument>(V))
+    if (Type *Ty = Arg->getParamByRefType())
+      return Ty;
+  return getCJPointeeType(V);
+}
+
+// Match the same-address-space bitcast used to adapt a typed pointer to an
+// intrinsic's ABI. The conversion is an identity in opaque IR.
+static Value *getPointerBeforeCast(Value *V, PointerType *DstTy) {
+  if (V->getType() != DstTy)
+    return nullptr;
+  if (auto *Cast = dyn_cast<BitCastOperator>(V))
+    if (Cast->getSrcTy()->isPointerTy())
+      return Cast->getOperand(0);
+  return DstTy->isOpaque() ? V : nullptr;
+}
+
 static std::string printReportSourceType(const Value *V) {
   if (!V)
     return "-";
@@ -128,14 +154,18 @@ static std::string printReportSourceType(const Value *V) {
   while (auto *Cast = dyn_cast<BitCastOperator>(V)) {
     auto *DstTy = dyn_cast<PointerType>(Cast->getType());
     auto *SrcTy = dyn_cast<PointerType>(Cast->getOperand(0)->getType());
-    if (!DstTy || !SrcTy || DstTy->isOpaque() || SrcTy->isOpaque() ||
-        !DstTy->getNonOpaquePointerElementType()->isIntegerTy(8))
+    if (!DstTy || !SrcTy ||
+        !DstTy->isOpaqueOrPointeeTypeMatches(Type::getInt8Ty(V->getContext())))
       break;
     V = Cast->getOperand(0);
   }
   std::string Text;
   raw_string_ostream OS(Text);
-  V->getType()->print(OS);
+  Type *Ty = V->getType();
+  if (Ty->isOpaquePointerTy())
+    if (Type *Layout = getCJPointeeType(V))
+      Ty = Layout;
+  Ty->print(OS);
   return OS.str();
 }
 
@@ -370,8 +400,15 @@ public:
         continue;
 
       AttributeSet ArgAttrs = Attrs.getParamAttrs(I);
+      if (ArgAttrs.hasAttribute(Attribute::ByVal))
+        Assert(PT->getAddressSpace() == 0, "byval must use native storage.",
+               F.getArg(I));
       if (ArgAttrs.hasAttribute(Attribute::StructRet)) {
         Assert(I == 0, "sret is not on the first parameter!", F.getArg(I));
+        Assert(PT->getAddressSpace() == 0, "sret must use native storage.",
+               F.getArg(I));
+        Assert(F.getArg(I)->getParamStructRetType()->isSized(),
+               "sret must describe sized storage.", F.getArg(I));
         HasSRet = true;
         continue;
       }
@@ -383,6 +420,7 @@ public:
         Assert(PT->getAddressSpace() == 1,
                "The mut this parameter be addrspace(1)*", F.getArg(I));
         unsigned BaseIdx = I + 1;
+        Assert(BaseIdx < E, "Missing base pointer of this", F.getArg(I));
         auto *BasePtrTy = dyn_cast<PointerType>(FT->getParamType(BaseIdx));
         Assert(BasePtrTy, "The base pointer of this should be pointer type",
                F.getArg(BaseIdx));
@@ -409,19 +447,36 @@ public:
   }
 
   void visitAllocaInst(AllocaInst &AI) {
+    Assert(AI.getAddressSpace() == 0, "Stack storage must be in addrspace(0).",
+           &AI);
     Type *T = AI.getAllocatedType();
     if (auto *PT = dyn_cast<PointerType>(T)) {
-      Type *ET = PT->getElementType();
-      if (isGCPointerType(PT) && ET->isStructTy()) {
-        checkFailed("Alloca %struct addrspace(1)* is not allowed.", &AI);
+      bool HoldsStructPointer = false;
+      auto CheckPointee = [&](Type *ET) {
+        if (!ET)
+          return;
+        HoldsStructPointer |= ET->isStructTy();
+        if (isGCPointerType(PT) && ET->isStructTy())
+          checkFailed("Alloca %struct addrspace(1)* is not allowed.", &AI);
+        if (isGCPointerType(ET))
+          checkFailed("Alloca addrspace(1)** is not allowed.", &AI);
+      };
+      if (Type *ET = getCJTypedPointeeType(PT)) {
+        CheckPointee(ET);
+      } else {
+        for (const User *U : AI.users()) {
+          auto *Store = dyn_cast<StoreInst>(U);
+          if (!Store || Store->getPointerOperand() != &AI)
+            continue;
+          const Value *V = Store->getValueOperand();
+          // A heap allocation's layout describes its payload. Its result
+          // is still an ordinary managed base reference.
+          if (V->getType() == PT && !isa<CallBase>(V->stripPointerCasts()))
+            CheckPointee(getAccessType(V));
+        }
       }
-      if (isGCPointerType(ET)) {
-        checkFailed("Alloca addrspace(1)** is not allowed.", &AI);
-      }
-
-      if (!isa<StructType>(ET)) {
+      if (!HoldsStructPointer)
         return;
-      }
 
       for (const User *U : AI.users()) {
         Assert(isa<StoreInst>(U) || isIntrinsicX(U, Intrinsic::dbg_declare),
@@ -442,6 +497,10 @@ public:
 
     bool hasMemset = false;
     for (const User *U : AI.users()) {
+      if (isIntrinsicX(U, Intrinsic::cj_memset)) {
+        hasMemset = true;
+        break;
+      }
       auto *Cast = dyn_cast<BitCastInst>(U);
       if (!Cast) {
         continue;
@@ -474,10 +533,141 @@ public:
     return (Bits & ColorKeep) != ColorKeep;
   }
 
+  // Cross-check the payload view and its underlying storage independently.
+  // A byte GEP may select a nested record without naming that record, and
+  // the pointer-sized GEP over a heap header describes only the stride.
+  bool matchesBarrierLayout(Value *Ptr, StructType *Payload, uint64_t Length) {
+    if (!Ptr->getType()->isOpaquePointerTy())
+      return true;
+    Type *View = getCJPointeeType(Ptr);
+    if (auto *ST = dyn_cast_or_null<StructType>(View))
+      if (!ST->isSized() || (!ST->isLayoutIdentical(Payload) &&
+                             !findStructSubObjectType(ST, 0, Payload)))
+        return false;
+
+    APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    // A constant field path can describe an enclosing record even when the
+    // opaque base argument has no ABI attribute. The flexible tail of an
+    // ArrayLayout has no static extent; its indexed element supplies the view.
+    if (auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+      auto *Record = dyn_cast<StructType>(GEP->getSourceElementType());
+      if (Record && GEP->getNumIndices() >= 2) {
+        auto *First = dyn_cast<ConstantInt>(GEP->idx_begin()->get());
+        if (First && First->isZero() &&
+            GEP->accumulateConstantOffset(DL, Offset) &&
+            Offset.ult(DL.getTypeAllocSize(Record).getFixedSize()) &&
+            !matchesStorageRange(Ptr, Record, Offset, Payload, Length))
+          return false;
+        Offset = 0;
+      }
+    }
+    Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
+    Type *Storage = nullptr;
+    if (isTrustedDeclarationRoot(Base)) {
+      Storage = getAccessType(Base);
+    } else if (auto *Allocation = dyn_cast<IntrinsicInst>(Base)) {
+      if (Allocation->getIntrinsicID() == Intrinsic::cj_malloc_object) {
+        Storage = getCJPointeeType(Allocation);
+        Offset -= DL.getPointerSize();
+      }
+    }
+    return !Storage ||
+           matchesStorageRange(Base, Storage, Offset, Payload, Length);
+  }
+
+  // Compare GC slots only in the accessed byte range. This also covers
+  // accesses to a registered stack slot after an i8 bitcast disappears.
+  bool matchesStorageRange(Value *Base, Type *Storage, const APInt &Offset,
+                           Type *Payload, uint64_t Length) {
+    if (!Length)
+      return true;
+    if (!Storage->isSized() || Offset.isNegative() ||
+        Offset.getActiveBits() > 64)
+      return false;
+    TypeSize Size = DL.getTypeAllocSize(Storage);
+    uint64_t Begin = Offset.getZExtValue();
+    if (Size.isScalable() || !Size.getFixedSize() ||
+        Length > UINT64_MAX - Begin)
+      return false;
+    uint64_t End = Begin + Length;
+    uint64_t Stride = Size.getFixedSize();
+    // An alloca of N elements describes N repetitions of the same layout.
+    auto *AI = dyn_cast<AllocaInst>(Base);
+    if (AI && AI->isArrayAllocation()) {
+      if (auto *Count = dyn_cast<ConstantInt>(AI->getArraySize()))
+        if (Count->getValue().ule((End - 1) / Stride))
+          return false;
+      Begin %= Stride;
+      End = Begin + Length;
+    } else if (End > Stride) {
+      return false;
+    }
+    if (Storage == Payload && !Begin)
+      return true;
+    if (!containsGCPtrType(Storage) && !containsGCPtrType(Payload))
+      return true;
+    SmallVector<uint64_t, 8> Actual, Expected;
+    if (!collectGCPointerOffsets(Payload, Begin, Expected, Begin, End))
+      return false;
+    for (uint64_t I = 0; I <= (End - 1) / Stride; ++I)
+      if (!collectGCPointerOffsets(Storage, I * Stride, Actual, Begin, End))
+        return false;
+    return Actual == Expected;
+  }
+
+  bool matchesStackAccess(Value *Ptr, Type *AccessTy) {
+    if (!Ptr->getType()->isOpaquePointerTy())
+      return true;
+    APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    auto *AI = dyn_cast<AllocaInst>(
+        Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true));
+    if (!AI || !containsGCPtrType(AI->getAllocatedType()))
+      return true;
+    TypeSize Size = DL.getTypeStoreSize(AccessTy);
+    return !Size.isScalable() &&
+           matchesStorageRange(AI, AI->getAllocatedType(), Offset, AccessTy,
+                               Size.getFixedSize());
+  }
+
+  // Recover a pointer slot from storage or a field selection. A stride-only
+  // GEP (notably the one-pointer object header) does not declare a slot.
+  bool matchesPointerSlot(Value *Ptr, Type *ValueTy) {
+    if (!Ptr->getType()->isOpaquePointerTy() || !ValueTy->isPointerTy())
+      return true;
+    while (auto *Cast = dyn_cast<BitCastOperator>(Ptr))
+      Ptr = Cast->getOperand(0);
+    if (auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+      if (GEP->getNumIndices() < 2)
+        return true;
+    } else if (!isTrustedDeclarationRoot(Ptr)) {
+      return true;
+    }
+    Type *Slot = getAccessType(Ptr);
+    if (!Slot)
+      return true;
+    if (Slot->isPointerTy())
+      return Slot == ValueTy;
+    if (!isGCPointerType(ValueTy))
+      return true;
+    APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    return matchesStorageRange(Ptr, Slot, Offset, ValueTy,
+                               DL.getPointerSize(1));
+  }
+
   void visitCallBase(CallBase &Call) {
     Function *Callee = Call.getCalledFunction();
     if (Callee == nullptr) {
       return;
+    }
+
+    if (Callee->getName().isCangjieNewObjFunction()) {
+      Assert(Call.arg_size() >= 1 &&
+                 Call.getArgOperand(0)->getType()->isPointerTy() &&
+                 Call.getArgOperand(0)->getType()->getPointerAddressSpace() ==
+                     0 &&
+                 isGCPointerType(Call.getType()),
+             "CJ_MCC_NewObject requires native TypeInfo and a managed result.",
+             &Call);
     }
 
     unsigned IID = Call.getIntrinsicID();
@@ -487,7 +677,22 @@ public:
       return;
     }
     switch (IID) {
+    case Intrinsic::cj_gcwrite_ref:
+    case Intrinsic::cj_gcread_ref:
+    case Intrinsic::cj_gcread_weakref:
+    case Intrinsic::cj_gcwrite_static_ref: {
+      Value *Slot = IID == Intrinsic::cj_gcread_weakref
+                        ? Call.getArgOperand(GCReadRef::FieldPtr)
+                        : getPointerArg(&Call);
+      Assert(matchesPointerSlot(Slot, Type::getInt8PtrTy(C, 1)),
+             "Reference barrier requires an addrspace(1) reference slot.",
+             &Call);
+      break;
+    }
     case Intrinsic::cj_gcread_static_ref: {
+      Assert(matchesPointerSlot(Call.getArgOperand(0), Call.getType()),
+             "Reference barrier requires an addrspace(1) reference slot.",
+             &Call);
       Value *Storage = findMemoryBasePointer(Call.getArgOperand(0));
       Assert(!isa<AllocaInst>(Storage) &&
                  !(isa<Argument>(Storage) && Storage->getType()->getPointerAddressSpace() == 0),
@@ -502,25 +707,50 @@ public:
       }
       break;
     }
+    case Intrinsic::cj_gcwrite_struct:
+    case Intrinsic::cj_gcread_struct:
     case Intrinsic::cj_gcwrite_static_struct:
     case Intrinsic::cj_gcread_static_struct: {
-      // gcwrite/gcread.static.struct should have AggType Metadata.
-      const MDNode *Metadata = Call.getMetadata("AggType");
-      Assert(Metadata, "gcwrite/gcread.static.struct has no Metadata.", &Call);
-      Assert(Metadata->getNumOperands() == 1,
-             "AggType meta's size should be equal to 1!", &Call);
-
-      StringRef STName =
-          dyn_cast<MDString>(Metadata->getOperand(0).get())->getString();
-      auto *ST = StructType::getTypeByName(C, STName);
-      Assert(ST, "gcwrite/gcread.static.struct AggType doesn't exsit.", &Call);
-
-      // The size should not be 0.
-      auto *SizeArg = dyn_cast<ConstantInt>(getSize(&Call));
-      if (SizeArg) {
-        int64_t Size = SizeArg->getSExtValue();
-        Assert(Size > 0, "gcwrite/gcread.static.struct size should not be 0.",
-               &Call);
+      bool Static = IID == Intrinsic::cj_gcwrite_static_struct ||
+                    IID == Intrinsic::cj_gcread_static_struct;
+      Value *Src = getSource(&Call);
+      Value *Dst = getDest(&Call);
+      Assert(Src->getType()->getPointerAddressSpace() <= 1,
+             "Struct barrier source must be in addrspace(0) or addrspace(1).",
+             &Call);
+      const MDNode *MD = Call.getMetadata("AggType");
+      Assert(!Static || MD, "gcwrite/gcread.static.struct has no Metadata.",
+             &Call);
+      auto *Size = dyn_cast<ConstantInt>(getSize(&Call));
+      Assert(!Size || Size->getValue().isStrictlyPositive(),
+             Static ? "gcwrite/gcread.static.struct size should not be 0."
+                    : "gcwrite/gcread.struct size should not be 0.",
+             &Call);
+      StructType *ST = nullptr;
+      if (MD) {
+        Assert(MD->getNumOperands() == 1,
+               "AggType meta's size should be equal to 1!", &Call);
+        auto *Name = dyn_cast_or_null<MDString>(MD->getOperand(0));
+        ST = Name ? StructType::getTypeByName(C, Name->getString()) : nullptr;
+        Assert(ST && ST->isSized(),
+               "Struct barrier AggType must resolve to a sized struct.", &Call);
+      } else if (Dst->getType()->isOpaquePointerTy()) {
+        ST = dyn_cast_or_null<StructType>(getCJPointeeType(Dst));
+        if (!ST)
+          ST = dyn_cast_or_null<StructType>(getCJPointeeType(Src));
+      }
+      if (ST && Dst->getType()->isOpaquePointerTy()) {
+        Assert(ST->isSized() && !DL.getTypeAllocSize(ST).isScalable(),
+               "Struct barrier requires a fixed-size layout.", &Call);
+        uint64_t Length = DL.getTypeAllocSize(ST).getFixedSize();
+        if (Size) {
+          Assert(MD ? Size->getValue() == Length : Size->getValue().ule(Length),
+                 "Struct barrier size disagrees with AggType layout.", &Call);
+          Length = Size->getZExtValue();
+        }
+        Assert(Length && matchesBarrierLayout(Src, ST, Length) &&
+                   matchesBarrierLayout(Dst, ST, Length),
+               "Struct barrier AggType disagrees with operand layout.", &Call);
       }
       break;
     }
@@ -532,7 +762,7 @@ public:
              "llvm.cj.copy.no.ref.struct AggType must name one struct.",
              &Call);
       auto *TypeName =
-          dyn_cast<MDString>(Metadata->getOperand(0).get());
+          dyn_cast_or_null<MDString>(Metadata->getOperand(0).get());
       Assert(TypeName,
              "llvm.cj.copy.no.ref.struct AggType must be a string.", &Call);
       auto *ST = StructType::getTypeByName(C, TypeName->getString());
@@ -553,15 +783,34 @@ public:
                  SizeArg->getZExtValue() == StructSize.getFixedSize(),
              "llvm.cj.copy.no.ref.struct size must equal AggType alloc size.",
              &Call);
+      Assert(
+          matchesBarrierLayout(Call.getArgOperand(0), ST,
+                               SizeArg->getZExtValue()) &&
+              matchesBarrierLayout(Call.getArgOperand(1), ST,
+                                   SizeArg->getZExtValue()),
+          "llvm.cj.copy.no.ref.struct AggType disagrees with operand layout.",
+          &Call);
       break;
     }
-    case Intrinsic::cj_gcwrite_struct:
-    case Intrinsic::cj_gcread_struct: {
-      // The size should not be 0.
-      auto *SizeArg = dyn_cast<ConstantInt>(getSize(&Call));
-      if (SizeArg) {
-        int64_t Size = SizeArg->getSExtValue();
-        Assert(Size > 0, "gcwrite/gcread.struct size should not be 0.", &Call);
+    case Intrinsic::cj_array_copy_ref:
+    case Intrinsic::cj_array_copy_struct:
+    case Intrinsic::cj_array_copy_generic: {
+      if (!Call.getArgOperand(0)->getType()->isOpaquePointerTy())
+        break;
+      Type *Element = nullptr;
+      for (Value *Ptr : {getDest(&Call), getSource(&Call)}) {
+        Assert(!hasConflictingArrayLayout(Ptr),
+               "Array copy GEP disagrees with the known array layout.", &Call);
+        Type *Ty = getUniqueArrayLayoutElementType(Ptr, true);
+        if (!Ty)
+          Ty = getUniqueArrayLayoutElementType(Ptr);
+        if (!Ty)
+          continue;
+        Assert(IID != Intrinsic::cj_array_copy_ref || isGCPointerType(Ty),
+               "Reference array copy requires addrspace(1) elements.", &Call);
+        Assert(!Element || Element == Ty,
+               "Array copy operands have different element layouts.", &Call);
+        Element = Ty;
       }
       break;
     }
@@ -589,6 +838,43 @@ public:
       auto *ConstantSize = dyn_cast<ConstantInt>(SizeArg);
       if (ConstantSize && ConstantSize->isZero())
         break;
+      Assert(!ConstantSize || ConstantSize->getValue().getActiveBits() <= 64,
+             "Memory transfer size exceeds the supported address range.",
+             &Call);
+      if (Dst->getType()->isOpaquePointerTy()) {
+        Assert(Dst->getType()->getPointerAddressSpace() <= 1 &&
+                   Src->getType()->getPointerAddressSpace() <= 1,
+               "Memory transfer requires native or managed storage.", &Call);
+        // A GEP supplies a view, while the allocation TypeInfo independently
+        // describes the actual slots. Check both endpoints before any
+        // reference-free copy shortcut can consume the GEP view.
+        for (Value *Ptr : {Dst, Src}) {
+          Assert(!hasConflictingArrayLayout(Ptr),
+                 "Array copy GEP disagrees with the known array layout.",
+                 &Call);
+          if (!isGCPointerType(Ptr->getType()))
+            continue;
+          Type *Element = getUniqueArrayLayoutElementType(Ptr, true);
+          if (!Element)
+            Element = getUniqueArrayLayoutElementType(Ptr);
+          Assert(!Element || !isGCPointerType(Element),
+                 "Bare memcpy/memmove of reference payload must use "
+                 "cj_array_copy_ref or another typed GC barrier.",
+                 &Call);
+          if (!ConstantSize)
+            continue;
+          KnownCarrierRange Range =
+              classifyKnownFieldCarrierRange(Ptr, ConstantSize->getZExtValue());
+          Assert(Range != KnownCarrierRange::ContainsReference,
+                 "Bare memcpy/memmove of reference payload must use "
+                 "cj_array_copy_ref or another typed GC barrier.",
+                 &Call);
+          Assert(Range != KnownCarrierRange::Invalid,
+                 "Bare memcpy/memmove has an invalid known allocation "
+                 "payload range or size.",
+                 &Call);
+        }
+      }
       // Primitive ArrayLayout payloads have no managed-reference slots, so
       // their copy ranges do not require a GC barrier.  This type-only rule is
       // intentionally independent of allocation provenance and copy size.
@@ -629,7 +915,8 @@ public:
         if (isNoAS1FieldCarrierMemTransfer(*Copy)) {
           // The cast's Plain pointee cannot overrule an independently known
           // allocation layout. Keep this check local to this admission family.
-          KnownCarrierRange Range = classifyKnownFieldCarrierRange(*Copy);
+          KnownCarrierRange Range = classifyKnownFieldCarrierRange(
+              Src, cast<ConstantInt>(Copy->getLength())->getZExtValue());
           if (Range == KnownCarrierRange::ContainsReference) {
             checkFailed("Bare memcpy/memmove of reference payload must use "
                         "cj_array_copy_ref or another typed GC barrier.",
@@ -681,7 +968,11 @@ public:
       // an entry-block struct alloca.  This path is deliberately independent
       // from getCompleteTypedNonHeapObjectType: changing that shared helper
       // would also widen the zero-offset :254 path and the source side.
-      if (isRegisteredSubObjectCopy(Dst, SrcCompleteTy, SizeArg))
+      if (isRegisteredSubObjectCopy(Dst, SrcCompleteTy, SizeArg) &&
+          (!Src->getType()->isOpaquePointerTy() ||
+           getRegisteredWholeObjectType(Src, SizeArg) ||
+           getCompleteTypedABIForwardedObjectType(Src, SizeArg) ||
+           isCanonicalCJStringLiteralSource(Src, SizeArg)))
         break;
 
       // Mirror of the registered-subobject admission above: a complete struct
@@ -927,8 +1218,7 @@ public:
 
     Type *SrcTy = I.getOperand(0)->getType();
     Assert(SrcTy->isPointerTy(), "AddrSpaceCast source must be a pointer", &I);
-    Assert((SrcTy->getNonOpaquePointerElementType()->isStructTy() ||
-            SrcTy->getNonOpaquePointerElementType()->isArrayTy()),
+    Assert(isAggregateRegionAnchor(getAccessType(I.getOperand(0))),
            "Addrspacecast can only be used for struct* or array* conversion.",
            &I);
 
@@ -940,13 +1230,17 @@ public:
   }
 
   void visitBitCastInst(BitCastInst &I) {
-    // We only check the bitcast to i8* case.
-    if (!isInt8AS0Pty(&I)) {
+    // Typed IR marks the byte view with a cast. In opaque IR the load/store
+    // visitor checks the access against the registered stack layout.
+    if (I.getType()->isOpaquePointerTy() ||
+        I.getType() != Type::getInt8PtrTy(C)) {
       return;
     }
 
     Value *Base = I.stripPointerCasts();
-    if (!isa<AllocaInst>(Base) || !isMemoryContainsGCPtrType(Base->getType())) {
+    auto *AI = dyn_cast<AllocaInst>(Base);
+    if (!AI || AI->getAddressSpace() == 1 ||
+        !containsGCPtrType(AI->getAllocatedType())) {
       return;
     }
 
@@ -958,6 +1252,10 @@ public:
 
   void visitStoreInst(StoreInst &SI) {
     Value *Val = SI.getValueOperand();
+    Assert(matchesPointerSlot(SI.getPointerOperand(), Val->getType()),
+           "Stored pointer address space disagrees with its slot.", &SI);
+    Assert(matchesStackAccess(SI.getPointerOperand(), Val->getType()),
+           "Store disagrees with the GC slots in stack storage.", &SI);
     Value *PtrBase = findMemoryBasePointer(SI.getPointerOperand());
     if (auto *Loaded = dyn_cast<LoadInst>(PtrBase)) {
       Assert(!Loaded->getMetadata("cj.colored.value"),
@@ -991,6 +1289,10 @@ public:
   }
 
   void visitLoadInst(LoadInst &LI) {
+    Assert(matchesPointerSlot(LI.getPointerOperand(), LI.getType()),
+           "Loaded pointer address space disagrees with its slot.", &LI);
+    Assert(matchesStackAccess(LI.getPointerOperand(), LI.getType()),
+           "Load disagrees with the GC slots in stack storage.", &LI);
     Value *PtrBase = findMemoryBasePointer(LI.getPointerOperand());
     if (auto *Loaded = dyn_cast<LoadInst>(PtrBase)) {
       Assert(!Loaded->getMetadata("cj.colored.value"),
@@ -1389,49 +1691,50 @@ private:
                : ReferencePayloadKind::NoReference;
   }
 
-  ReferencePayloadKind classifyTypedHeapPayload(Value *Ptr,
-                                                 Value *SizeValue) {
-    auto *CopySize = dyn_cast<ConstantInt>(SizeValue);
-    auto *OuterCast = dyn_cast<BitCastInst>(Ptr);
-    if (!CopySize || !OuterCast ||
-        OuterCast->getDestTy() != Type::getInt8PtrTy(C, 1))
-      return ReferencePayloadKind::Unknown;
+  // The heap payload starts one native pointer past its AS1 object base.
+  Value *getObjectBeforeHeader(Value *Payload) {
+    auto *GEP = dyn_cast_or_null<GEPOperator>(Payload);
+    if (!GEP || GEP->getPointerAddressSpace() != 1 ||
+        GEP->getSourceElementType() != Type::getInt8PtrTy(C) ||
+        GEP->getNumIndices() != 1)
+      return nullptr;
+    auto *Index = dyn_cast<ConstantInt>(GEP->idx_begin()->get());
+    if (!Index || !Index->isOne())
+      return nullptr;
+    Value *Base = getPointerBeforeCast(
+        GEP->getPointerOperand(), PointerType::get(Type::getInt8PtrTy(C), 1));
+    return Base && Base->getType() == Type::getInt8PtrTy(C, 1) ? Base : nullptr;
+  }
 
-    auto *PayloadPtrTy = dyn_cast<PointerType>(OuterCast->getSrcTy());
-    if (!PayloadPtrTy || PayloadPtrTy->getAddressSpace() != 1 ||
-        PayloadPtrTy->isOpaque())
+  ReferencePayloadKind classifyTypedHeapPayload(Value *Ptr, Value *SizeValue) {
+    auto *CopySize = dyn_cast<ConstantInt>(SizeValue);
+    Value *View = getPointerBeforeCast(Ptr, Type::getInt8PtrTy(C, 1));
+    if (!CopySize || !View)
       return ReferencePayloadKind::Unknown;
-    Type *PayloadTy = PayloadPtrTy->getNonOpaquePointerElementType();
-    if (!PayloadTy->isSized())
+    Type *PayloadTy = getAccessType(View);
+    if (!PayloadTy || !PayloadTy->isSized())
       return ReferencePayloadKind::Unknown;
     TypeSize PayloadSize = DL.getTypeAllocSize(PayloadTy);
     if (PayloadSize.isScalable() ||
-        CopySize->getZExtValue() != PayloadSize.getFixedSize())
+        CopySize->getValue() != PayloadSize.getFixedSize())
       return ReferencePayloadKind::Unknown;
 
-    auto *InnerCast = dyn_cast<BitCastInst>(OuterCast->getOperand(0));
-    if (!InnerCast)
-      return ReferencePayloadKind::Unknown;
-
-    auto *GEP = dyn_cast<GetElementPtrInst>(InnerCast->getOperand(0));
-    if (!GEP || GEP->getNumIndices() != 1 ||
-        GEP->getSourceElementType() != Type::getInt8PtrTy(C) ||
-        GEP->getAddressSpace() != 1)
-      return ReferencePayloadKind::Unknown;
-    auto *HeaderIndex = dyn_cast<ConstantInt>(GEP->idx_begin()->get());
-    if (!HeaderIndex || !HeaderIndex->isOne())
-      return ReferencePayloadKind::Unknown;
-
-    auto *BaseCast = dyn_cast<BitCastInst>(GEP->getPointerOperand());
-    if (!BaseCast || BaseCast->getSrcTy() != Type::getInt8PtrTy(C, 1) ||
-        BaseCast->getDestTy() != PointerType::get(Type::getInt8PtrTy(C), 1))
-      return ReferencePayloadKind::Unknown;
+    Value *Header = nullptr;
+    if (View->getType()->isOpaquePointerTy()) {
+      // The header GEP's element type describes the header stride. A
+      // separate, zero-offset payload GEP supplies the accessed type.
+      auto *GEP = dyn_cast<GEPOperator>(View);
+      if (GEP && GEP->getNumIndices() == 1 && GEP->hasAllZeroIndices())
+        Header = GEP->getPointerOperand();
+    } else if (auto *Cast = dyn_cast<BitCastInst>(View)) {
+      Header = Cast->getOperand(0);
+    }
 
     // visitFunction verifies that non-mutator-this GC pointer parameters are
     // canonical i8 AS1 base pointers.  Restrict this typed fallback to that
     // ABI provenance; selects, PHIs, interior pointers, and locally fabricated
     // allocation chains remain Unknown.
-    auto *BaseArg = dyn_cast<Argument>(BaseCast->getOperand(0));
+    auto *BaseArg = dyn_cast_or_null<Argument>(getObjectBeforeHeader(Header));
     if (!BaseArg)
       return ReferencePayloadKind::Unknown;
     Function *Parent = BaseArg->getParent();
@@ -1535,6 +1838,28 @@ private:
       Current = GEP->getPointerOperand();
     }
     return ElementTy;
+  }
+
+  bool hasConflictingArrayLayout(Value *Ptr) {
+    while (true) {
+      if (auto *Cast = dyn_cast<BitCastOperator>(Ptr)) {
+        Ptr = Cast->getOperand(0);
+        continue;
+      }
+      auto *GEP = dyn_cast<GEPOperator>(Ptr);
+      if (!GEP)
+        return false;
+      Ptr = GEP->getPointerOperand();
+      auto *View = dyn_cast<StructType>(GEP->getSourceElementType());
+      if (!View || !View->hasName() ||
+          !View->getName().startswith("ArrayLayout."))
+        continue;
+      Value *Base = getObjectBeforeHeader(Ptr);
+      Type *Known = getCJPointeeType(Base ? Base : Ptr);
+      if (auto *ST = dyn_cast_or_null<StructType>(Known))
+        if (!ST->isLayoutIdentical(View))
+          return true;
+    }
   }
 
   bool isPrimitiveArrayPayloadTransfer(Value *Dst, Value *Src) {
@@ -1657,23 +1982,9 @@ private:
   // barriered snapshot of the array reference; the subsequent dynamic FAM
   // element access may therefore use the raw primitive copy path.
   bool isGcreadStructArrayDataRoot(Value *LayoutPtr, StructType *LayoutTy) {
-    auto *TypedCast = dyn_cast<BitCastOperator>(LayoutPtr);
-    if (!TypedCast || TypedCast->getType() !=
-                          PointerType::get(LayoutTy, 1))
-      return false;
-    auto *HeaderGEP = dyn_cast<GEPOperator>(TypedCast->getOperand(0));
-    if (!HeaderGEP || HeaderGEP->getNumIndices() != 1 ||
-        HeaderGEP->getSourceElementType() != Type::getInt8PtrTy(C) ||
-        HeaderGEP->getPointerAddressSpace() != 1)
-      return false;
-    auto *HeaderIndex = dyn_cast<ConstantInt>(HeaderGEP->idx_begin()->get());
-    if (!HeaderIndex || !HeaderIndex->isOne())
-      return false;
-    auto *BaseCast = dyn_cast<BitCastOperator>(HeaderGEP->getPointerOperand());
-    if (!BaseCast || BaseCast->getSrcTy() != Type::getInt8PtrTy(C, 1) ||
-        BaseCast->getDestTy() != PointerType::get(Type::getInt8PtrTy(C), 1))
-      return false;
-    auto *DataLoad = dyn_cast<LoadInst>(BaseCast->getOperand(0));
+    Value *Header =
+        getPointerBeforeCast(LayoutPtr, PointerType::get(LayoutTy, 1));
+    auto *DataLoad = dyn_cast_or_null<LoadInst>(getObjectBeforeHeader(Header));
     if (!DataLoad || DataLoad->isVolatile() ||
         DataLoad->getType() != Type::getInt8PtrTy(C, 1))
       return false;
@@ -1715,7 +2026,7 @@ private:
         const MDNode *Agg = II->getMetadata("AggType");
         if (!Agg || Agg->getNumOperands() != 1)
           continue;
-        auto *Name = dyn_cast<MDString>(Agg->getOperand(0).get());
+        auto *Name = dyn_cast_or_null<MDString>(Agg->getOperand(0).get());
         if (!Name || StructType::getTypeByName(C, Name->getString()) != ArrayTy)
           continue;
         SmallVector<Instruction *, 1> FreshnessAnchors{II};
@@ -1790,23 +2101,16 @@ private:
     // The source must retain the complete typed pointee through the i8
     // intrinsic carrier; erased byte arrays and partial subobjects are not a
     // provenance proof.
-    auto *SrcCast = dyn_cast<BitCastOperator>(Src);
-    if (!SrcCast)
+    Value *Storage = getPointerBeforeCast(Src, Type::getInt8PtrTy(C));
+    if (!Storage)
       return false;
-    auto *CastSrcTy = dyn_cast<PointerType>(SrcCast->getSrcTy());
-    auto *CastDstTy = dyn_cast<PointerType>(SrcCast->getDestTy());
-    if (!CastSrcTy || !CastDstTy || CastSrcTy->isOpaque() ||
-        CastDstTy->isOpaque() || CastSrcTy->getAddressSpace() != 0 ||
-        CastDstTy->getAddressSpace() != 0 ||
-        !CastDstTy->getNonOpaquePointerElementType()->isIntegerTy(8))
-      return false;
-    Type *SrcElementTy = CastSrcTy->getNonOpaquePointerElementType();
+    Type *SrcElementTy = getAccessType(Storage);
     if (SrcElementTy != DstElementTy || !SrcElementTy->isSized() ||
         containsGCPtrType(SrcElementTy))
       return false;
     APInt Offset(DL.getIndexSizeInBits(0), 0);
-    Value *SrcBase = SrcCast->getOperand(0)->stripAndAccumulateConstantOffsets(
-        DL, Offset, true);
+    Value *SrcBase =
+        Storage->stripAndAccumulateConstantOffsets(DL, Offset, true);
     auto *AI = dyn_cast<AllocaInst>(SrcBase);
     if (!AI || !AI->isStaticAlloca() || !Offset.isZero() ||
         AI->getAllocatedType() != SrcElementTy)
@@ -1853,7 +2157,7 @@ private:
           FoundSelector = true;
           LayoutTy = ST;
           Value *Root = GEP->getPointerOperand();
-          Type *Canonical = getCanonicalTypedHeapRootType(Root);
+          Type *Canonical = getCanonicalTypedHeapRootType(Root, LayoutTy);
           if (Canonical != LayoutTy &&
               !isGcreadStructArrayDataRoot(Root, LayoutTy))
             return false;
@@ -1872,13 +2176,11 @@ private:
   bool isAllowedRegionOuterCast(Type *SrcTy, Type *DstTy) {
     auto *SrcPtrTy = dyn_cast<PointerType>(SrcTy);
     auto *DstPtrTy = dyn_cast<PointerType>(DstTy);
-    if (!SrcPtrTy || !DstPtrTy || SrcPtrTy->isOpaque() ||
-        DstPtrTy->isOpaque())
+    if (!SrcPtrTy || !DstPtrTy)
       return false;
-    Type *SrcElementTy = SrcPtrTy->getNonOpaquePointerElementType();
-    Type *DstElementTy = DstPtrTy->getNonOpaquePointerElementType();
-    return SrcElementTy == DstElementTy || SrcElementTy->isIntegerTy(8) ||
-           DstElementTy->isIntegerTy(8);
+    return SrcPtrTy->hasSameElementTypeAs(DstPtrTy) ||
+           SrcPtrTy->isOpaqueOrPointeeTypeMatches(Type::getInt8Ty(C)) ||
+           DstPtrTy->isOpaqueOrPointeeTypeMatches(Type::getInt8Ty(C));
   }
 
   // Set when the last heap-root rejection was a spill-slot reload whose only
@@ -2032,37 +2334,23 @@ private:
   // The typed cast is the declaration boundary for an otherwise erased ABI
   // carrier.  A cast from one typed aggregate pointer to another is not such
   // a boundary and therefore cannot manufacture a root layout.
-  Type *getCanonicalTypedHeapRootType(Value *Root) {
-    auto *TypedCast = dyn_cast<BitCastOperator>(Root);
-    if (!TypedCast)
+  Type *getCanonicalTypedHeapRootType(Value *Root,
+                                      Type *GEPSourceTy = nullptr) {
+    auto *PT = dyn_cast<PointerType>(Root->getType());
+    if (!PT || PT->getAddressSpace() != 1)
       return nullptr;
-    auto *TypedPtrTy = dyn_cast<PointerType>(TypedCast->getType());
-    if (!TypedPtrTy || TypedPtrTy->getAddressSpace() != 1 ||
-        TypedPtrTy->isOpaque())
-      return nullptr;
-    Type *RootTy = TypedPtrTy->getNonOpaquePointerElementType();
+    Type *RootTy = PT->isOpaque() ? GEPSourceTy : getCJTypedPointeeType(PT);
     if (!isAggregateRegionAnchor(RootTy))
       return nullptr;
-
-    Value *Carrier = TypedCast->getOperand(0);
+    Value *Carrier = getPointerBeforeCast(Root, PT);
+    if (!Carrier)
+      return nullptr;
     if (isCanonicalHeapBaseArgument(Carrier))
       return RootTy;
 
-    auto *HeaderGEP = dyn_cast<GEPOperator>(Carrier);
-    if (!HeaderGEP || HeaderGEP->getNumIndices() != 1 ||
-        HeaderGEP->getSourceElementType() != Type::getInt8PtrTy(C) ||
-        HeaderGEP->getPointerAddressSpace() != 1)
+    Value *Base = getObjectBeforeHeader(Carrier);
+    if (!Base)
       return nullptr;
-    auto *HeaderIndex = dyn_cast<ConstantInt>(HeaderGEP->idx_begin()->get());
-    if (!HeaderIndex || !HeaderIndex->isOne())
-      return nullptr;
-
-    auto *BaseCast = dyn_cast<BitCastOperator>(HeaderGEP->getPointerOperand());
-    if (!BaseCast || BaseCast->getSrcTy() != Type::getInt8PtrTy(C, 1) ||
-        BaseCast->getDestTy() !=
-            PointerType::get(Type::getInt8PtrTy(C), 1))
-      return nullptr;
-    Value *Base = BaseCast->getOperand(0);
     if (!isCanonicalHeapBaseArgument(Base)) {
       StructType *AllocationLayoutTy = nullptr;
       if (!getKnownHeapAllocation(Base, AllocationLayoutTy) ||
@@ -2116,7 +2404,7 @@ private:
   Type *recoverCompleteTypedRegionType(Value *Ptr, Value *SizeValue) {
     auto *CopySize = dyn_cast<ConstantInt>(SizeValue);
     auto *PtrTy = dyn_cast<PointerType>(Ptr->getType());
-    if (!CopySize || !PtrTy || PtrTy->isOpaque())
+    if (!CopySize || !PtrTy)
       return nullptr;
 
     Value *Current = Ptr;
@@ -2142,6 +2430,8 @@ private:
     Type *RegionTy = nullptr;
     Type *ExpectedRootTy = nullptr;
     while (auto *GEP = dyn_cast<GEPOperator>(Current)) {
+      if (getCanonicalTypedHeapRootType(Current, ExpectedRootTy))
+        break;
       Type *SelectedTy = getConstantTypedRegionGEPResultType(GEP);
       if (!SelectedTy || (ExpectedRootTy && SelectedTy != ExpectedRootTy))
         return nullptr;
@@ -2153,15 +2443,15 @@ private:
       // Only the canonical erased-AS1 declaration boundary is admissible.
       if ((isa<BitCastOperator>(Current) ||
            isa<AddrSpaceCastOperator>(Current)) &&
-          !getCanonicalTypedHeapRootType(Current))
+          !getCanonicalTypedHeapRootType(Current, ExpectedRootTy))
         return nullptr;
     }
 
-    Type *RootTy = getCanonicalTypedHeapRootType(Current);
+    Type *RootTy = getCanonicalTypedHeapRootType(Current, ExpectedRootTy);
     bool IsAS0Declaration = false;
     if (!RootTy) {
       auto *RootPtrTy = dyn_cast<PointerType>(Current->getType());
-      if (!RootPtrTy || RootPtrTy->isOpaque())
+      if (!RootPtrTy)
         return nullptr;
       if (auto *AI = dyn_cast<AllocaInst>(Current)) {
         if (RootPtrTy->getAddressSpace() != 0)
@@ -2170,7 +2460,7 @@ private:
         IsAS0Declaration = true;
       } else if (isa<Argument>(Current) || isa<GlobalVariable>(Current)) {
         if (RootPtrTy->getAddressSpace() == 0) {
-          RootTy = RootPtrTy->getNonOpaquePointerElementType();
+          RootTy = getDeclarationLayout(Current, Ptr);
           IsAS0Declaration = true;
         }
       }
@@ -2195,17 +2485,20 @@ private:
 
   bool isNativeByteArgumentDestination(Value *Ptr) {
     auto *PtrTy = dyn_cast<PointerType>(Ptr->getType());
-    if (!PtrTy || PtrTy->getAddressSpace() != 0 || PtrTy->isOpaque() ||
-        !PtrTy->getNonOpaquePointerElementType()->isIntegerTy(8))
+    if (PtrTy != Type::getInt8PtrTy(C))
       return false;
     APInt Offset(DL.getIndexSizeInBits(0), 0);
     Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
     auto *Arg = dyn_cast<Argument>(Base);
-    if (!Arg)
+    if (!Arg || Arg->getType() != Type::getInt8PtrTy(C))
       return false;
-    auto *BaseTy = dyn_cast<PointerType>(Arg->getType());
-    return BaseTy && BaseTy->getAddressSpace() == 0 && !BaseTy->isOpaque() &&
-           BaseTy->getNonOpaquePointerElementType()->isIntegerTy(8);
+    Type *ArgTy = getAccessType(Arg);
+    // An opaque sret/byval argument can carry registered reference slots.
+    if (ArgTy)
+      return ArgTy->isIntegerTy(8);
+    auto *GEP = dyn_cast<GEPOperator>(Ptr);
+    return GEP && GEP->getPointerOperand() == Arg &&
+           GEP->getSourceElementType()->isIntegerTy(8);
   }
 
   // Byte arrays have no static field types; they may be erased managed
@@ -2270,18 +2563,15 @@ private:
         AllocSize.getFixedSize() != CopySize->getZExtValue())
       return false;
 
-    auto *SrcCast = dyn_cast<BitCastOperator>(Src);
-    if (!SrcCast)
+    Value *TypedPtr = getPointerBeforeCast(Src, Type::getInt8PtrTy(C, 1));
+    if (!TypedPtr)
       return false;
-    auto *CastSrcPtr = dyn_cast<PointerType>(SrcCast->getSrcTy());
-    auto *CastDstPtr = dyn_cast<PointerType>(SrcCast->getDestTy());
-    if (!CastSrcPtr || !CastDstPtr || CastSrcPtr->isOpaque() ||
-        CastDstPtr->isOpaque() || CastSrcPtr->getAddressSpace() != 1 ||
-        CastDstPtr->getAddressSpace() != 1)
+    // A one-pointer step over the object header has an AS0 pointer stride
+    // even when the payload itself holds references.
+    if (TypedPtr->getType()->isOpaquePointerTy() &&
+        getObjectBeforeHeader(TypedPtr))
       return false;
-    if (!CastDstPtr->getNonOpaquePointerElementType()->isIntegerTy(8))
-      return false;
-    Type *TY = CastSrcPtr->getNonOpaquePointerElementType();
+    Type *TY = getAccessType(TypedPtr);
     if (!TY || !TY->isFirstClassType() || !TY->isSized() || TY->isIntegerTy(8))
       return false;
     if (auto *ST = dyn_cast<StructType>(TY)) {
@@ -2300,7 +2590,6 @@ private:
       return false;
     if (containsGCPtrType(TY) || containsGCPtrType(AllocTy))
       return false;
-    Value *TypedPtr = SrcCast->getOperand(0);
     if (isa<PHINode>(TypedPtr) || isa<SelectInst>(TypedPtr) ||
         isa<IntToPtrInst>(TypedPtr))
       return false;
@@ -2365,10 +2654,8 @@ private:
     return KnownCarrierRange::Unknown;
   }
 
-  KnownCarrierRange
-  classifyKnownFieldCarrierRange(const MemTransferInst &Copy) {
-    Value *Root = Copy.getRawSource();
-    unsigned Bits = DL.getIndexSizeInBits(1);
+  KnownCarrierRange classifyKnownFieldCarrierRange(Value *Root, uint64_t Size) {
+    unsigned Bits = DL.getIndexTypeSizeInBits(Root->getType());
     APInt Offset(Bits, 0);
     bool Invalid = false;
     while (true) {
@@ -2429,7 +2716,7 @@ private:
         AllocationSize->getZExtValue() != PayloadSize)
       return KnownCarrierRange::Invalid;
     uint64_t Begin = Offset.getZExtValue() - HeaderSize;
-    uint64_t Size = cast<ConstantInt>(Copy.getLength())->getZExtValue();
+
     if (Begin > PayloadSize || Size > PayloadSize - Begin)
       return KnownCarrierRange::Invalid;
     return classifyKnownLayoutRange(Layout, Begin, Begin + Size);
@@ -2440,21 +2727,21 @@ private:
   // only.  An addrspacecast, select, phi, or any cast between a GEP and its
   // declaration leaves the root unproven.
   bool isAS0DeclaredRootRegion(Value *Ptr) {
-    auto IsTypedAS0Pointer = [](const Value *V) {
+    auto IsAS0Pointer = [](const Value *V) {
       auto *PtrTy = dyn_cast<PointerType>(V->getType());
-      return PtrTy && !PtrTy->isOpaque() && PtrTy->getAddressSpace() == 0;
+      return PtrTy && PtrTy->getAddressSpace() == 0;
     };
     Value *Current = Ptr;
-    if (!IsTypedAS0Pointer(Current))
+    if (!IsAS0Pointer(Current))
       return false;
     while (auto *Cast = dyn_cast<BitCastOperator>(Current)) {
       Current = Cast->getOperand(0);
-      if (!IsTypedAS0Pointer(Current))
+      if (!IsAS0Pointer(Current))
         return false;
     }
     while (auto *GEP = dyn_cast<GEPOperator>(Current)) {
       Current = GEP->getPointerOperand();
-      if (!IsTypedAS0Pointer(Current))
+      if (!IsAS0Pointer(Current))
         return false;
     }
     return isa<AllocaInst>(Current) || isa<Argument>(Current) ||
@@ -2562,6 +2849,25 @@ private:
                : ReferencePayloadKind::NoReference;
   }
 
+  // An unannotated opaque ABI argument has no declared pointee. A GEP on
+  // that argument can still name the enclosing layout of this particular
+  // access. Do not borrow a layout from an unrelated use or copy endpoint.
+  Type *getDeclarationLayout(Value *Root, Value *Address) {
+    if (Type *Ty = getAccessType(Root))
+      return Ty;
+    if (!isa<Argument>(Root) || Root->getType()->getPointerAddressSpace() != 0)
+      return nullptr;
+    Type *EnclosingTy = nullptr;
+    while (auto *GEP = dyn_cast<GEPOperator>(Address)) {
+      if (EnclosingTy && GEP->getResultElementType() != EnclosingTy)
+        return nullptr;
+      EnclosingTy = GEP->getSourceElementType();
+      Address = GEP->getPointerOperand();
+    }
+    return Address == Root && isAggregateRegionAnchor(EnclosingTy) ? EnclosingTy
+                                                                   : nullptr;
+  }
+
   // Stack/runtime roots are plain. A whole-object transfer between two typed
   // non-heap locations therefore needs no heap reference barrier, even when
   // the payload contains managed references. Each side must independently
@@ -2576,14 +2882,13 @@ private:
     APInt Offset(DL.getIndexSizeInBits(PtrTy->getAddressSpace()), 0);
     Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
     auto *BasePtrTy = dyn_cast<PointerType>(Base->getType());
-    if (!BasePtrTy || BasePtrTy->getAddressSpace() != 0 ||
-        BasePtrTy->isOpaque() || !Offset.isZero())
+    if (!BasePtrTy || BasePtrTy->getAddressSpace() != 0 || !Offset.isZero())
       return nullptr;
     if (!isTrustedDeclarationRoot(Base))
       return nullptr;
 
-    Type *PayloadTy = BasePtrTy->getNonOpaquePointerElementType();
-    if (!PayloadTy->isSized())
+    Type *PayloadTy = getDeclarationLayout(Base, Ptr);
+    if (!PayloadTy || !PayloadTy->isSized())
       return nullptr;
     auto AllocSize = DL.getTypeAllocSize(PayloadTy);
     if (AllocSize.isScalable() ||
@@ -2640,6 +2945,7 @@ private:
     Value *Base = Dst->stripAndAccumulateConstantOffsets(DL, Offset, true);
     auto *AI = dyn_cast<AllocaInst>(Base);
     if (!AI || AI->getParent() != &AI->getFunction()->getEntryBlock() ||
+        (DstPtrTy->isOpaque() && !isRegisteredStructAlloca(AI)) ||
         Offset.isNegative() || Offset.getActiveBits() > 64)
       return false;
 
@@ -2663,9 +2969,13 @@ private:
   }
 
   bool collectGCPointerOffsets(Type *Ty, uint64_t BaseOffset,
-                               SmallVectorImpl<uint64_t> &Offsets) {
+                               SmallVectorImpl<uint64_t> &Offsets,
+                               uint64_t Begin = 0, uint64_t End = UINT64_MAX) {
+    if (BaseOffset >= End || !containsGCPtrType(Ty))
+      return true;
     if (auto *PT = dyn_cast<PointerType>(Ty)) {
-      if (isGCPointerType(PT))
+      if (BaseOffset >= Begin ||
+          Begin - BaseOffset < DL.getPointerSize(PT->getAddressSpace()))
         Offsets.push_back(BaseOffset);
       return true;
     }
@@ -2674,9 +2984,9 @@ private:
         return false;
       const StructLayout *Layout = DL.getStructLayout(ST);
       for (unsigned I = 0, E = ST->getNumElements(); I != E; ++I) {
-        if (!collectGCPointerOffsets(
-                ST->getElementType(I),
-                BaseOffset + Layout->getElementOffset(I), Offsets))
+        if (!collectGCPointerOffsets(ST->getElementType(I),
+                                     BaseOffset + Layout->getElementOffset(I),
+                                     Offsets, Begin, End))
           return false;
       }
       return true;
@@ -2686,9 +2996,16 @@ private:
         return false;
       uint64_t ElementSize =
           DL.getTypeAllocSize(AT->getElementType()).getFixedSize();
-      for (uint64_t I = 0, E = AT->getNumElements(); I != E; ++I) {
+      if (!ElementSize)
+        return true;
+      uint64_t First =
+          Begin > BaseOffset ? (Begin - BaseOffset) / ElementSize : 0;
+      uint64_t Last = std::min(AT->getNumElements(),
+                               1 + (End - 1 - BaseOffset) / ElementSize);
+      for (uint64_t I = First; I < Last; ++I) {
         if (!collectGCPointerOffsets(AT->getElementType(),
-                                     BaseOffset + I * ElementSize, Offsets))
+                                     BaseOffset + I * ElementSize, Offsets,
+                                     Begin, End))
           return false;
       }
       return true;
@@ -2788,11 +3105,8 @@ private:
     if (!ASCast || ASCast->getOpcode() != Instruction::AddrSpaceCast ||
         ASCast->getType() != Type::getInt8PtrTy(C, 1))
       return false;
-    auto *BitCast = dyn_cast<ConstantExpr>(ASCast->getOperand(0));
-    if (!BitCast || BitCast->getOpcode() != Instruction::BitCast ||
-        BitCast->getType() != Type::getInt8PtrTy(C, 0))
-      return false;
-    auto *DataGV = dyn_cast<GlobalVariable>(BitCast->getOperand(0));
+    auto *DataGV = dyn_cast_or_null<GlobalVariable>(
+        getPointerBeforeCast(ASCast->getOperand(0), Type::getInt8PtrTy(C)));
     if (!DataGV || DataGV->getType()->getAddressSpace() != 0)
       return false;
 
@@ -2829,11 +3143,8 @@ private:
     // The header must be the compiler's RawArray<UInt8> type-info global.  Its
     // concrete TypeInfo shape plus RelatedType metadata bind the type contract;
     // the symbol spelling is intentionally not used as the proof.
-    auto *HeaderCast = dyn_cast<ConstantExpr>(DataInit->getOperand(0));
-    if (!HeaderCast || HeaderCast->getOpcode() != Instruction::BitCast ||
-        HeaderCast->getType() != Type::getInt8PtrTy(C, 0))
-      return false;
-    auto *HeaderGV = dyn_cast<GlobalVariable>(HeaderCast->getOperand(0));
+    auto *HeaderGV = dyn_cast_or_null<GlobalVariable>(
+        getPointerBeforeCast(DataInit->getOperand(0), Type::getInt8PtrTy(C)));
     if (!HeaderGV)
       return false;
     auto *HeaderTy = dyn_cast<StructType>(HeaderGV->getValueType());
@@ -2851,7 +3162,7 @@ private:
   // the callee only sees this forwarding Argument.  Exclude every native ABI
   // boundary and indirect-result/indirect-input spelling, for which no such
   // owner contract exists.
-  bool isABIForwardedAggregateArgument(const Argument *Arg) {
+  bool isABIForwardedAggregateArgument(const Argument *Arg, Type *Layout) {
     if (!Arg || !Arg->hasNoAliasAttr() || Arg->hasStructRetAttr() ||
         Arg->hasByValAttr())
       return false;
@@ -2863,8 +3174,8 @@ private:
       return false;
 
     auto *PtrTy = dyn_cast<PointerType>(Arg->getType());
-    return PtrTy && PtrTy->getAddressSpace() == 0 && !PtrTy->isOpaque() &&
-           isa<StructType>(PtrTy->getNonOpaquePointerElementType());
+    return PtrTy && PtrTy->getAddressSpace() == 0 &&
+           isa_and_nonnull<StructType>(Layout);
   }
 
   // A Cangjie sret Argument names caller-owned typed storage.  The caller keeps
@@ -2882,8 +3193,8 @@ private:
       return false;
 
     auto *PtrTy = dyn_cast<PointerType>(Arg->getType());
-    return PtrTy && PtrTy->getAddressSpace() == 0 && !PtrTy->isOpaque() &&
-           isa<StructType>(PtrTy->getNonOpaquePointerElementType());
+    return PtrTy && PtrTy->getAddressSpace() == 0 &&
+           isa_and_nonnull<StructType>(getAccessType(Arg));
   }
 
   // Recover a complete whole object forwarded by the Cangjie aggregate-value
@@ -2899,12 +3210,11 @@ private:
     APInt Offset(DL.getIndexSizeInBits(0), 0);
     Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
     auto *Arg = dyn_cast<Argument>(Base);
-    if (!isABIForwardedAggregateArgument(Arg) || !Offset.isZero())
+    Type *RootTy = getDeclarationLayout(Base, Ptr);
+    if (!isABIForwardedAggregateArgument(Arg, RootTy) || !Offset.isZero())
       return nullptr;
 
-    Type *RootTy = cast<PointerType>(Arg->getType())
-                       ->getNonOpaquePointerElementType();
-    if (!RootTy->isSized())
+    if (!RootTy || !RootTy->isSized())
       return nullptr;
     TypeSize RootSize = DL.getTypeAllocSize(RootTy);
     if (RootSize.isScalable() ||
@@ -2928,9 +3238,8 @@ private:
     if (!isABIForwardedSRetArgument(Arg) || !Offset.isZero())
       return nullptr;
 
-    Type *RootTy = cast<PointerType>(Arg->getType())
-                       ->getNonOpaquePointerElementType();
-    if (!RootTy->isSized())
+    Type *RootTy = getAccessType(Arg);
+    if (!RootTy || !RootTy->isSized())
       return nullptr;
     TypeSize RootSize = DL.getTypeAllocSize(RootTy);
     if (RootSize.isScalable() ||
@@ -2969,6 +3278,8 @@ private:
       Type *SelectedTy = getConstantStructGEPResultType(GEP);
       if (!SelectedTy)
         return nullptr;
+      if (EnclosingTy && EnclosingTy != SelectedTy)
+        return nullptr;
       if (!SubObjectTy)
         SubObjectTy = SelectedTy;
       EnclosingTy = GEP->getSourceElementType();
@@ -2978,18 +3289,15 @@ private:
 
     auto *AI = dyn_cast<AllocaInst>(Current);
     auto *Arg = dyn_cast<Argument>(Current);
-    if (!SawStructGEP ||
-        (!isRegisteredStructAlloca(AI) &&
-         !(AllowABIForwardedArgument &&
-           isABIForwardedAggregateArgument(Arg))))
+    if (!SawStructGEP || (!isRegisteredStructAlloca(AI) &&
+                          !(AllowABIForwardedArgument &&
+                            isABIForwardedAggregateArgument(Arg, EnclosingTy))))
       return nullptr;
     auto *RootPtrTy = dyn_cast<PointerType>(Current->getType());
     if (!RootPtrTy || RootPtrTy->getAddressSpace() != 0 ||
-        RootPtrTy->isOpaque() || !isa<StructType>(SubObjectTy) ||
-        !SubObjectTy->isSized())
+        !isa<StructType>(SubObjectTy) || !SubObjectTy->isSized())
       return nullptr;
-    Type *RootTy = AI ? AI->getAllocatedType()
-                      : RootPtrTy->getNonOpaquePointerElementType();
+    Type *RootTy = getDeclarationLayout(Current, Ptr);
     if (RootTy != EnclosingTy || !isa<StructType>(RootTy))
       return nullptr;
 
@@ -3068,8 +3376,8 @@ private:
     // the frontend cast an interior address.  Only a zero-offset source is a
     // complete typed provenance anchor; dynamic and interior carriers stay
     // fail-closed as Unknown.
-    if (auto *Cast = dyn_cast<ConstantExpr>(Ptr);
-        Cast && Cast->getOpcode() == Instruction::AddrSpaceCast) {
+    auto *Cast = dyn_cast<ConstantExpr>(Ptr);
+    if (Cast && Cast->getOpcode() == Instruction::AddrSpaceCast) {
       APInt SourceOffset(
           DL.getIndexSizeInBits(Cast->getOperand(0)->getType()
                                     ->getPointerAddressSpace()),
@@ -3082,8 +3390,7 @@ private:
     } else {
       Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
     }
-    auto *BasePtrTy = dyn_cast<PointerType>(Base->getType());
-    if (!BasePtrTy || BasePtrTy->isOpaque())
+    if (!Base->getType()->isPointerTy())
       return ReferencePayloadKind::Unknown;
 
     // The type of a pointer produced by a load, call, PHI, select, or
@@ -3093,9 +3400,12 @@ private:
     if (!isTrustedDeclarationRoot(Base))
       return ReferencePayloadKind::Unknown;
 
-    Type *PayloadTy = BasePtrTy->getNonOpaquePointerElementType();
+    Type *PayloadTy = getDeclarationLayout(Base, Ptr);
     // A bare i8* (argument, inttoptr, or another erased carrier) describes no
     // enclosing layout. An i8 alloca is still concrete typed storage.
+    if (!PayloadTy || !PayloadTy->isSized() ||
+        DL.getTypeAllocSize(PayloadTy).isScalable())
+      return ReferencePayloadKind::Unknown;
     if (PayloadTy->isIntegerTy(8) && !isa<AllocaInst>(Base))
       return ReferencePayloadKind::Unknown;
 
@@ -3148,9 +3458,8 @@ private:
              RejectKind::Immediate);
       return true;
     }
-    StructType *ST = dyn_cast<StructType>(
-        PtrBase->getType()->getNonOpaquePointerElementType());
-    if (!ST)
+    auto *ST = dyn_cast_or_null<StructType>(getAccessType(PtrBase));
+    if (!ST || !ST->isSized())
       return false;
 
     unsigned AllocSize =
