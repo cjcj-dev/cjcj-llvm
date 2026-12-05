@@ -83,7 +83,8 @@ Optional<int> findPointerArgFI(const MachineFrameInfo &MFI, int64_t Offset) {
   return Result;
 }
 
-bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &Data) {
+bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
+                          FuncArgPointers &OutArgPtrs) {
   const Function &F = MF.getFunction();
   const DataLayout &DL = MF.getDataLayout();
   const Triple &TT = MF.getTarget().getTargetTriple();
@@ -126,15 +127,18 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &Data) {
       continue;
     if (Ty->isPointerTy() && Size.getFixedSize() != 8)
       return false;
-    // Ordinary AS1 arguments are GC base objects. A mutator receiver can
-    // instead be derived from a caller's stack (see CJIRVerifier).
+    // Ordinary AS1 base objects are covered by the GC map, except at the
+    // entry stack check. A mutator receiver can be a derived pointer into
+    // the caller's stack (see CJIRVerifier).
     const bool StackArg =
         Ty->isPointerTy() &&
         (!HasGCBaseArgs || Ty != Type::getInt8PtrTy(F.getContext(), 1) ||
          Arg.hasStructRetAttr() ||
          (F.hasFnAttribute("record_mut") && Arg.getArgNo() == ThisIdx));
     if (Arg.hasStructRetAttr() && TT.isAArch64()) {
-      Data.Regs.push_back(TRI->getX8Register());
+      MCPhysReg Reg = TRI->getX8Register();
+      AllArgPtrs.Regs.push_back(Reg);
+      OutArgPtrs.Regs.push_back(Reg);
       continue;
     }
 
@@ -153,8 +157,10 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &Data) {
       if (FPR++ < 8)
         continue;
     } else if (GPR + Slots <= Regs.size()) {
+      if (Ty->isPointerTy())
+        AllArgPtrs.Regs.push_back(Regs[GPR]);
       if (StackArg)
-        Data.Regs.push_back(Regs[GPR]);
+        OutArgPtrs.Regs.push_back(Regs[GPR]);
       GPR += Slots;
       continue;
     } else if (Slots == 2) {
@@ -165,11 +171,14 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &Data) {
     }
 
     StackOffset = alignTo(StackOffset, TT.isX86() ? 8 : Bytes);
-    if (StackArg) {
-      if (auto FI = findPointerArgFI(MF.getFrameInfo(), StackOffset))
-        Data.FIs.push_back(*FI);
-      else
+    if (Ty->isPointerTy()) {
+      if (auto FI = findPointerArgFI(MF.getFrameInfo(), StackOffset)) {
+        AllArgPtrs.FIs.push_back(*FI);
+        if (StackArg)
+          OutArgPtrs.FIs.push_back(*FI);
+      } else if (StackArg) {
         Precise = false;
+      }
     }
     StackOffset += Bytes;
   }
@@ -780,14 +789,19 @@ private:
       if (hasTrackedFI(FI, Tmp))
         Precise = false;
     for (const StackSlotAccess &L : Loads)
-      if (!L.IsDead && Tmp.contains(SPSlotsMap.lookup({L.FI, L.ByteOffset})))
+      if (!L.IsDead && !TRI->isConstantPhysReg(L.Reg) &&
+          Tmp.contains(SPSlotsMap.lookup({L.FI, L.ByteOffset})))
         Produced.insert(L.Reg);
     // A dereference through a tracked register can itself load a pointer.
-    // Folded arithmetic/selects also read their register input.
-    if (ReadsReg)
+    // Folded arithmetic/selects also read their register input and can define
+    // flags implicitly.
+    if (ReadsReg) {
+      const TargetRegisterClass *PointerRC = TRI->getPointerRegClass(MF);
       for (const MachineOperand &Def : MI.defs())
-        if (!Def.isDead())
+        if (!Def.isDead() && !TRI->isConstantPhysReg(Def.getReg()) &&
+            PointerRC->contains(Def.getReg()))
           Produced.insert(Def.getReg());
+    }
   }
 
   void transferStore(MachineInstr &MI, StringRef Op, SetVector<SPType *> &Tmp,
@@ -1516,14 +1530,14 @@ void CJStackPointerInserter::recordArgStackPtrs(
 bool CJStackPointerInserter::rewriteStatepoint(MachineFunction &MF,
                                                MachineInstr &MI,
                                                CJStackLives &StackLives,
-                                               FuncArgPointers &ArgPtrs) {
+                                               FuncArgPointers &AllArgPtrs) {
   SmallSetVector<unsigned, 16> SPRegs;
   SmallSetVector<SlotInfo, 16> SPSlots;
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
 
   StatepointOpers SO(&MI);
   if (SO.isCJStackCheck()) {
-    recordArgStackPtrs(SPRegs, SPSlots, ArgPtrs);
+    recordArgStackPtrs(SPRegs, SPSlots, AllArgPtrs);
     if (SPRegs.empty() && SPSlots.empty()) {
       return false; // not need rewrite
     }
@@ -1634,30 +1648,32 @@ bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
 
   // This variable may not be empty and needs to be cleaned.
   SmallVector<MachineInstr *, 64> RemoveMI;
-  FuncArgPointers ArgPtrs;
-  bool Precise = parseFuncArgPointers(MF, ArgPtrs);
+  FuncArgPointers AllArgPtrs, OutArgPtrs;
+  bool Precise = parseFuncArgPointers(MF, AllArgPtrs, OutArgPtrs);
 
   // Records the stack live variable set of each statepoint.
   StatepointLives LiveData;
-  StackPointerAnalysis SPA(MF, Statepoints, LiveData, ArgPtrs, Precise);
+  StackPointerAnalysis SPA(MF, Statepoints, LiveData, OutArgPtrs, Precise);
   SPA.computeStackPointerMap();
 
   if (!Statepoints.empty()) {
-    StackLives Live(MF, ArgPtrs);
+    StackLives Live(MF, OutArgPtrs);
     Live.computeStackLiveness();
     // The liveness of all the statepoints is computed up front, in a single
     // backwards walk per basic block, so that the rewrites below cannot affect
     // the analysis of the statepoints that are still to be rewritten.
     Live.analyzeAllStatepointLiveness(Statepoints, LiveData, StatepointsPerMBB);
   }
+  const bool HasOutArgPtrs = !OutArgPtrs.Regs.empty() || !OutArgPtrs.FIs.empty();
   bool HasLivePointers = false;
   for (auto *MI : Statepoints) {
-    if (rewriteStatepoint(MF, *MI, LiveData[MI], ArgPtrs)) {
+    StatepointOpers SO(MI);
+    if (rewriteStatepoint(MF, *MI, LiveData[MI], AllArgPtrs)) {
       RemoveMI.push_back(MI);
-      HasLivePointers = true;
+      // A stack check can have entries solely for GC base arguments.
+      HasLivePointers |= !SO.isCJStackCheck() || HasOutArgPtrs;
     } else if (!HasLivePointers) {
       // record_mut base/derived pairs can live solely in the GC map.
-      StatepointOpers SO(MI);
       HasLivePointers = MI->getOperand(SO.getNumGCPtrIdx()).getImm() != 0;
     }
   }
@@ -1672,7 +1688,7 @@ bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
   uint32_t Flags = 0;
   if (Precise && (Statepoints.empty() || EnableStackGrow)) {
     Flags = CJFuncFlagPreciseStackPtrMap;
-    if (HasLivePointers && (!ArgPtrs.Regs.empty() || !ArgPtrs.FIs.empty()))
+    if (HasLivePointers && HasOutArgPtrs)
       Flags |= CJFuncFlagMayHoldStackOutPtr;
   }
   Changed |= Flags != MF.getCJFuncMetaFlags();

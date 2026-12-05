@@ -1,0 +1,74 @@
+# REQUIRES: x86-registered-target, aarch64-registered-target
+# RUN: split-file %s %t
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -cangjie-pipeline -verify-machineinstrs \
+# RUN:   -run-pass=cangjie-stack-pointer-inserter %t/x86.mir -o - | FileCheck %s --check-prefix=X86
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -cangjie-pipeline \
+# RUN:   -start-before=cangjie-stack-pointer-inserter %t/x86.mir -o - | FileCheck %s --check-prefix=FLAGS
+# RUN: llc -mtriple=aarch64-unknown-linux-gnu -cangjie-pipeline -verify-machineinstrs \
+# RUN:   -run-pass=cangjie-stack-pointer-inserter %t/arm.mir -o - | FileCheck %s --check-prefix=ARM
+
+# The folded load produces a pointer in $rbx. Its flags drive a conditional
+# move and branch, and the live integer in $r12 stays out of the map.
+# X86-LABEL: name: live_flags
+# X86: STATEPOINT 0,{{.*}} 2, 1, $rbx, csr_64
+# FLAGS: .org .Lmethod_desc.live_flags+28, 0
+# FLAGS-NEXT: .long 7{{$}}
+
+# A register-indirect load and a stack-slot reload both discard their values
+# through $xzr. Arithmetic that reads $xzr still produces an integer.
+# ARM-LABEL: name: zero_reg_loads
+# ARM: STATEPOINT 0,{{.*}} 2, 1, $x19, csr_aarch64_aapcs
+
+#--- x86.mir
+--- |
+  declare void @callee()
+  define i64 @live_flags(i8* %ptr, i64 %value) gc "cangjie" { ret i64 0 }
+...
+---
+name: live_flags
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $rdi, $rsi
+    $rbx = COPY $rdi
+    $r12 = MOV64ri 1
+    $rbx = ADD64rm $rbx, killed $rdi, 1, $noreg, 0, $noreg, implicit-def $eflags :: (load (s64))
+    $r12 = CMOV64rr $r12, killed $rsi, 4, implicit $eflags
+    JCC_1 %bb.2, 4, implicit killed $eflags
+
+  bb.1:
+    liveins: $rbx, $r12
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64
+    $rax = COPY killed $rbx
+    $rax = ADD64rr $rax, killed $r12, implicit-def dead $eflags
+    RET 0, $rax
+
+  bb.2:
+    $eax = MOV32ri 0
+    RET 0, $eax
+...
+
+#--- arm.mir
+--- |
+  declare void @callee()
+  define i64 @zero_reg_loads(i8* %ptr, i64 %value) gc "cangjie" { ret i64 0 }
+...
+---
+name: zero_reg_loads
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body: |
+  bb.0:
+    liveins: $x0, $x1
+    $x19 = COPY $x0
+    $xzr = LDRXui $x0, 0 :: (load (s64))
+    $x20 = ADDXrr $xzr, $x1
+    STRXui killed $x0, %stack.0, 0 :: (store (s64) into %stack.0)
+    $xzr = LDRXui %stack.0, 0 :: (load (s64) from %stack.0)
+    $x21 = ADDXrr $xzr, killed $x1
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_aapcs
+    $x0 = ADDXrr killed $x19, killed $x20
+    $x0 = ADDXrr killed $x0, killed $x21
+    RET_ReallyLR implicit $x0
+...
