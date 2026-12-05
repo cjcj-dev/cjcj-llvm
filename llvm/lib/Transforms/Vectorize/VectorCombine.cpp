@@ -21,6 +21,7 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -37,6 +38,10 @@
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
+
+namespace llvm {
+extern cl::opt<bool> CJPipeline;
+}
 
 STATISTIC(NumVecLoad, "Number of vector loads formed");
 STATISTIC(NumVecCmp, "Number of vector compares formed");
@@ -208,9 +213,15 @@ bool VectorCombine::vectorizeLoadInsert(Instruction &I) {
     Alignment = commonAlignment(Alignment, Offset.getZExtValue());
   }
 
-  if (I.getFunction()->hasCangjieGC() &&
-      isMemoryContainsGCPtrType(SrcPtr->getType())) {
-    return false;
+  if (CJPipeline || I.getFunction()->hasCangjieGC()) {
+    // The widened load can reach a sibling field of the scalar load.
+    Value *Base = getUnderlyingObject(SrcPtr, /*MaxLookup=*/0);
+    Type *FieldTy = getCJPointeeType(SrcPtr);
+    Type *BaseTy = getCJPointeeType(Base);
+    if (isGCPointerType(SrcPtr->getType()) || isGCPointerType(Base->getType()) ||
+        !FieldTy || !BaseTy || containsGCPtrType(FieldTy) ||
+        containsGCPtrType(BaseTy) || isMemoryContainsGCPtrType(SrcPtr->getType()))
+      return false;
   }
 
   // Original pattern: insertelt undef, load [free casts of] PtrOp, 0

@@ -32,7 +32,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
-#include "llvm/IR/GetElementPtrTypeIterator.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstVisitor.h"
@@ -378,56 +378,6 @@ struct SourcePropagationState {
     return true;
   }
 
-  std::tuple<SmallVector<Value *, 8>, StructType *, uint64_t>
-  getGEPArrayIndicesAndOffset(GetElementPtrInst *GEP) {
-    if (!isa<StructType>(GEP->getSourceElementType()))
-      return {{}, nullptr, 0};
-    uint64_t Offset = 0;
-    Type *OriginTy = GEP->getSourceElementType();
-    Type *LastTy = OriginTy;
-    SmallVector<Value *, 8> ArrayIndices;
-    for (gep_type_iterator GTI = ++gep_type_begin(GEP), GTE = gep_type_end(GEP);
-         GTI != GTE; ++GTI) {
-      Type *Ty = GTI.getIndexedType();
-      if (auto *ATy = dyn_cast<ArrayType>(LastTy)) {
-        Offset = 0;
-        OriginTy = ATy->getArrayElementType();
-        ArrayIndices.push_back(GTI.getOperand());
-      } else if (auto *STy = GTI.getStructTypeOrNull()) {
-        auto *ConstIdx = dyn_cast<ConstantInt>(GTI.getOperand());
-        assert(ConstIdx && "struct indices must be constant");
-        auto *SL = DL.getStructLayout(STy);
-        Offset += SL->getElementOffset(ConstIdx->getZExtValue());
-      }
-      LastTy = Ty;
-    }
-    if (auto *ST = dyn_cast<StructType>(OriginTy))
-      return {ArrayIndices, ST, Offset};
-    return {{}, nullptr, 0};
-  }
-
-  // Check if Base is getelementptr inst, and if it is, save indices and find
-  // true base. If new indices and argument indices are different, it means they
-  // are from two different bases.
-  Value *maybeGEPBaseAndCheckWith(Value *&Base, uint64_t &BaseOff,
-                                  SmallVectorImpl<Value *> &Indices) {
-    if (auto *GEP = dyn_cast<GetElementPtrInst>(Base)) {
-      auto [ArrayIndices, ETy, Offset] = getGEPArrayIndicesAndOffset(GEP);
-      if (!ETy)
-        return nullptr;
-      assert(ArrayIndices.size() != 0 &&
-             "ETy != nullptr and ArrayIndices must not be empty");
-      BaseOff = Offset;
-      Value *Ret = Base;
-      Base = GEP->getPointerOperand()->stripPointerCasts();
-      if (!Indices.empty())
-        return Indices == ArrayIndices ? Ret : nullptr;
-      Indices = ArrayIndices;
-      return Ret;
-    }
-    return Base;
-  }
-
   bool isIntervalsCovered(uint64_t CopySize,
                           SmallVectorImpl<IVInfo> &Intervals) {
     if (Intervals.empty())
@@ -497,7 +447,7 @@ struct SourcePropagationState {
 
     SmallVector<IVInfo, 8> Intervals;
     Value *UnderObj = nullptr;
-    SmallVector<Value *, 8> ArrayIndices;
+    MapVector<Value *, APInt> CommonVariableOffsets;
     // If 2 steps has covered, and 3th step is repeat.
     bool IntervalsValid = false;
     for (; Current && !MSSA.isLiveOnEntryDef(Current) && Limits--;
@@ -525,7 +475,7 @@ struct SourcePropagationState {
              "Only support to deal store or memcpy");
       auto [SrcBPtr, SrcOff] = getBasePtrAndOffset(DL, Src, I);
       auto [DstBPtr, DstOff] = getBasePtrAndOffset(DL, Dst, I);
-      if (!SrcBPtr || !DstBPtr)
+      if (!SrcBPtr || DstBPtr != Loc.Ptr)
         break;
 
       // %0 = gep %base, i64 0, i32 1, i64 %231, i32 0, i32 0
@@ -536,18 +486,30 @@ struct SourcePropagationState {
       // %4 = gep %dest, 8
       // memcpy(%4, %3, 24)
       // Dealing with the situation.
-      GetElementPtrInst *GEP = nullptr;
-      if (auto *R = maybeGEPBaseAndCheckWith(SrcBPtr, SrcOff, ArrayIndices))
-        GEP = dyn_cast<GetElementPtrInst>(R);
-      else
-        break;
+      auto *GEP = dyn_cast<GetElementPtrInst>(SrcBPtr);
+      MapVector<Value *, APInt> VariableOffsets;
+      if (GEP) {
+        // A saved GEP must denote the actual first byte of this transfer.
+        // SrcOff is the offset already stripped outside that GEP.
+        if (SrcOff || !GEP->hasIndices() ||
+            !isa<StructType>(GEP->getSourceElementType()) ||
+            !match(GEP->getOperand(1), PatternMatch::m_Zero()))
+          break;
+        unsigned Width = DL.getIndexSizeInBits(GEP->getPointerAddressSpace());
+        APInt Offset(Width, 0);
+        if (!GEP->collectOffset(DL, Width, VariableOffsets, Offset) ||
+            VariableOffsets.empty() || Offset.getActiveBits() > 64)
+          break;
+        SrcOff = Offset.getZExtValue();
+        SrcBPtr = GEP->getPointerOperand()->stripPointerCasts();
+      }
 
-      // The source values of the loc are from different memory locations. In
-      // this scenario, optimization also cannot be performed. Because the AA
-      // result is MustAlias, DstBasePtr does not need to be verified.
-      if (!UnderObj)
+      // Compare byte displacements, including each variable index's stride.
+      if (!UnderObj) {
         UnderObj = SrcBPtr;
-      if (UnderObj != SrcBPtr)
+        CommonVariableOffsets = VariableOffsets;
+      }
+      if (UnderObj != SrcBPtr || !llvm::equal(CommonVariableOffsets, VariableOffsets))
         break;
 
       Intervals.push_back(

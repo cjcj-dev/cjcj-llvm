@@ -1155,8 +1155,13 @@ bool StructLiveAnalysis::isStackContainGCPtr(Value *V, uint64_t Size) {
   if (!PT)
     return false;
 
-  if (StackContainGCPtrMap.count(V))
-    return StackContainGCPtrMap[V];
+  // Cache only the unknown-extent query. The same field address can also
+  // be used by transfers with different explicit lengths.
+  if (!Size) {
+    auto It = StackContainGCPtrMap.find(V);
+    if (It != StackContainGCPtrMap.end())
+      return It->second;
+  }
 
   bool Ret = false;
   if (isGCPointerType(PT)) {
@@ -1164,13 +1169,7 @@ bool StructLiveAnalysis::isStackContainGCPtr(Value *V, uint64_t Size) {
     if (isFakeContainGCPtrs(V)) {
       Ret = true;
     }
-    StackContainGCPtrMap[V] = Ret;
-    return Ret;
-  }
-  // This is actually a global value.
-  if (isa<Constant>(findMemoryBasePointer(V))) {
-    Ret = false;
-  } else {
+  } else if (!isa<Constant>(findMemoryBasePointer(V))) {
     APInt LayoutOffsets(DL.getIndexSizeInBits(0), 0);
     Value *LayoutBase =
         V->stripAndAccumulateConstantOffsets(DL, LayoutOffsets, false);
@@ -1179,7 +1178,8 @@ bool StructLiveAnalysis::isStackContainGCPtr(Value *V, uint64_t Size) {
     if (auto *LayoutAI = dyn_cast<AllocaInst>(LayoutBase)) {
       if (!isGCPointerType(LayoutAI->getAllocatedType()) &&
           !AllocaData.StructLayoutGCPtrMap.count(LayoutAI)) {
-        StackContainGCPtrMap[V] = false;
+        if (!Size)
+          StackContainGCPtrMap[V] = false;
         return false;
       }
     }
@@ -1189,18 +1189,15 @@ bool StructLiveAnalysis::isStackContainGCPtr(Value *V, uint64_t Size) {
     if (DefPointee && !isGCPointerType(Def->getType()) &&
         containsGCPtrType(DefPointee)) {
       Ret = true;
-    } else if (DefPointee && DefPointee->isStructTy()) {
-      if (containGCPtrByOffset(Def, Size)) {
-        Ret = true;
-      } else {
-        Ret = false;
-      }
+    } else if (Size && DefPointee && DefPointee->isStructTy()) {
+      Ret = containGCPtrByOffset(Def, Size);
     } else if (isBaseContainGCPtr(Def)) {
       Ret = true;
     }
   }
 
-  StackContainGCPtrMap[V] = Ret;
+  if (!Size)
+    StackContainGCPtrMap[V] = Ret;
   return Ret;
 }
 

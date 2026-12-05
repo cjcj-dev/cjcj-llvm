@@ -48,6 +48,7 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -453,9 +454,14 @@ static bool allCallersPassValidPointerForArgument(Argument *Arg,
 static bool findArgParts(Argument *Arg, const DataLayout &DL, AAResults &AAR,
                          unsigned MaxElements, bool IsRecursive,
                          SmallVectorImpl<OffsetAndArgPart> &ArgPartsVec) {
-  if (CJPipeline && (containsGCPtrType(Arg->getType()) ||
-                     isMemoryContainsGCPtrType(Arg->getType()))) {
-    return false;
+  if (CJPipeline) {
+    if (isGCPointerType(Arg->getType()) || isMemoryContainsGCPtrType(Arg->getType()))
+      return false;
+    if (Arg->getType()->isOpaquePointerTy()) {
+      Type *Pointee = getCJPointeeType(Arg);
+      if (!Pointee || containsGCPtrType(Pointee))
+        return false;
+    }
   }
 
   // Quick exit for unused arguments
@@ -501,7 +507,7 @@ static bool findArgParts(Argument *Arg, const DataLayout &DL, AAResults &AAR,
     if (Ptr != Arg)
       return None;
 
-    if (Offset.getSignificantBits() >= 64)
+    if ((CJPipeline && containsGCPtrType(Ty)) || Offset.getSignificantBits() >= 64)
       return false;
 
     TypeSize Size = DL.getTypeStoreSize(Ty);

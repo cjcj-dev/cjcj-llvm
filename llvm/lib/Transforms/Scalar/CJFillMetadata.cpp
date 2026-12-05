@@ -515,12 +515,23 @@ void RefValue::getTypeInfoGVLoad(Value *V) {
     // %ref = load i8 addrspace(1)*, i8 addrspace(1)** %ins, align 8
     if (AI->getAllocatedType() ==
         Type::getInt8PtrTy(AI->getFunction()->getContext(), 1)) {
+      bool SawStore = false;
       for (User *U : AI->users()) {
-        if (StoreInst *SI = dyn_cast<StoreInst>(U)) {
-          getTypeInfoGV(SI->getValueOperand()->stripPointerCasts());
+        if (isa<LoadInst, DbgInfoIntrinsic, PseudoProbeInst>(U))
+          continue;
+        if (auto *I = dyn_cast<Instruction>(U))
+          if (I->isLifetimeStartOrEnd())
+            continue;
+        auto *SI = dyn_cast<StoreInst>(U);
+        if (!SI || SI->getPointerOperand() != AI || SI->getValueOperand() == AI) {
+          TypeVec[nullptr]++;
+          return;
         }
+        SawStore = true;
+        getTypeInfoGV(SI->getValueOperand());
       }
-      return;
+      if (SawStore)
+        return;
     }
   }
   TypeVec[nullptr]++;

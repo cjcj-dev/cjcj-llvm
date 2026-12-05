@@ -2528,17 +2528,6 @@ Value *CJEscapeAnalysis::getBaseValue(Value *CV, int &Offset) {
       // coloured stack address is stored into a heap RawArray (startupcolour
       // sigSlot; same family as tzinit EXIT peel).  Mirror 759e055b in
       // CJRewriteStatepoint::findBaseDefiningValue.
-      if (auto *II = dyn_cast<IntrinsicInst>(CI)) {
-        if (II->getIntrinsicID() == Intrinsic::ptrmask &&
-            isGCPointerType(II->getType())) {
-          Value *Src = II->getArgOperand(0);
-          if (Src && Src->getType()->isPointerTy() &&
-              isGCPointerType(Src->getType())) {
-            V = Src;
-            continue;
-          }
-        }
-      }
       if (auto *ITP = dyn_cast<IntToPtrInst>(CI)) {
         if (isGCPointerType(ITP->getType())) {
           if (auto *BO = dyn_cast<BinaryOperator>(ITP->getOperand(0))) {
@@ -2576,6 +2565,11 @@ Value *CJEscapeAnalysis::getBaseValue(Value *CV, int &Offset) {
       if (isa<IntToPtrInst>(V)) {
         V = CI->getOperand(0);
       }
+    } else if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+      if (II->getIntrinsicID() != Intrinsic::ptrmask ||
+          !isGCPointerType(II->getType()))
+        break;
+      V = II->getArgOperand(0);
     } else if (auto *GEP = dyn_cast<GEPOperator>(V)) {
       const DataLayout &DL = ProcessedFunc->getParent()->getDataLayout();
       APInt GEPOffset(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
