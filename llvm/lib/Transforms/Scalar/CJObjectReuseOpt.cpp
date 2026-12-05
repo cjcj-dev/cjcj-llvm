@@ -236,7 +236,10 @@ void CJObjectReuseOpt::collectNoEscapeValue(
   for (auto &I : instructions(F)) {
     if (auto *CB = dyn_cast<CallBase>(&I)) {
       Function *Callee = CB->getCalledFunction();
-      if (Callee && Callee->getName().contains(CONSTRUCTOR_KEY_WORD)) {
+      // Argument promotion can leave the constructor name on a function
+      // whose receiver and TypeInfo are no longer separate operands.
+      if (Callee && CB->arg_size() >= 2 &&
+          Callee->getName().contains(CONSTRUCTOR_KEY_WORD)) {
         Value *Addr = CB->getArgOperand(0);
         if (!isDefChainConsistOfCastOrPHI(Addr)) {
           continue;

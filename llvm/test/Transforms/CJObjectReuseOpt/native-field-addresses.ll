@@ -81,3 +81,14 @@ entry:
   call void @consume(i8 addrspace(1)* %bv)
   ret void
 }
+
+declare void @"promoted<init>"()
+
+; A constructor name can survive removal of its arguments.
+; CHECK-LABEL: define void @receiverless_constructor_call(
+; CHECK-NEXT: call void @"promoted<init>"()
+; CHECK-NEXT: ret void
+define void @receiverless_constructor_call() {
+  call void @"promoted<init>"()
+  ret void
+}

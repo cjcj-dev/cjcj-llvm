@@ -15,7 +15,7 @@
 ; RUN:   -r %t.thin.bc,CJ_MCC_N2CStub, -r %t.thin.bc,CJ_MCC_OnFinalizerCreated,
 ; RUN: llvm-dis %t.thin.1.4.opt.bc -o - | FileCheck %s --check-prefix=POSTLINK
 
-target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
 declare i8 addrspace(1)* @"rt$CreateError_msg"(i32)
