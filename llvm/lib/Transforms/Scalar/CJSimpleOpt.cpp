@@ -21,6 +21,7 @@
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -448,17 +449,18 @@ struct MutexLockLower {
     IRBuilder<> IRB(BB0);
     // Prepare mutex params.
     Value *MutexPtr = F->getArg(0);
-    Type *MutexType = MutexPtr->getType()->getNonOpaquePointerElementType();
+    // The runtime publishes byte offsets from the object header.
+    Value *Bytes = IRB.CreateBitCast(MutexPtr, IRB.getInt8PtrTy(1));
     Value *MutexCjthreadIdPtr =
-        IRB.CreateBitCast(IRB.CreateGEP(MutexType, MutexPtr,
+        IRB.CreateBitCast(IRB.CreateGEP(IRB.getInt8Ty(), Bytes,
                                       IRB.getInt32(CangjieRuntimeLayout::MutexOwnerOffset)),
                           Type::getInt64PtrTy(F->getContext(), 1));
     Value *MutexOwnCountPtr =
-        IRB.CreateBitCast(IRB.CreateGEP(MutexType, MutexPtr,
+        IRB.CreateBitCast(IRB.CreateGEP(IRB.getInt8Ty(), Bytes,
                                       IRB.getInt32(CangjieRuntimeLayout::MutexCountOffset)),
                           Type::getInt64PtrTy(F->getContext(), 1));
     Value *MutexStatePtr =
-        IRB.CreateBitCast(IRB.CreateGEP(MutexType, MutexPtr,
+        IRB.CreateBitCast(IRB.CreateGEP(IRB.getInt8Ty(), Bytes,
                                       IRB.getInt32(CangjieRuntimeLayout::MutexStateOffset)),
                           Type::getInt64PtrTy(F->getContext(), 1));
     Value *Expected = ConstantInt::get(IRB.getInt64Ty(), 0);
@@ -475,9 +477,7 @@ struct MutexLockLower {
 
     // Build BB1
     IRB.SetInsertPoint(BB1);
-    auto *MutexOwnCount = IRB.CreateLoad(
-        MutexOwnCountPtr->getType()->getNonOpaquePointerElementType(),
-        MutexOwnCountPtr);
+    auto *MutexOwnCount = IRB.CreateLoad(IRB.getInt64Ty(), MutexOwnCountPtr);
     Value *OwnCountInc =
         IRB.CreateAdd(MutexOwnCount, ConstantInt::get(IRB.getInt64Ty(), 1));
     IRB.CreateStore(OwnCountInc, MutexOwnCountPtr);
@@ -564,7 +564,7 @@ struct ICmpOptimization {
 
   bool isLoadFromArray(Value *Ptr, unsigned Times = 3) {
     auto IsArrayType = [](Type *Ty) {
-      auto *ST = dyn_cast<StructType>(Ty);
+      auto *ST = dyn_cast_or_null<StructType>(Ty);
       return ST && ST->hasName() &&
              (ST->getName().isCangjieArrayLayout() ||
               ST->getName().isCangjieArrayRecord());
@@ -576,11 +576,9 @@ struct ICmpOptimization {
              isLoadFromArray(GEP->getPointerOperand(), --Times);
     else if (auto *BC = dyn_cast<BitCastInst>(Ptr)) {
       Value *OP = BC->getOperand(0);
-      return (isa<PointerType>(OP->getType()) &&
-              IsArrayType(OP->getType()->getNonOpaquePointerElementType())) ||
-             isLoadFromArray(OP, --Times);
+      return isLoadFromArray(OP, Times - 1);
     }
-    return false;
+    return IsArrayType(getCJPointeeType(Ptr));
   }
 
   bool isPositiveOrZeroValue(Value *V, SmallSet<Value *, 8> &Set) {
@@ -914,14 +912,8 @@ PreservedAnalyses CJSimpleOpt::run(Function &F,
 }
 
 static GlobalVariable *getUnderlyingGlobalVariable(Value *V) {
-  auto *CE = dyn_cast<ConstantExpr>(V);
-  if (!CE || CE->getOpcode() != Instruction::BitCast)
-    return nullptr;
-  auto *GV = dyn_cast<GlobalVariable>(CE->getOperand(0));
-  if (!GV || !GV->hasName())
-    return nullptr;
-
-  return GV;
+  auto *GV = dyn_cast<GlobalVariable>(V->stripPointerCasts());
+  return GV && GV->hasName() ? GV : nullptr;
 }
 
 //  landing_pad_bb:
@@ -942,7 +934,7 @@ static bool simplifyLandingPad(Function &F) {
     if (!BI || !BI->isConditional())
       continue;
     auto *CB = dyn_cast<CallBase>(BI->getCondition());
-    if (!CB || !CB->getCalledFunction()->hasName() ||
+    if (!CB || !CB->getCalledFunction() ||
         CB->getCalledFunction()->getName() != "CJ_MCC_IsSubType")
       continue;
     auto *TypeInfoGV = getUnderlyingGlobalVariable(CB->getArgOperand(1));

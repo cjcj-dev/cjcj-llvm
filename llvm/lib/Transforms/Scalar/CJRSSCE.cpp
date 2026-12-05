@@ -23,6 +23,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -58,19 +59,6 @@ static cl::opt<bool> EnableCJRSSCE("enable-cj-rssce", cl::Hidden,
                                    cl::init(true));
 
 using Interval = std::pair<uint64_t, uint64_t>;
-
-// Opaque pointers do not carry a pointee type. Recover it only from a
-// definition that records one; an unknown type cannot justify propagation.
-static Type *getKnownPointeeType(Value *V) {
-  if (auto *AI = dyn_cast<AllocaInst>(V))
-    return AI->getAllocatedType();
-  if (auto *GV = dyn_cast<GlobalValue>(V))
-    return GV->getValueType();
-  if (auto *GEP = dyn_cast<GEPOperator>(V))
-    return GEP->getResultElementType();
-  auto *PT = dyn_cast<PointerType>(V->getType());
-  return PT && !PT->isOpaque() ? PT->getNonOpaquePointerElementType() : nullptr;
-}
 
 static std::pair<Value *, uint64_t>
 getBasePtrAndOffset(const DataLayout &DL, Value *V, Instruction *I,
@@ -243,7 +231,7 @@ struct SourcePropagationState {
         LI(LI), DL(DL) {}
 
   void filterCallArgs(CallBase *CB, SetVector<unsigned> &CallIndexs) {
-    for (unsigned I = 0; I < CB->getNumOperands(); ++I) {
+    for (unsigned I = 0; I < CB->arg_size(); ++I) {
       auto *AI = dyn_cast<AllocaInst>(CB->getOperand(I));
       if (AI == nullptr)
         continue;
@@ -320,7 +308,7 @@ struct SourcePropagationState {
           if (CB->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
               CB->getIntrinsicID() == Intrinsic::cj_gcread_static_ref)
             continue;
-          for (unsigned I = 0; I < CB->getNumOperands(); ++I) {
+          for (unsigned I = 0; I < CB->arg_size(); ++I) {
             if (CB->getArgOperand(I) == Val &&
                 (CB->getParamAttr(I, Attribute::StructRet).isValid() ||
                  !CB->getParamAttr(I, Attribute::ReadOnly).isValid()))
@@ -403,7 +391,7 @@ struct SourcePropagationState {
       Type *Ty = GTI.getIndexedType();
       if (auto *ATy = dyn_cast<ArrayType>(LastTy)) {
         Offset = 0;
-        OriginTy = ATy->getElementType();
+        OriginTy = ATy->getArrayElementType();
         ArrayIndices.push_back(GTI.getOperand());
       } else if (auto *STy = GTI.getStructTypeOrNull()) {
         auto *ConstIdx = dyn_cast<ConstantInt>(GTI.getOperand());
@@ -1330,7 +1318,7 @@ struct DestPropagationState {
       if (!(ArgReadOnly || FnReadOnly) || !ArgNoCaptured ||
           !Arg->getType()->isPointerTy())
         continue;
-      Type *Ty = getKnownPointeeType(Arg->stripPointerCasts());
+      Type *Ty = getCJPointeeType(Arg.get());
       if (!Ty || !Ty->isSized())
         continue;
       APInt ArgOff(DL.getIndexSizeInBits(

@@ -15,7 +15,60 @@
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/ADT/Triple.h"
 
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/Operator.h"
+
 using namespace llvm;
+
+static StructType *getNamedLayout(LLVMContext &C, const MDNode *MD) {
+  if (!MD || MD->getNumOperands() != 1)
+    return nullptr;
+  auto *Name = dyn_cast_or_null<MDString>(MD->getOperand(0));
+  return Name ? StructType::getTypeByName(C, Name->getString()) : nullptr;
+}
+
+Type *llvm::getCJPointeeType(const Value *V, const CallBase *Site) {
+  if (!V || !V->getType()->isPointerTy())
+    return nullptr;
+  LLVMContext &C = V->getContext();
+  if (Site)
+    if (auto *Ty = getNamedLayout(C, Site->getMetadata(LLVMContext::MD_cj_agg)))
+      return Ty;
+
+  // stripPointerCasts also strips zero-index GEPs. Even the first field
+  // of a struct can have a different type from the enclosing allocation.
+  while (isa<BitCastOperator, AddrSpaceCastOperator>(V)) {
+    V = cast<Operator>(V)->getOperand(0);
+    if (!V->getType()->isPointerTy())
+      return nullptr;
+  }
+  if (auto *AI = dyn_cast<AllocaInst>(V))
+    return AI->getAllocatedType();
+  if (auto *GV = dyn_cast<GlobalValue>(V))
+    return GV->getValueType();
+  if (auto *GEP = dyn_cast<GEPOperator>(V))
+    return GEP->getResultElementType();
+  if (auto *Arg = dyn_cast<Argument>(V)) {
+    if (auto *Ty = Arg->getParamStructRetType())
+      return Ty;
+    if (auto *Ty = Arg->getParamByValType())
+      return Ty;
+  }
+  if (auto *CB = dyn_cast<CallBase>(V)) {
+    if (auto *Ty = getNamedLayout(C, CB->getMetadata("gc_type")))
+      return Ty;
+    if (CB->getIntrinsicID() == Intrinsic::cj_malloc_object ||
+        CB->getIntrinsicID() == Intrinsic::cj_malloc_array) {
+      auto *TI = dyn_cast<GlobalVariable>(
+          CB->getArgOperand(0)->stripPointerCasts());
+      if (TI)
+        if (auto *Ty = getNamedLayout(C, TI->getMetadata("RelatedType")))
+          return Ty;
+    }
+  }
+  return getCJTypedPointeeType(cast<PointerType>(V->getType()));
+}
 
 TypeGCInfo &CJStructTypeGCInfo::getOrInsertTypeGCInfo(StructType *ST,
                                                       bool IsArrayType) {
@@ -36,7 +89,7 @@ TypeGCInfo &CJStructTypeGCInfo::insertArrayTypeGCInfo(StructType *ST) {
   auto *AT = dyn_cast<ArrayType>(ST->getElementType(1));
   assert(AT != nullptr && "ArrayLayout[1] should be ArrayType");
 
-  auto ElemType = AT->getElementType();
+  auto ElemType = AT->getArrayElementType();
   // set size to element's size
   Type2GCInfo[ST].ObjSize =
       static_cast<uint32_t>(DL.getTypeAllocSize(ElemType).getFixedSize());

@@ -40,16 +40,14 @@ StructType *llvm::getTypeLayoutType(GlobalVariable *GV) {
 
 std::string llvm::getPrimitiveTypeName(Type *Ty) {
   if (auto PT = dyn_cast<PointerType>(Ty)) {
-    if (PT->getElementType()->isIntegerTy(8)) {
-      if (PT->getAddressSpace() == 1) {
-        return "array_ref";
-      } else {
-        return "array_cptr";
-      }
-    }
-    if (PT->getElementType()->isFunctionTy()) {
+    // The TBAA caller supplies only the element type. Native object and
+    // function addresses have the same representation in opaque IR and
+    // must share an alias class when no enclosing layout is available.
+    Type *Element = getCJTypedPointeeType(PT);
+    if (!Element || Element->isIntegerTy(8))
+      return PT->getAddressSpace() == 1 ? "array_ref" : "array_cptr";
+    if (Element->isFunctionTy())
       return "array_cfunc";
-    }
   }
   if (Ty->isIntegerTy()) {
     switch (Ty->getIntegerBitWidth()) {
@@ -314,8 +312,7 @@ unsigned TypeInfo::getAlign() {
 }
 
 Constant *TypeInfo::getOffsets() {
-  auto C = cast<ConstantExpr>(get(CIT_OFFSETS))->getOperand(0);
-  auto GV = cast<GlobalVariable>(C);
+  auto *GV = cast<GlobalVariable>(get(CIT_OFFSETS)->stripPointerCasts());
   assert(GV->hasInitializer() && "Field GV has no Initializer!");
   return GV->getInitializer();
 }
@@ -331,8 +328,7 @@ unsigned TypeInfo::getOffset(unsigned Idx) {
 }
 
 Constant *TypeInfo::getFields() {
-  auto C = cast<ConstantExpr>(get(CIT_FIELD))->getOperand(0);
-  auto GV = cast<GlobalVariable>(C);
+  auto *GV = cast<GlobalVariable>(get(CIT_FIELD)->stripPointerCasts());
   assert(GV->hasInitializer() && "Field GV has no Initializer!");
   return GV->getInitializer();
 }
@@ -348,8 +344,7 @@ GlobalVariable *TypeInfo::getField(unsigned Idx) {
 }
 
 Constant *TypeInfo::getTypeArgs() {
-  auto C = cast<ConstantExpr>(get(CIT_TYPE_ARG))->getOperand(0);
-  auto GV = cast<GlobalVariable>(C);
+  auto *GV = cast<GlobalVariable>(get(CIT_TYPE_ARG)->stripPointerCasts());
   assert(GV->hasInitializer() && "TypeArg GV has no Initializer!");
   return cast<Constant>(GV->getInitializer());
 }
@@ -388,7 +383,7 @@ Type *TypeInfo::getArrayElementType() {
   assert(ST->getNumElements() == 2 && "ArrayLayout's elemNums should be 2");
   auto *AT = dyn_cast<ArrayType>(ST->getElementType(1));
   assert(AT != nullptr && "ArrayLayout[1] should be ArrayType");
-  return AT->getElementType();
+  return AT->getArrayElementType();
 }
 
 bool TypeInfo::hasRefField() { return getTypeFlag() & TF_HAS_REF_FIELD; }
@@ -421,24 +416,17 @@ ExtensionDefData::ExtensionDefData(GlobalVariable *GV) {
   Flag = cast<ConstantInt>(Data->getOperand(ET_FLAG))->getZExtValue();
   FuncTableSize =
       cast<ConstantInt>(Data->getOperand(ET_FUNC_TABLE_SIZE))->getSExtValue();
-  auto CE = dyn_cast<ConstantExpr>(Data->getOperand(ET_TARGET_TYPE));
-  TargetType = dyn_cast<GlobalVariable>(CE->getOperand(0));
-  CE = dyn_cast<ConstantExpr>(Data->getOperand(ET_INTERFACE_FN));
-  if (IsInterfaceTypeInfo == 0) {
-    InterfaceFn = dyn_cast<Function>(CE->getOperand(0));
-  } else {
-    InterfaceTypeInfo = dyn_cast<GlobalVariable>(CE->getOperand(0));
-  }
-  auto Field = cast<Constant>(Data->getOperand(ET_WHERE_COND_FN));
-  if (!Field->isNullValue()) {
-    CE = dyn_cast<ConstantExpr>(Field);
-    WhereCondFn = dyn_cast<Function>(CE->getOperand(0));
-  }
-  Field = cast<Constant>(Data->getOperand(ET_FUNC_TABLE));
-  if (!Field->isNullValue()) {
-    CE = dyn_cast<ConstantExpr>(Field);
-    FuncTable = dyn_cast<GlobalVariable>(CE->getOperand(0));
-  }
+  TargetType = dyn_cast<GlobalVariable>(
+      Data->getOperand(ET_TARGET_TYPE)->stripPointerCasts());
+  Value *Interface = Data->getOperand(ET_INTERFACE_FN)->stripPointerCasts();
+  if (IsInterfaceTypeInfo)
+    InterfaceTypeInfo = dyn_cast<GlobalVariable>(Interface);
+  else
+    InterfaceFn = dyn_cast<Function>(Interface);
+  WhereCondFn = dyn_cast<Function>(
+      Data->getOperand(ET_WHERE_COND_FN)->stripPointerCasts());
+  FuncTable = dyn_cast<GlobalVariable>(
+      Data->getOperand(ET_FUNC_TABLE)->stripPointerCasts());
 }
 
 Function *ExtensionDefData::getFuncByIndex(unsigned Idx) {
@@ -1536,8 +1524,8 @@ static Value *analysisGVType(Value *V) {
 
   unsigned ID = CI->getIntrinsicID();
   if (ID == Intrinsic::cj_malloc_object) {
-    if (auto CE = dyn_cast<ConstantExpr>(CI->getOperand(0)))
-      return CE->getOperand(0);
+    return dyn_cast<GlobalVariable>(
+        CI->getArgOperand(0)->stripPointerCasts());
   }
   return nullptr;
 }
@@ -1545,8 +1533,8 @@ static Value *analysisGVType(Value *V) {
 static bool setDefiniteTypeGV(GlobalVariable *GV) {
   // first support only gcptr.
   auto *I8PtrTy = Type::getInt8Ty(GV->getContext())->getPointerTo(1);
-  auto *I8PtrPtrTy = I8PtrTy->getPointerTo();
-  if (GV->getType() != I8PtrPtrTy || !GV->hasInternalLinkage()) {
+  if (GV->getAddressSpace() != 0 || GV->getValueType() != I8PtrTy ||
+      !GV->hasInternalLinkage()) {
     return false;
   }
   SmallSet<Value *, 8> TypeVec;
@@ -1685,20 +1673,16 @@ bool rewriteReflectionOperand(GlobalVariable &GV, unsigned FlagIdx,
   Ops[FlagIdx] = ConstantInt::get(Flag->getType(), NewFlag);
 
   auto *ReflectOp = Init->getOperand(ReflectionIdx);
-  auto *CE = dyn_cast<ConstantExpr>(ReflectOp);
-  if (CE && CE->getOpcode() == Instruction::BitCast) {
+  if (auto *ReflectGV =
+          dyn_cast<GlobalVariable>(ReflectOp->stripPointerCasts())) {
     bool IsEnum = false;
     unsigned TypeIdx = FlagIdx == CIT_FLAG ? CIT_TYPE : TT_TYPE;
     if (auto *TypeCI = dyn_cast<ConstantInt>(Init->getOperand(TypeIdx))) {
       int64_t Kind = TypeCI->getSExtValue();
       IsEnum = (Kind == TK_ENUM || Kind == TK_TEMP_ENUM);
     }
-
-    if (auto *ReflectGV = dyn_cast<GlobalVariable>(CE->getOperand(0))) {
-      if (auto *DebugGV = downgradeReflectGlobal(*ReflectGV, IsEnum)) {
-        Ops[ReflectionIdx] = ConstantExpr::getBitCast(DebugGV, CE->getType());
-      }
-    }
+    if (auto *DebugGV = downgradeReflectGlobal(*ReflectGV, IsEnum))
+      Ops[ReflectionIdx] = ConstantExpr::getPointerCast(DebugGV, ReflectOp->getType());
   }
 
   GV.setInitializer(ConstantStruct::get(Init->getType(), Ops));

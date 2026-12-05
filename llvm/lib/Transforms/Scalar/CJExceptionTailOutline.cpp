@@ -38,6 +38,7 @@
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -167,13 +168,15 @@ private:
   // Keep the canonical typed constructor shapes. When the IR uses opaque
   // pointers, the helper can forward the address-space-zero operands using
   // the original constructor's exact function type.
-  bool isConstructorPointer(Type *Ty, StringRef PointeeName) const {
-    auto *PtrTy = dyn_cast<PointerType>(Ty);
+  bool isConstructorPointer(Value *V, StringRef PointeeName) const {
+    auto *PtrTy = dyn_cast<PointerType>(V->getType());
     if (!PtrTy || PtrTy->getAddressSpace() != 0)
       return false;
-    if (PtrTy->isOpaque())
-      return true;
     auto *StructTy = StructType::getTypeByName(C, PointeeName);
+    if (PtrTy->isOpaque()) {
+      Type *Known = getCJPointeeType(V);
+      return !Known || Known == StructTy;
+    }
     return StructTy && PtrTy->isOpaqueOrPointeeTypeMatches(StructTy);
   }
 
@@ -590,8 +593,8 @@ private:
     Value *TypeInfo = CtorCall->getArgOperand(Arity - 1);
     Value *Msg = Arity == 3 ? CtorCall->getArgOperand(1) : nullptr;
     if (CtorCall->getFunctionType()->getParamType(0) != RefTy ||
-        !isConstructorPointer(TypeInfo->getType(), "TypeInfo") ||
-        (Msg && !isConstructorPointer(Msg->getType(), "record.std.core:String")))
+        !isConstructorPointer(TypeInfo, "TypeInfo") ||
+        (Msg && !isConstructorPointer(Msg, "record.std.core:String")))
       return false;
 
     SmallVector<Value *, 5> HelperArgs{

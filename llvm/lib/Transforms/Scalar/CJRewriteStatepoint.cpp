@@ -27,6 +27,7 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -464,22 +465,13 @@ static Value *findBaseDefiningValue(Value *I, DefiningValueMapTy &Cache,
     return findBaseDefiningValueOfVector(I, Cache, KnownBases);
 
   if (auto *Arg = dyn_cast<Argument>(I)) {
-    if (!Arg->getType()->isOpaquePointerTy()) {
-      // The backend determines whether there is a baseptr based on the frontend
-      // `mut` attribute. In this case, addrspace(1)* may be a derived pointer
-      // and does not have the typeinfio* header, and base pointer is required
-      // for runtime GC parsing. The base is next to the current variable.
-      // The non-mut addrspace(1)* parameter is considered as a pointer with
-      // the typeinfo* header and can be directly recorded in stackmap.
-      assert(isGCPointerType(Arg->getType()) &&
-             "Derived Pointer should be gc-pointer type.");
-      if (isMutThisArg(Arg)) {
-        Function *F = Arg->getParent();
-        Value *ArgBase = F->getArg(Arg->getArgNo() + 1);
-        Cache[I] = ArgBase;
-        setKnownBase(ArgBase, /* IsKnownBase */ true, KnownBases);
-        return ArgBase;
-      }
+    // A record_mut receiver can be derived. Its companion argument carries
+    // the GC base in both pointer modes.
+    if (isGCPointerType(Arg->getType()) && isMutThisArg(Arg)) {
+      Value *ArgBase = Arg->getParent()->getArg(Arg->getArgNo() + 1);
+      Cache[I] = ArgBase;
+      setKnownBase(ArgBase, /* IsKnownBase */ true, KnownBases);
+      return ArgBase;
     }
 
     // An incoming argument to the function is a base pointer
@@ -1692,6 +1684,11 @@ makeStatepointExplicitImpl(CallBase *Call, /* to replace */
   }
   assert(Token && "Should be set in one of the above branches!");
 
+  if (!Call->getCalledFunction() &&
+      Call->getCalledOperand()->getType()->isOpaquePointerTy())
+    Token->addParamAttr(GCStatepointInst::CalledFunctionPos,
+                        Attribute::get(Call->getContext(), Attribute::ElementType,
+                                       Call->getFunctionType()));
   Token->setName("token");
   if (!Call->getType()->isVoidTy() && !Call->use_empty()) {
     StringRef Name = Call->hasName() ? Call->getName() : "";
@@ -2052,7 +2049,7 @@ static unsigned computeArrayTypeOffsets(ArrayType *AT,
                                         uint64_t BaseOff) {
   unsigned GCFieldNum = 0;
   uint64_t Size = AT->getNumElements();
-  Type *ElementType = AT->getElementType();
+  Type *ElementType = AT->getArrayElementType();
   uint64_t ElementSize = DL.getTypeAllocSize(ElementType).getFixedSize();
   if (isGCPointerType(ElementType)) {
     for (unsigned Index = 0; Index < Size; Index++) {
@@ -2855,10 +2852,12 @@ static bool insertParsePoints(Function &F, DominatorTree &DT,
 
 #ifndef NDEBUG
   // Validation check
-  for (auto *Ptr : Live)
+  for (auto *Ptr : Live) {
+    Type *Pointee = getCJPointeeType(Ptr);
     assert((isHandledGCPointerType(Ptr->getType()) ||
-            isMemoryContainsGCPtrType(Ptr->getType())) &&
+            (Pointee && containsGCPtrType(Pointee))) &&
            "must be a gc pointer type");
+  }
 #endif
 
   relocationViaAlloca(F, DT, Live, Records);
@@ -2994,8 +2993,7 @@ static bool shouldRewriteStatepointsIn(Function &F) { return F.hasCangjieGC(); }
 static bool isRegisteredSRetCallArgument(Value *Ptr, Type *SRetTy,
                                          const DataLayout &DL) {
   auto *PtrTy = dyn_cast<PointerType>(Ptr->getType());
-  if (!PtrTy || PtrTy->getAddressSpace() != 0 || PtrTy->isOpaque() ||
-      !SRetTy ||
+  if (!PtrTy || PtrTy->getAddressSpace() != 0 || !SRetTy ||
       (!isa<StructType>(SRetTy) && !isGCPointerType(SRetTy)))
     return false;
 
@@ -3021,8 +3019,7 @@ static bool isRegisteredSRetCallArgument(Value *Ptr, Type *SRetTy,
 
   auto *ArgPtrTy = dyn_cast<PointerType>(Arg->getType());
   return ArgPtrTy && ArgPtrTy->getAddressSpace() == 0 &&
-         !ArgPtrTy->isOpaque() &&
-         ArgPtrTy->getNonOpaquePointerElementType() == SRetTy;
+         getCJPointeeType(Arg) == SRetTy;
 }
 
 static bool calleeHasNoAliasSRet(const CallBase &Call, unsigned ArgNo) {

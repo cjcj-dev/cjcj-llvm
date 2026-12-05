@@ -17,6 +17,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/Constants.h"
@@ -85,25 +86,29 @@ public:
 
   ~SplitBarrier() = default;
 
-  std::pair<uint64_t, Type *> getValueOffsetAndType(Value *Ptr) {
-    APInt Offset(DL.getIndexSizeInBits(0), 0);
-    Value *PtrBase = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
-    return {Offset.getZExtValue(), PtrBase->getType()};
-  }
-
   std::pair<uint64_t, uint64_t>
   findReferencePositions(Value *Ptr, SmallVector<uint64_t, 8> &AllRefPos) {
-    auto [Offset, Ty] = getValueOffsetAndType(Ptr);
-    uint64_t BeginPos = Offset;
-    uint64_t EndPos = BeginPos + Size;
-    if (isGCPointerType(Ty)) {
+    APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
+    if (isGCPointerType(Base->getType()))
       report_fatal_error("The dst of read struct is gc pointer!");
-      return {0, 0};
-    }
-    StructType *ST = dyn_cast<StructType>(Ty->getNonOpaquePointerElementType());
-    if (!ST)
-      return {0, 0};
 
+    // AggType describes the copied payload at Ptr. Offsets accumulated from
+    // Base apply only when traversing the enclosing allocation's layout.
+    uint64_t BeginPos = 0;
+    auto *ST = dyn_cast_or_null<StructType>(getCJPointeeType(Ptr, Barrier));
+    if (!ST || !ST->isSized() || DL.getTypeAllocSize(ST) != Size) {
+      if (Barrier->getMetadata(LLVMContext::MD_cj_agg))
+        return {0, 0};
+      ST = dyn_cast_or_null<StructType>(getCJPointeeType(Base));
+      if (!ST || !ST->isSized())
+        return {0, 0};
+      uint64_t LayoutSize = DL.getTypeAllocSize(ST).getFixedSize();
+      BeginPos = Offset.getZExtValue();
+      if (BeginPos > LayoutSize || Size > LayoutSize - BeginPos)
+        return {0, 0};
+    }
+    uint64_t EndPos = BeginPos + Size;
     findReferencePositionInStruct(ST, BeginPos, EndPos, 0, AllRefPos);
     return {BeginPos, EndPos};
   }
@@ -243,7 +248,7 @@ public:
                                     uint64_t EndPos, uint64_t CurPos,
                                     SmallVector<uint64_t, 8> &AllRefPos) {
     uint64_t EleNum = AT->getNumElements();
-    Type *EleType = AT->getElementType();
+    Type *EleType = AT->getArrayElementType();
     uint64_t EleSize = DL.getTypeAllocSize(EleType).getFixedSize();
     for (uint64_t Idx = 0; Idx < EleNum; Idx++) {
       uint64_t Offset = CurPos + Idx * EleSize;
@@ -279,8 +284,9 @@ public:
     }
     CallInst *CI =
         IRB.CreateMemCpy(DstPtr, Align(8), SrcPtr, Align(8), MemcpySize);
-    prepareCJTBAA(CI->getModule()->getDataLayout(), CI, CI->getArgOperand(0),
-                  nullptr, true);
+    // The optional TBAA builder still requires typed pointer views.
+    if (!DstPtr->getType()->isOpaquePointerTy())
+      prepareCJTBAA(DL, CI, CI->getArgOperand(0), nullptr, true);
     CI->setDebugLoc(Barrier->getDebugLoc());
   }
 
@@ -340,14 +346,16 @@ public:
       ReadRef->setMetadata(LLVMContext::MD_untrusted_ref,
                            MDNode::get(ReadRef->getContext(), {}));
     }
-    updateTBAA(DL, ReadRef);
+    if (!SrcPtr->getType()->isOpaquePointerTy())
+      updateTBAA(DL, ReadRef);
 
     ReadRef->setDebugLoc(Barrier->getDebugLoc());
     Value *DstCast = IRB.CreateBitCast(DstPtr, Int8AS1Ty->getPointerTo(0));
     StoreInst *SI = IRB.CreateStore(ReadRef, DstCast);
     SI->setDebugLoc(Barrier->getDebugLoc());
     // Since we know the type of Dst, this doesn't fail.
-    prepareCJTBAA(DL, SI, DstCast, Int8AS1Ty);
+    if (!DstPtr->getType()->isOpaquePointerTy())
+      prepareCJTBAA(DL, SI, DstCast, Int8AS1Ty);
   }
 
   void createWriteRefByOffset(uint64_t RefPos) {
@@ -355,10 +363,11 @@ public:
     // Create load
     Type *Int8AS1Ty = IRB.getInt8PtrTy(1);
     Value *SrcCast = IRB.CreateBitCast(SrcPtr, Int8AS1Ty->getPointerTo());
-    LoadInst *LI = LI = IRB.CreateLoad(Int8AS1Ty, SrcCast);
+    LoadInst *LI = IRB.CreateLoad(Int8AS1Ty, SrcCast);
     LI->setDebugLoc(Barrier->getDebugLoc());
     // Since we know the type of Src, this doesn't fail.
-    prepareCJTBAA(DL, LI, SrcCast, Int8AS1Ty);
+    if (!SrcPtr->getType()->isOpaquePointerTy())
+      prepareCJTBAA(DL, LI, SrcCast, Int8AS1Ty);
 
     // Create gcwrite.ref
     Value *DstCast = nullptr;
@@ -381,7 +390,8 @@ public:
       WriteRef = IRB.CreateCall(Callee, {LI, DstCast});
     }
     WriteRef->setDebugLoc(Barrier->getDebugLoc());
-    updateTBAA(DL, WriteRef);
+    if (!DstPtr->getType()->isOpaquePointerTy())
+      updateTBAA(DL, WriteRef);
   }
 
 private:

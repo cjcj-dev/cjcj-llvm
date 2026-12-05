@@ -611,8 +611,7 @@ void CangjieDCE::markFuncTableEntry(Function *Caller, const VFEPattern &P,
 std::tuple<GlobalVariable *, GlobalVariable *, GlobalVariable *>
 CangjieDCE::scanVTable(GlobalVariable &GV) {
   assert(GV.hasInitializer());
-  assert(GV.getType()->getNonOpaquePointerElementType()->getStructName() ==
-         "ExtensionDef");
+  assert(GV.getValueType()->getStructName() == "ExtensionDef");
   Constant *C = GV.getInitializer();
   GlobalVariable *FT = dyn_cast<GlobalVariable>(
       C->getOperand(ExtensionDefFieldType::ET_FUNC_TABLE)->stripPointerCasts());
@@ -823,7 +822,7 @@ void CangjieDCE::updateNonExternalExtensionDefs(Module &M) {
     unsigned NumElements = C->getNumOperands();
     std::vector<Constant *> NewElements(
         NumElements,
-        ConstantPointerNull::get(cast<PointerType>(ATy->getElementType())));
+        ConstantPointerNull::get(cast<PointerType>(ATy->getArrayElementType())));
     unsigned NextLiveIndex = 0, NextDeadIndex = NumElements - 1;
     DenseMap<unsigned, unsigned> DeadGVIndex;
     for (unsigned I = 0; I < NumElements; ++I) {
@@ -986,7 +985,7 @@ void CangjieDCE::shrinkNonExternalExtensionDefs(Module &M) {
 
     auto *C = GV->getInitializer();
     ArrayType *OldAT = cast<ArrayType>(GV->getValueType());
-    Type *ATy = OldAT->getElementType();
+    Type *ATy = OldAT->getArrayElementType();
     std::vector<Constant *> LiveGVs;
     for (unsigned I = 0, E = C->getNumOperands(); I != E; ++I) {
       if (isa<ConstantPointerNull>(C->getOperand(I)))
@@ -1061,8 +1060,7 @@ void CangjieDCE::rewriteExtensions(Module &M) {
     // Replace GV
     if (GV->getNumUses() != 1) // 1: llvm.used
       report_fatal_error("User number should be one");
-    auto *Expr = dyn_cast<ConstantExpr>(GV->use_begin()->getUser());
-    Expr->handleOperandChange(GV, NewGV);
+    GV->replaceAllUsesWith(ConstantExpr::getPointerCast(NewGV, GV->getType()));
     GV->eraseFromParent();
   }
 }

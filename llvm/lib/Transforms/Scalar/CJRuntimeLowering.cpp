@@ -270,16 +270,8 @@ struct LowerGetFieldOffset {
     if (!CI || CI->arg_size() != 3) // 3: llvm.cj.get.type.info arg num
       return false;
 
-    auto CE = dyn_cast<ConstantExpr>(CI->getArgOperand(0));
-    if (!CE)
-      return false;
-
-    auto *TT = dyn_cast<GlobalVariable>(CE->getOperand(0));
-    if (TT->getName().equals("VArray.tt") ||
-        TT->getName().equals("RawArray.tt"))
-      return true;
-
-    return false;
+    auto *TT = dyn_cast<GlobalVariable>(CI->getArgOperand(0)->stripPointerCasts());
+    return TT && (TT->getName() == "VArray.tt" || TT->getName() == "RawArray.tt");
   }
 
   void replaceInstWith(Instruction *Old, Value *New) {
@@ -360,17 +352,20 @@ public:
       CI->setArgOperand(1, V);
     };
     auto GetTISizePointer = [this](Value *TI, IRBuilder<> &IRB) -> Value * {
-      Type *Ty = TI->getType()->getNonOpaquePointerElementType();
-      if (isa<GlobalVariable>(TI) || isa<StructType>(Ty))
-        return IRB.CreateInBoundsGEP(Ty, TI,
-                                     {IRB.getInt32(0), IRB.getInt32(CIT_SIZE)});
-      auto *ST = StructType::getTypeByName(M.getContext(), "TypeInfo");
+      auto *ST = StructType::getTypeByName(C, "TypeInfo");
+      auto *GV = dyn_cast<GlobalVariable>(TI);
+      auto *Layout = GV ? dyn_cast<StructType>(GV->getValueType()) : ST;
+      auto *PT = cast<PointerType>(TI->getType());
+      if (Layout && PT->isOpaqueOrPointeeTypeMatches(Layout))
+        return IRB.CreateStructGEP(Layout, TI, CIT_SIZE);
       if (!ST)
-        report_fatal_error("error");
+        report_fatal_error("Missing TypeInfo layout");
       auto *SL = M.getDataLayout().getStructLayout(ST);
-      auto *GEP =
-          IRB.CreateGEP(Ty, TI, {IRB.getInt32(SL->getElementOffset(CIT_SIZE))});
-      return IRB.CreateBitCast(GEP, IRB.getInt32Ty()->getPointerTo());
+      unsigned AS = PT->getAddressSpace();
+      auto *Bytes = IRB.CreateBitCast(TI, IRB.getInt8PtrTy(AS));
+      auto *GEP = IRB.CreateGEP(IRB.getInt8Ty(), Bytes,
+                                IRB.getInt32(SL->getElementOffset(CIT_SIZE)));
+      return IRB.CreateBitCast(GEP, IRB.getInt32Ty()->getPointerTo(AS));
     };
 
     auto *TI = CI->getArgOperand(0)->stripPointerCasts();
@@ -386,8 +381,6 @@ public:
     }
     IRBuilder<> IRB(CI);
     auto *Ptr = GetTISizePointer(TI, IRB);
-    assert(Ptr->getType()->getNonOpaquePointerElementType() ==
-           IRB.getInt32Ty());
     auto *LI = dyn_cast<Instruction>(IRB.CreateLoad(IRB.getInt32Ty(), Ptr));
     LI->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(LI->getContext(), {}));
     LI->setDebugLoc(CI->getDebugLoc());
@@ -489,10 +482,8 @@ public:
     }
     StructType *ST = StructType::getTypeByName(C, "TypeInfo");
     assert(ST && "TypeInfo type doesn't exist!");
-    Value *TypePtr = Arg;
-    if (Arg->getType()->getNonOpaquePointerElementType() != ST) {
-      TypePtr = IRB.CreateBitCast(Arg, ST->getPointerTo());
-    }
+    Value *TypePtr = IRB.CreateBitCast(
+        Arg, ST->getPointerTo(Arg->getType()->getPointerAddressSpace()));
     SmallVector<Value *> Idxs;
     Idxs.push_back(IRB.getInt32(0));
     Idxs.push_back(IRB.getInt32(CIT_TYPE));
@@ -649,14 +640,10 @@ public:
     Value *Arg1 = CI->getArgOperand(1)->stripPointerCasts();
     StructType *ST = StructType::getTypeByName(C, "TypeInfo");
     assert(ST && "TypeInfo type doesn't exist!");
-    Value *TypePtr0 = Arg0;
-    if (Arg0->getType()->getNonOpaquePointerElementType() != ST) {
-      TypePtr0 = IRB.CreateBitCast(Arg0, ST->getPointerTo());
-    }
-    Value *TypePtr1 = Arg1;
-    if (Arg1->getType()->getNonOpaquePointerElementType() != ST) {
-      TypePtr1 = IRB.CreateBitCast(Arg1, ST->getPointerTo());
-    }
+    Value *TypePtr0 = IRB.CreateBitCast(
+        Arg0, ST->getPointerTo(Arg0->getType()->getPointerAddressSpace()));
+    Value *TypePtr1 = IRB.CreateBitCast(
+        Arg1, ST->getPointerTo(Arg1->getType()->getPointerAddressSpace()));
     SmallVector<Value *> Idxs;
     Idxs.push_back(IRB.getInt32(0));
     Idxs.push_back(IRB.getInt32(CIT_UUID));
@@ -715,47 +702,35 @@ public:
     auto *ST = StructType::getTypeByName(CB->getContext(), "TypeInfo");
     auto *SL = CB->getModule()->getDataLayout().getStructLayout(ST);
     auto VOffset = SL->getElementOffset(CIT_VTABLE);
-    auto *GEP0 =
-        IRB.CreateGEP(TI->getType()->getNonOpaquePointerElementType(), TI,
-                      {ConstantInt::get(IRB.getInt32Ty(), VOffset)});
-    auto *BS0 = IRB.CreateBitCast(
-        GEP0, IRB.getInt8PtrTy()->getPointerTo()->getPointerTo());
-    auto *LI0 =
-        IRB.CreateLoad(BS0->getType()->getNonOpaquePointerElementType(), BS0);
+    auto *Int8PtrTy = IRB.getInt8PtrTy();
+    auto *TableTy = Int8PtrTy->getPointerTo();
+    auto *GEP0 = IRB.CreateGEP(IRB.getInt8Ty(), TI, IRB.getInt32(VOffset));
+    auto *BS0 = IRB.CreateBitCast(GEP0, TableTy->getPointerTo());
+    auto *LI0 = IRB.CreateLoad(TableTy, BS0);
     LI0->setMetadata(LLVMContext::MD_virtual_call,
                      MDNode::get(CB->getContext(), {}));
     LI0->setMetadata(LLVMContext::MD_invariant_load,
                      MDNode::get(CB->getContext(), {}));
-    auto *GEP1 = IRB.CreateGEP(LI0->getType()->getNonOpaquePointerElementType(),
-                               LI0, {CB->getArgOperand(1)});
-    auto *LI1 =
-        IRB.CreateLoad(GEP1->getType()->getNonOpaquePointerElementType(), GEP1);
+    auto *GEP1 = IRB.CreateGEP(Int8PtrTy, LI0, CB->getArgOperand(1));
+    auto *LI1 = IRB.CreateLoad(Int8PtrTy, GEP1);
     LI1->setMetadata(LLVMContext::MD_invariant_load,
                      MDNode::get(CB->getContext(), {}));
 
-    auto *Int8PtrTy = Type::getInt8PtrTy(C);
     auto *Callee = getOrInsertRuntimeFunc(CB, true, false,
       // CJ_MCC_UpdateVMT: void(*)(i8*, i8*, i8*)
       FunctionType::get(Type::getVoidTy(C), {Int8PtrTy, Int8PtrTy, Int8PtrTy}, false));
     IRB.CreateCall(Callee, {CB->getArgOperand(0), CB->getArgOperand(3), LI1});
 
-    auto *BS1 = IRB.CreateBitCast(
-        LI1, StructType::getTypeByName(CB->getContext(), "ExtensionDef")
-                 ->getPointerTo());
-    auto *GEP2 =
-        IRB.CreateGEP(BS1->getType()->getNonOpaquePointerElementType(), BS1,
-                      {ConstantInt::get(IRB.getInt64Ty(), 0),
-                       ConstantInt::get(IRB.getInt32Ty(), ET_FUNC_TABLE)});
-    auto *BS2 = IRB.CreateBitCast(
-        GEP2, IRB.getInt8PtrTy()->getPointerTo()->getPointerTo());
-    auto *LI2 =
-        IRB.CreateLoad(BS2->getType()->getNonOpaquePointerElementType(), BS2);
+    auto *ExtTy = StructType::getTypeByName(C, "ExtensionDef");
+    auto *BS1 = IRB.CreateBitCast(LI1, ExtTy->getPointerTo());
+    auto *GEP2 = IRB.CreateGEP(ExtTy, BS1,
+                               {IRB.getInt64(0), IRB.getInt32(ET_FUNC_TABLE)});
+    auto *BS2 = IRB.CreateBitCast(GEP2, TableTy->getPointerTo());
+    auto *LI2 = IRB.CreateLoad(TableTy, BS2);
     LI2->setMetadata(LLVMContext::MD_invariant_load,
                      MDNode::get(CB->getContext(), {}));
-    auto *GEP3 = IRB.CreateGEP(LI2->getType()->getNonOpaquePointerElementType(),
-                               LI2, {CB->getArgOperand(2)});
-    auto *LI3 =
-        IRB.CreateLoad(GEP3->getType()->getNonOpaquePointerElementType(), GEP3);
+    auto *GEP3 = IRB.CreateGEP(Int8PtrTy, LI2, CB->getArgOperand(2));
+    auto *LI3 = IRB.CreateLoad(Int8PtrTy, GEP3);
     LI3->setMetadata(LLVMContext::MD_intro_type,
                      CB->getMetadata(LLVMContext::MD_intro_type));
     LI3->setMetadata(LLVMContext::MD_func_table,
@@ -1029,14 +1004,13 @@ private:
     }
   }
 
-  StringRef getMallocArrayFuncName(CallBase *CI) const {
-    Value *Arg0 = CI->getOperand(0);
-    // gc.malloc.array(i64, bitcast arg1 to i8*)
-    auto *CastExpr = dyn_cast<ConstantExpr>(Arg0);
-    auto *KlassGV = dyn_cast<GlobalVariable>(CastExpr->getOperand(0));
-    TypeInfo ArrayKlass(KlassGV);
+  static Type *getArrayAllocationElementType(CallBase *CI) {
+    auto *TI = cast<GlobalVariable>(CI->getArgOperand(0)->stripPointerCasts());
+    return TypeInfo(TI).getArrayElementType();
+  }
 
-    Type *ET = ArrayKlass.getArrayElementType();
+  StringRef getMallocArrayFuncName(CallBase *CI) const {
+    Type *ET = getArrayAllocationElementType(CI);
     if (ET->isPointerTy()) {
       return "CJ_MCC_NewObjArray";
     } else if (ET->isStructTy() || ET->isArrayTy()) {
@@ -1062,13 +1036,7 @@ private:
   }
 
   StringRef getMallocLocalArrayFuncName(CallBase *CI) const {
-    Value *Arg0 = CI->getOperand(0);
-    // gc.malloc.array(i64, bitcast arg1 to i8*)
-    auto *CastExpr = dyn_cast<ConstantExpr>(Arg0);
-    auto *KlassGV = dyn_cast<GlobalVariable>(CastExpr->getOperand(0));
-    TypeInfo ArrayKlass(KlassGV);
-
-    Type *ET = ArrayKlass.getArrayElementType();
+    Type *ET = getArrayAllocationElementType(CI);
     if (ET->isPointerTy()) {
       return "CJ_MCC_NewLocalObjArray";
     } else if (ET->isStructTy() || ET->isArrayTy()) {

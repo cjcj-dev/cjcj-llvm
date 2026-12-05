@@ -28,6 +28,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
@@ -110,20 +111,25 @@ static bool deadAllocaElimination(Function &F) {
       continue;
     }
 
-    auto *Cast = dyn_cast<BitCastInst>(AI->use_begin()->getUser());
-    if (!Cast || Cast->getNumUses() > 1)
-      continue;
-
-    if (Cast->use_empty()) {
-      WorkList.insert(Cast);
-      continue;
+    User *Use = *AI->user_begin();
+    auto *Cast = dyn_cast<BitCastInst>(Use);
+    if (Cast) {
+      if (Cast->use_empty()) {
+        WorkList.insert(Cast);
+        continue;
+      }
+      if (!Cast->hasOneUse())
+        continue;
+      Use = *Cast->user_begin();
     }
 
-    // If the use of alloca is only memset, eliminate it.
-    auto *II = dyn_cast<IntrinsicInst>(Cast->use_begin()->getUser());
-    if (II && II->getIntrinsicID() == Intrinsic::cj_memset) {
+    // A byte view needs no intervening cast with opaque pointers.
+    auto *II = dyn_cast<IntrinsicInst>(Use);
+    if (II && II->getIntrinsicID() == Intrinsic::cj_memset &&
+        PatternMatch::match(II->getArgOperand(3), PatternMatch::m_Zero())) {
       WorkList.insert(II);
-      WorkList.insert(Cast);
+      if (Cast)
+        WorkList.insert(Cast);
       WorkList.insert(AI);
     }
   }
@@ -188,52 +194,6 @@ static void lowerCJPow(Function &F, CallInst *CI) {
   CI->setCalledFunction(CJPowFunc);
 }
 
-static void replaceAddrpaceCastUsed(AddrSpaceCastInst *ACI, IntrinsicInst *II) {
-  Value *Ptr = ACI->getPointerOperand();
-  IRBuilder<> Builder(II);
-  switch (II->getIntrinsicID()) {
-  default:
-    assert(false && "Unsupported intrinsic type");
-    break;
-  case Intrinsic::memcpy: {
-    MemCpyInst *MemCpy = cast<MemCpyInst>(II);
-    if (ACI == MemCpy->getRawSource()) {
-      Builder.CreateMemCpy(MemCpy->getRawDest(), MemCpy->getDestAlign(), Ptr,
-                           MemCpy->getSourceAlign(), MemCpy->getLength(),
-                           MemCpy->isVolatile());
-    } else {
-      Builder.CreateMemCpy(Ptr, MemCpy->getDestAlign(), MemCpy->getRawSource(),
-                           MemCpy->getSourceAlign(), MemCpy->getLength(),
-                           MemCpy->isVolatile());
-    }
-    break;
-  }
-  case Intrinsic::memmove: {
-    MemMoveInst *MemMove = cast<MemMoveInst>(II);
-    if (ACI == MemMove->getRawSource()) {
-      Builder.CreateMemMove(MemMove->getRawDest(), MemMove->getDestAlign(), Ptr,
-                            MemMove->getSourceAlign(), MemMove->getLength(),
-                            MemMove->isVolatile());
-    } else {
-      Builder.CreateMemMove(Ptr, MemMove->getDestAlign(),
-                            MemMove->getRawSource(), MemMove->getSourceAlign(),
-                            MemMove->getLength(), MemMove->isVolatile());
-    }
-    break;
-  }
-  case Intrinsic::memset: {
-    MemSetInst *MemSet = cast<MemSetInst>(II);
-    Builder.CreateMemSet(Ptr, MemSet->getValue(), MemSet->getLength(),
-                         MaybeAlign(MemSet->getDestAlignment()),
-                         MemSet->isVolatile());
-    break;
-  }
-  }
-
-  II->eraseFromParent();
-  return;
-}
-
 // IR after inline:
 // \code
 // %x = bitcast %record* %r to i8*
@@ -270,7 +230,8 @@ static bool replaceInvalidAddrpaceCast(Function &F) {
       continue;
     }
     auto *PT = dyn_cast<PointerType>(ACI->getPointerOperand()->getType());
-    if (PT->getAddressSpace() != 0 || !PT->getElementType()->isIntegerTy(8)) {
+    if (!PT || PT->getAddressSpace() != 0 ||
+        !PT->isOpaqueOrPointeeTypeMatches(Type::getInt8Ty(F.getContext()))) {
       continue;
     }
     WorkList.push_back(ACI);
@@ -279,17 +240,27 @@ static bool replaceInvalidAddrpaceCast(Function &F) {
   for (Instruction *I : WorkList) {
     auto *ACI = cast<AddrSpaceCastInst>(I);
     for (auto UI = ACI->use_begin(), UE = ACI->use_end(); UI != UE;) {
-      auto *II = dyn_cast<IntrinsicInst>((UI++)->getUser());
-      if (!II)
+      Use &U = *UI++;
+      auto *MI = dyn_cast<MemIntrinsic>(U.getUser());
+      if (!MI || !MI->isArgOperand(&U))
         continue;
 
-      // Replace memory inst operand.
-      if (II->getIntrinsicID() == Intrinsic::memcpy ||
-          II->getIntrinsicID() == Intrinsic::memset ||
-          II->getIntrinsicID() == Intrinsic::memmove) {
-        replaceAddrpaceCastUsed(ACI, II);
-        Changed = true;
-      }
+      auto ID = MI->getIntrinsicID();
+      bool IsTransfer = ID == Intrinsic::memcpy || ID == Intrinsic::memmove;
+      if ((!IsTransfer && ID != Intrinsic::memset) ||
+          MI->getArgOperandNo(&U) > (IsTransfer ? 1u : 0u))
+        continue;
+
+      // Updating one use at a time also handles a transfer whose source and
+      // destination are both ACI. Keep the call's attributes and metadata.
+      U.set(ACI->getPointerOperand());
+      SmallVector<Type *, 3> Overloads{MI->getRawDest()->getType()};
+      if (IsTransfer)
+        Overloads.push_back(cast<MemTransferInst>(MI)->getRawSource()->getType());
+      Overloads.push_back(MI->getLength()->getType());
+      MI->setCalledFunction(Intrinsic::getDeclaration(MI->getModule(), ID,
+                                                      Overloads));
+      Changed = true;
     }
 
     if (ACI->user_empty()) {
@@ -468,6 +439,8 @@ static bool isMTableSlotLoad(LoadInst &LI, CallInst &MTable,
     Address = GEP->getPointerOperand();
   } else if (!MethodIndex.isZero())
     return false;
+  if (PtrTy->isOpaquePointerTy())
+    return Address == &MTable;
   auto *Cast = dyn_cast<BitCastInst>(Address);
   return Cast && Cast->getType() == PtrTy->getPointerTo() &&
          Cast->getOperand(0) == &MTable;
@@ -603,13 +576,14 @@ static bool runOnFunction(Function &F, unsigned OptLevel) {
   if (F.isDeclaration() || F.empty() || !F.hasCangjieGC() || F.hasOptNone())
     return false;
 
-  bool Changed = lowerCJIntrinsics(F);
+  // Examine CJ memsets before lowering erases their intrinsic identity.
+  bool Changed = !CangjieJIT && deadAllocaElimination(F);
+  Changed |= lowerCJIntrinsics(F);
   if (CangjieJIT)
     return Changed;
 
   Changed |= fuseResidualMTableOuterTIPairs(F);
   Changed |= markfastCall(F);
-  Changed |= deadAllocaElimination(F);
   Changed |= replaceInvalidAddrpaceCast(F);
   const Triple TT(F.getParent()->getTargetTriple());
   Changed |= insertStackCheck(F);

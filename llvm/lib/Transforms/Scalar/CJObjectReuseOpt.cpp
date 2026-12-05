@@ -24,6 +24,7 @@
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -152,10 +153,10 @@ inline static bool isTypeHasPadding(Type *AddrElemType, const DataLayout &DL) {
       Offset += ElementSize;
     }
   } else if (auto *AT = dyn_cast<ArrayType>(AddrElemType)) {
-    Type *ElementTy = AT->getElementType();
+    Type *ElementTy = AT->getArrayElementType();
     return isTypeHasPadding(ElementTy, DL);
   } else if (auto *VT = dyn_cast<VectorType>(AddrElemType)) {
-    Type *ElementTy = VT->getElementType();
+    Type *ElementTy = VT->getScalarType();
     return isTypeHasPadding(ElementTy, DL);
   }
 
@@ -496,15 +497,15 @@ bool CJObjectReuseOpt::transformForMemReuse(
               // the replacement is not allowed for SROA pass may generates
               // undef behavior instruction caused by using padding data.
               const auto &DL = dyn_cast<Instruction>(ReuseAddr)->getModule()->getDataLayout();
-              auto ReplaceElemType = getUnderlyingObject(ReuseAddr)
-                                         ->getType()
-                                         ->getNonOpaquePointerElementType();
-              auto BeReplaceElemType = getUnderlyingObject(BeReplacedAddr)
-                                           ->getType()
-                                           ->getNonOpaquePointerElementType();
-              if (ReplaceElemType != BeReplaceElemType &&
-                  (isTypeHasPadding(ReplaceElemType, DL) ||
-                   isTypeHasPadding(BeReplaceElemType, DL))) {
+              Type *ReplaceElemType =
+                  getCJPointeeType(getObjectAllocation(ReuseAddr));
+              Type *BeReplaceElemType =
+                  getCJPointeeType(getObjectAllocation(BeReplacedAddr));
+              if (!ReplaceElemType || !BeReplaceElemType ||
+                  !ReplaceElemType->isSized() || !BeReplaceElemType->isSized() ||
+                  (ReplaceElemType != BeReplaceElemType &&
+                   (isTypeHasPadding(ReplaceElemType, DL) ||
+                    isTypeHasPadding(BeReplaceElemType, DL)))) {
                 continue;
               }
               if (ReuseAddr->getType()->getPointerAddressSpace() !=

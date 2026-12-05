@@ -21,6 +21,17 @@
 #include <unordered_map>
 
 namespace llvm {
+class CallBase;
+
+/// Return the pointee encoded in a typed pointer, if any.
+inline Type *getCJTypedPointeeType(PointerType *PT) {
+  return PT->isOpaque() ? nullptr : PT->getNonOpaquePointerElementType();
+}
+
+/// Return the type accessed through V, or nullptr when it is unknown.
+/// Site's AggType describes the barrier payload beginning at V.
+Type *getCJPointeeType(const Value *V, const CallBase *Site = nullptr);
+
 struct BitMapInfo {
   bool HasRef = false;
   std::string BMStr;
