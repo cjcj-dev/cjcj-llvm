@@ -72,3 +72,54 @@ yes:
 no:
   ret i1 false
 }
+
+; At idx = 100 the final check fails even if the guard's undef admits idx.
+define i1 @test_limit_undef(i64 %idx) {
+; CHECK-LABEL: @test_limit_undef(
+; CHECK: br i1 %in.range, label %yes, label %no
+  %less = icmp ult i64 %idx, undef
+  br i1 %less, label %check, label %no
+check:
+  %in.range = icmp ult i64 %idx, 5
+  br i1 %in.range, label %yes, label %no
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+define i1 @test_select_undef_limit(i64 %idx, i1 %c) {
+; CHECK-LABEL: @test_select_undef_limit(
+; CHECK: br i1 %in.range, label %yes, label %no
+  %limit = select i1 %c, i64 undef, i64 5
+  %less = icmp ult i64 %idx, %limit
+  br i1 %less, label %check, label %no
+check:
+  %in.range = icmp ult i64 %idx, 5
+  br i1 %in.range, label %yes, label %no
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+define i1 @test_phi_undef_limit(i64 %idx, i1 %c) {
+; CHECK-LABEL: @test_phi_undef_limit(
+; CHECK: br i1 %in.range, label %yes, label %no
+  br i1 %c, label %a, label %b
+a:
+  br label %guard
+b:
+  br label %guard
+guard:
+  %limit = phi i64 [ undef, %a ], [ 5, %b ]
+  %less = icmp ult i64 %idx, %limit
+  br i1 %less, label %check, label %no
+check:
+  %in.range = icmp ult i64 %idx, 5
+  br i1 %in.range, label %yes, label %no
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}

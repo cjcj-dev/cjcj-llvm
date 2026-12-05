@@ -22,6 +22,7 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -30,6 +31,7 @@
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Scalar.h"
@@ -563,6 +565,41 @@ struct ICmpOptimization {
     return BI;
   }
 
+  // A range endpoint bounds every value of a load, even without !noundef.
+  Value *getDefinedBound(Value *V, bool Upper, BranchInst *BI) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      if (auto *MD = I->getMetadata(LLVMContext::MD_range)) {
+        ConstantRange R = getConstantRangeFromMetadata(*MD);
+        return ConstantInt::get(V->getType(),
+                                Upper ? R.getUnsignedMax() : R.getUnsignedMin());
+      }
+    return isGuaranteedNotToBeUndefOrPoison(V, nullptr, BI, &DT) ? V : nullptr;
+  }
+
+  bool provesBound(ICmpInst::Predicate Pred, Value *Limit, Value *Bound,
+                   BranchInst *BI, const DataLayout &DL) {
+    using namespace PatternMatch;
+    // The check can reuse the guard's value of Limit, including when it is
+    // an argument without noundef. Unsigned addition can only increase it on
+    // executions where the check branches on a non-poison condition.
+    if (Limit == Bound)
+      return Pred == ICmpInst::ICMP_ULE;
+    const APInt *Offset;
+    if (match(Bound, m_NUWAdd(m_Specific(Limit), m_APInt(Offset))) ||
+        match(Bound, m_NUWAdd(m_APInt(Offset), m_Specific(Limit))))
+      return Pred == ICmpInst::ICMP_ULE || !Offset->isZero();
+
+    // simplifyICmpInst may choose a value for undef when comparing constants,
+    // including in a select or phi arm. Only simplify well-defined operands.
+    Limit = getDefinedBound(Limit, /*Upper=*/true, BI);
+    Bound = getDefinedBound(Bound, /*Upper=*/false, BI);
+    if (!Limit || !Bound)
+      return false;
+    auto *C = dyn_cast_or_null<ConstantInt>(simplifyICmpInst(
+        Pred, Limit, Bound, SimplifyQuery(DL, BI).getWithoutUndef()));
+    return C && C->isOne();
+  }
+
   bool tryEliminateICmp(BranchInst *BI, BasicBlock *BB, unsigned Times = 3) {
     auto *Check = cast<ICmpInst>(BI->getCondition());
     Value *Index = Check->getOperand(0);
@@ -604,13 +641,9 @@ struct ICmpOptimization {
       if (Pred != ICmpInst::ICMP_ULT && Pred != ICmpInst::ICMP_ULE)
         continue;
       // A non-strict guard needs a strictly larger final bound.
-      // Let LLVM prove the relation, including whether bound arithmetic wraps.
       auto BoundPred = Pred == ICmpInst::ICMP_ULT ? ICmpInst::ICMP_ULE
                                                   : ICmpInst::ICMP_ULT;
-      Value *Implied =
-          simplifyICmpInst(BoundPred, Limit, Check->getOperand(1),
-                           SimplifyQuery(DL, BI).getWithoutUndef());
-      if (auto *C = dyn_cast_or_null<ConstantInt>(Implied); C && C->isOne())
+      if (provesBound(BoundPred, Limit, Check->getOperand(1), BI, DL))
         return true;
     }
     return false;
