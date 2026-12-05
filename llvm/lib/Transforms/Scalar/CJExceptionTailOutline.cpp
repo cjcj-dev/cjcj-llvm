@@ -108,11 +108,12 @@ public:
   }
 
 private:
+  enum class TailCallRole { Allocate, Construct, Throw };
+
   // Helpers use the ordinary C ABI. The constructor's String parameter, for
   // example, can carry readonly and nocapture, which only describe the
   // original call. Keep rejecting attributes that affect value passing.
-  static bool hasOrdinaryCallABI(const CallInst *CI,
-                                 bool AllowAllocationNoAlias = false) {
+  static bool hasOrdinaryCallABI(const CallInst *CI, TailCallRole Role) {
     const Function *Callee = CI->getCalledFunction();
     if (!Callee || CI->getCallingConv() != CallingConv::C ||
         Callee->getCallingConv() != CallingConv::C ||
@@ -122,19 +123,19 @@ private:
         CI->hasFnAttr(Attribute::NoDuplicate) ||
         CI->hasFnAttr(Attribute::ReturnsTwice))
       return false;
-    auto HasArgumentABI = [CI, AllowAllocationNoAlias](AttributeList Attrs) {
+    auto HasArgumentABI = [CI, Role](AttributeList Attrs) {
       AttributeSet RetAttrs = Attrs.getRetAttrs();
       // Normal CJRuntimeLowering marks NewObject noalias on both call and
       // declaration. It is not a changed return ABI. Preserve the call promise
       // on the exact same direct allocation inside the helper; all other
       // return/parameter attributes still require a separate ABI treatment.
-      if (AllowAllocationNoAlias)
+      if (Role == TailCallRole::Allocate)
         RetAttrs = RetAttrs.removeAttribute(CI->getContext(), Attribute::NoAlias);
       if (RetAttrs.hasAttributes())
         return true;
       for (unsigned I = 0, E = CI->arg_size(); I < E; ++I) {
         for (Attribute Attr : Attrs.getParamAttrs(I)) {
-          if (Attr.isStringAttribute())
+          if (Role != TailCallRole::Construct || Attr.isStringAttribute())
             return true;
           switch (Attr.getKindAsEnum()) {
           case Attribute::Alignment:
@@ -430,7 +431,7 @@ private:
     // The object must feed the throw and nothing else, otherwise erasing the
     // call would drop the value another instruction still needs.
     if (FactoryCall->getNumUses() != 1 ||
-        !hasOrdinaryCallABI(FactoryCall))
+        !hasOrdinaryCallABI(FactoryCall, TailCallRole::Construct))
       return false;
     // The helper moves the factory call next to the throw, so the tail has to
     // be one self contained cold block.
@@ -485,7 +486,7 @@ private:
     // the backend see one shared cold sequence instead of N duplicated blocks.
     auto *RefTy = Type::getInt8PtrTy(C, 1);
     auto *ThrowTy = FunctionType::get(Type::getVoidTy(C), {RefTy}, false);
-    if (!hasOrdinaryCallABI(ThrowCI) ||
+    if (!hasOrdinaryCallABI(ThrowCI, TailCallRole::Throw) ||
         ThrowCI->getFunctionType() != ThrowTy)
       return false;
     // The factory shape has no NewObject/ctor pair to share, the throw of the
@@ -499,7 +500,8 @@ private:
     // Both forms must remain adjacent and entirely owned by this tail.
     auto *CtorCall = dyn_cast_or_null<CallInst>(
         ThrowCI->getPrevNonDebugInstruction());
-    if (!CtorCall || !hasOrdinaryCallABI(CtorCall) || CtorCall->arg_empty())
+    if (!CtorCall || !hasOrdinaryCallABI(CtorCall, TailCallRole::Construct) ||
+        CtorCall->arg_empty())
       return false;
     bool ReturnsRef = CtorCall->getType() == RefTy;
     if (!ReturnsRef && !CtorCall->getType()->isVoidTy())
@@ -511,7 +513,7 @@ private:
             FunctionType::get(RefTy,
                               {Type::getInt8PtrTy(C), Type::getInt32Ty(C)},
                               false) ||
-        !hasOrdinaryCallABI(NewObjCall, /*AllowAllocationNoAlias=*/true))
+        !hasOrdinaryCallABI(NewObjCall, TailCallRole::Allocate))
       return false;
     if (ReturnsRef) {
       if (ThrowCI->getArgOperand(0) != CtorCall || !CtorCall->hasOneUse() ||

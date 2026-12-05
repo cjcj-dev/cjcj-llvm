@@ -5,12 +5,17 @@
 ; RUN: llvm-dis %t.full.bc -o - | FileCheck %s --check-prefix=PRELINK
 ; RUN: llvm-dis %t.thin.bc -o - | FileCheck %s --check-prefix=PRELINK
 ; RUN: llvm-lto2 run -O2 -cangjie-pipeline -cangjie-full-lto -cj-lto-opt -lto-opaque-pointers=0 -save-temps %t.full.bc -o %t.full \
-; RUN:   -r %t.full.bc,raise,px -r '%t.full.bc,rt$CreateError_msg,' -r %t.full.bc,CJ_MCC_ThrowException,
+; RUN:   -r %t.full.bc,raise,px -r '%t.full.bc,rt$CreateError_msg,' -r %t.full.bc,CJ_MCC_ThrowException, \
+; RUN:   -r %t.full.bc,CJ_MCC_C2NStub, -r %t.full.bc,CJ_MCC_C2NStubNoFP, \
+; RUN:   -r %t.full.bc,CJ_MCC_N2CStub, -r %t.full.bc,CJ_MCC_OnFinalizerCreated,
 ; RUN: llvm-dis %t.full.0.4.opt.bc -o - | FileCheck %s --check-prefix=POSTLINK --implicit-check-not=exception_outlined_func
 ; RUN: llvm-lto2 run -O1 -cangjie-pipeline -cj-lto-opt -lto-opaque-pointers=0 -save-temps %t.thin.bc -o %t.thin \
-; RUN:   -r %t.thin.bc,raise,px -r '%t.thin.bc,rt$CreateError_msg,' -r %t.thin.bc,CJ_MCC_ThrowException,
+; RUN:   -r %t.thin.bc,raise,px -r '%t.thin.bc,rt$CreateError_msg,' -r %t.thin.bc,CJ_MCC_ThrowException, \
+; RUN:   -r %t.thin.bc,CJ_MCC_C2NStub, -r %t.thin.bc,CJ_MCC_C2NStubNoFP, \
+; RUN:   -r %t.thin.bc,CJ_MCC_N2CStub, -r %t.thin.bc,CJ_MCC_OnFinalizerCreated,
 ; RUN: llvm-dis %t.thin.1.4.opt.bc -o - | FileCheck %s --check-prefix=POSTLINK
 
+target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
 declare i8 addrspace(1)* @"rt$CreateError_msg"(i32)
