@@ -1226,7 +1226,7 @@ void PassBuilder::addCangjiePostOptPasses(ModulePassManager &MPM,
 
 Error PassBuilder::parseModulePass(ModulePassManager &MPM,
                                    const PipelineElement &E,
-                                   bool RunCangjiePasses) {
+                                   bool RunCangjiePasses, bool &PreLink) {
   auto &Name = E.Name;
   auto &InnerPipeline = E.InnerPipeline;
 
@@ -1235,7 +1235,7 @@ Error PassBuilder::parseModulePass(ModulePassManager &MPM,
     if (Name == "module") {
       ModulePassManager NestedMPM;
       if (auto Err = parseModulePassPipeline(NestedMPM, InnerPipeline,
-                                             RunCangjiePasses))
+                                             RunCangjiePasses, PreLink))
         return Err;
       MPM.addPass(std::move(NestedMPM));
       return Error::success();
@@ -1258,7 +1258,7 @@ Error PassBuilder::parseModulePass(ModulePassManager &MPM,
     if (auto Count = parseRepeatPassName(Name)) {
       ModulePassManager NestedMPM;
       if (auto Err = parseModulePassPipeline(NestedMPM, InnerPipeline,
-                                             RunCangjiePasses))
+                                             RunCangjiePasses, PreLink))
         return Err;
       MPM.addPass(createRepeatedPass(*Count, std::move(NestedMPM)));
       return Error::success();
@@ -1293,7 +1293,7 @@ Error PassBuilder::parseModulePass(ModulePassManager &MPM,
                               .Case("Os", OptimizationLevel::Os)
                               .Case("Oz", OptimizationLevel::Oz);
 
-    const bool PreLink = CangjieLTOPreOpt || Matches[1].endswith("-pre-link");
+    PreLink = CangjieLTOPreOpt || Matches[1].endswith("-pre-link");
     if (CJPipeline && RunCangjiePasses) {
       addCangjieFrontendPasses(MPM, L);
       addCangjiePreOptPasses(MPM, L);
@@ -1786,9 +1786,9 @@ void PassBuilder::crossRegisterProxies(LoopAnalysisManager &LAM,
 
 Error PassBuilder::parseModulePassPipeline(ModulePassManager &MPM,
                                            ArrayRef<PipelineElement> Pipeline,
-                                           bool RunCangjiePasses) {
+                                          bool RunCangjiePasses, bool &PreLink) {
   for (const auto &Element : Pipeline) {
-    if (auto Err = parseModulePass(MPM, Element, RunCangjiePasses))
+    if (auto Err = parseModulePass(MPM, Element, RunCangjiePasses, PreLink))
       return Err;
   }
   return Error::success();
@@ -1844,12 +1844,14 @@ Error PassBuilder::parsePassPipeline(ModulePassManager &MPM,
     }
   }
 
-  if (auto Err = parseModulePassPipeline(MPM, *Pipeline, RunCangjiePasses))
+  // The last default pipeline alias determines the output's LTO phase.
+  bool PreLink = CangjieLTOPreOpt;
+  if (auto Err =
+          parseModulePassPipeline(MPM, *Pipeline, RunCangjiePasses, PreLink))
     return Err;
-  // The WASI root pass is the last IR pass of every Cangjie pipeline, after
-  // the default pipeline and any pass appended to it, so its liveness is that
-  // of the final IR and only the code generator follows (I-BACKEND).
-  if (CJPipeline && RunCangjiePasses && !CangjieLTOPreOpt)
+  // The WASI root pass uses the liveness of the final IR, so run it after
+  // all other IR passes and only when code generation follows (I-BACKEND).
+  if (CJPipeline && RunCangjiePasses && !PreLink)
     MPM.addPass(CJWasmRootsPass());
   return Error::success();
 }

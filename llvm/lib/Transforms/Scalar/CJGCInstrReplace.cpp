@@ -38,7 +38,7 @@ constexpr StringRef llvm::CJGCInstrReplace::GC_WRITE_REF_IID;
 
 PreservedAnalyses CJGCInstrReplace::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
-  if (runImpl(F)) {
+  if (F.hasCangjieGC() && runImpl(F)) {
     return PreservedAnalyses::none();
   }
   return PreservedAnalyses::all();

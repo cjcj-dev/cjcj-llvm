@@ -587,6 +587,13 @@ LoopIdiomRecognize::isLegalStore(StoreInst *SI) {
     if (!LI->isUnordered())
       return LegalStoreKind::None;
 
+    // CJGCInstrRestore needs the reference load even for copies into AS0.
+    if (LI->getMetadata(CJGCInstrReplace::GC_READ_REF_IID) ||
+        (LI->getFunction()->hasCangjieGC() &&
+         LI->getPointerAddressSpace() == 1 && StoredScalarTy->isPointerTy() &&
+         StoredScalarTy->getPointerAddressSpace() == 1))
+      return LegalStoreKind::None;
+
     // See if the pointer expression is an AddRec like {base,+,1} on the current
     // loop, which indicates a strided load.  If we have something else, it's a
     // random load we can't handle.

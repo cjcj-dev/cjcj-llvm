@@ -1,6 +1,8 @@
 ; RUN: opt -passes=cj-wasm-roots,verify -S %s | FileCheck %s
 ; RUN: opt -passes=cj-wasm-roots,cj-wasm-roots,verify -S %s | FileCheck %s --check-prefix=ONCE
 ; RUN: opt -passes='default<O2>' -cangjie-pipeline -S %s | FileCheck %s --check-prefix=PIPE
+; RUN: opt -passes='thinlto-pre-link<O2>' -cangjie-pipeline -S %s | FileCheck %s --check-prefix=PRELINK --implicit-check-not=__cj_root_top
+; RUN: opt -passes='module(lto-pre-link<O0>),verify' -cangjie-pipeline -S %s | FileCheck %s --check-prefix=PRELINK --implicit-check-not=__cj_root_top
 ; RUN: sed -e 's/^; ERR-DYN://' %s > %t.dyn.ll
 ; RUN: not opt -passes=cj-wasm-roots -disable-output %t.dyn.ll 2>&1 | FileCheck %s --check-prefix=DYN
 ; RUN: sed -e 's/^; ERR-TAIL://' %s > %t.tail.ll
@@ -139,6 +141,7 @@ define void @tail_cleared(i8 addrspace(1)* %p) {
 ; ONCE-NOT: %wasm.root.frame1
 ; PIPE: define void @live_across(
 ; PIPE: @__cj_root_top
+; PRELINK: define void @live_across(
 
 ; ERR-DYN:define void @dyn(i32 %n) {
 ; ERR-DYN:  %a = alloca i8 addrspace(1)*, i32 %n

@@ -16,5 +16,14 @@ define i8 addrspace(1)* @mixed(i8 addrspace(1)* %base,
   ret i8 addrspace(1)* %plain.ref
 }
 
+define i8 addrspace(1)* @unmanaged(i8 addrspace(1)* %base,
+                                  i8 addrspace(1)* addrspace(1)* %slot) {
+; CHECK-LABEL: define i8 addrspace(1)* @unmanaged(
+; CHECK-NEXT: %ref = call i8 addrspace(1)* @llvm.cj.gcread.ref
+; CHECK-NEXT: ret i8 addrspace(1)* %ref
+  %ref = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot)
+  ret i8 addrspace(1)* %ref
+}
+
 declare i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*)
 declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...)
