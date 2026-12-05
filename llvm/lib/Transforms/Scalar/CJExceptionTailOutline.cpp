@@ -31,6 +31,7 @@
 #include "llvm/Transforms/Scalar/CJExceptionTailOutline.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
@@ -42,6 +43,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
@@ -84,7 +86,8 @@ public:
 
   bool extractExceptionTails(Function &F) {
     StringRef Name = F.getName();
-    if (!F.hasCangjieGC() || Name.startswith(ExceptionCtor0MangleStr) ||
+    if (F.isDeclaration() || F.hasOptNone() || !F.hasCangjieGC() ||
+        Name.startswith(ExceptionCtor0MangleStr) ||
         Name.startswith(ExceptionCtorStringMangleStr) ||
         Name.startswith(ExceptionFactoryMangleStr))
       return false;
@@ -114,9 +117,10 @@ private:
   // example, can carry readonly and nocapture, which only describe the
   // original call. Keep rejecting attributes that affect value passing.
   static bool hasOrdinaryCallABI(const CallInst *CI, TailCallRole Role) {
-    const Function *Callee = CI->getCalledFunction();
+    const auto *Callee = dyn_cast<Function>(CI->getCalledOperand());
     if (!Callee || CI->getCallingConv() != CallingConv::C ||
         Callee->getCallingConv() != CallingConv::C ||
+        CI->getFunctionType() != Callee->getFunctionType() ||
         Callee->getAddressSpace() != 0 || Callee->hasFnAttribute("record_mut") ||
         CI->getFunctionType()->isVarArg() || CI->hasOperandBundles() ||
         CI->isMustTailCall() || CI->isConvergent() ||
@@ -173,6 +177,61 @@ private:
     return StructTy && PtrTy->isOpaqueOrPointeeTypeMatches(StructTy);
   }
 
+  static bool hasTransferableNativeRoots(const Value *V) {
+    // Moving the tail across a managed frame is safe only if the forwarding
+    // chain has a native root and every reached root is transferable.
+    constexpr unsigned MaxNodes = 64;
+    SmallPtrSet<const Value *, 16> Visited;
+    SmallVector<const Value *, 16> Worklist{V};
+    bool FoundRoot = false;
+    while (!Worklist.empty()) {
+      const Value *Root = Worklist.pop_back_val();
+      if (!Visited.insert(Root).second)
+        continue;
+      auto *PT = dyn_cast<PointerType>(Root->getType());
+      if (Visited.size() > MaxNodes || !PT || PT->getAddressSpace() != 0)
+        return false;
+
+      if (auto *GEP = dyn_cast<GEPOperator>(Root)) {
+        Worklist.push_back(GEP->getPointerOperand());
+      } else if (auto *Cast = dyn_cast<BitCastOperator>(Root)) {
+        Worklist.push_back(Cast->getOperand(0));
+      } else if (auto *Cast = dyn_cast<AddrSpaceCastOperator>(Root)) {
+        Worklist.push_back(Cast->getPointerOperand());
+      } else if (auto *Phi = dyn_cast<PHINode>(Root)) {
+        if (Phi->getNumIncomingValues() > MaxNodes)
+          return false;
+        append_range(Worklist, Phi->incoming_values());
+      } else if (auto *Select = dyn_cast<SelectInst>(Root)) {
+        Worklist.push_back(Select->getTrueValue());
+        Worklist.push_back(Select->getFalseValue());
+      } else if (auto *Freeze = dyn_cast<FreezeInst>(Root)) {
+        Worklist.push_back(Freeze->getOperand(0));
+      } else if (auto *Alias = dyn_cast<GlobalAlias>(Root)) {
+        if (Alias->isInterposable())
+          return false;
+        Worklist.push_back(Alias->getAliasee());
+      } else if (auto *CB = dyn_cast<CallBase>(Root)) {
+        if (const Value *Arg = getArgumentAliasingToReturnedPointer(CB, false))
+          Worklist.push_back(Arg);
+        else if (CB->getIntrinsicID() != Intrinsic::not_intrinsic)
+          return false;
+        else
+          FoundRoot = true;
+      } else if (auto *Arg = dyn_cast<Argument>(Root)) {
+        if (Arg->hasStructRetAttr() || Arg->hasByValAttr())
+          return false;
+        FoundRoot = true;
+      } else if (isa<AllocaInst, LoadInst, GlobalVariable, Function,
+                     ConstantPointerNull, UndefValue>(Root)) {
+        FoundRoot = true;
+      } else {
+        return false;
+      }
+    }
+    return FoundRoot;
+  }
+
   Value *getTransferableArgument(Value *V) const {
     auto *PT = dyn_cast<PointerType>(V->getType());
     if (!PT)
@@ -180,18 +239,8 @@ private:
                  ? V
                  : nullptr;
 
-    if (PT->getAddressSpace() == 0) {
-      SmallVector<const Value *, 2> Roots;
-      getUnderlyingObjects(V, Roots);
-      for (const Value *Root : Roots) {
-        if (Root->getType()->getPointerAddressSpace() != 0)
-          return nullptr;
-        if (auto *Arg = dyn_cast<Argument>(Root))
-          if (Arg->hasStructRetAttr() || Arg->hasByValAttr())
-            return nullptr;
-      }
-      return V;
-    }
+    if (PT->getAddressSpace() == 0)
+      return hasTransferableNativeRoots(V) ? V : nullptr;
     if (PT->getAddressSpace() != 1)
       return nullptr;
 
@@ -203,7 +252,9 @@ private:
       return nullptr;
     if (auto *Arg = dyn_cast<Argument>(V)) {
       Function *Parent = Arg->getParent();
-      unsigned ThisIndex = Parent->hasStructRetAttr() ? 1 : 0;
+      unsigned ThisIndex = Parent->hasParamAttribute(0, Attribute::StructRet)
+                               ? 1
+                               : 0;
       if (Arg->hasStructRetAttr() || Arg->hasByValAttr() ||
           (Parent->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex))
         return nullptr;

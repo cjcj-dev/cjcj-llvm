@@ -18,6 +18,7 @@
 
 #include "llvm/Transforms/Scalar/CJObjectReuseOpt.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/CaptureTracking.h"
@@ -50,7 +51,6 @@ void CJObjectReuseOpt::clearMap() {
   HeapCJVarToLiveInterval.clear();
   StackCJVarToLiveInterval.clear();
   CJVarToMemEquivalenceVars.clear();
-  CacheAnalysis.clear();
 }
 
 /*
@@ -99,7 +99,8 @@ bool CJObjectReuseOpt::runImpl(Function &F,
                                AliasAnalysis &AA, DominatorTree &DT,
                                LoopInfo &LI) {
   clearMap();
-  CandidateReuseMap BitSizeToNoEscapeVals;
+  CandidateReuseMap HeapVars;
+  CandidateReuseMap StackVars;
   SmallPtrSet<const Value *, 32> EphValues;
   EarliestEscapeInfo EI(DT, LI, EphValues);
   BatchAAResults BatchAA(AA, &EI);
@@ -107,9 +108,8 @@ bool CJObjectReuseOpt::runImpl(Function &F,
   LLVM_DEBUG(dbgs() << "CJObjectReuseOpt start in : " << F.getName().str()
                     << "\n");
 #endif
-  collectNoEscapeValue(F, BitSizeToNoEscapeVals);
-  adjustForReuseByLiveInterval(F, BitSizeToNoEscapeVals, LifeTimeResult,
-                               BatchAA);
+  collectNoEscapeValue(F, HeapVars, StackVars);
+  adjustForReuseByLiveInterval(F, HeapVars, StackVars, LifeTimeResult, BatchAA);
   bool Changed = transformForMemReuse(DT, LifeTimeResult);
 #ifndef NDEBUG
   if (Changed) {
@@ -132,49 +132,6 @@ PreservedAnalyses CJObjectReuseOpt::run(Function &F,
     return PreservedAnalyses::none();
   }
   return PreservedAnalyses::all();
-}
-
-bool CJObjectReuseOpt::isHeapZoneValue(Value *Val) {
-  if (CacheAnalysis.count(Val)) {
-    return CacheAnalysis[Val];
-  }
-  assert(Val->getType()->isPointerTy() &&
-         "illegal val in CJObjectReuseOpt::isHeapZoneValue.");
-  Value *Addr = Val;
-  // Check whether the origin def comes from addrspace(0)
-  // Currently we only process addrspacecast scene, more scene can be
-  // complemented False positive is fine for it only misses optimazition
-  while (auto *Inst = dyn_cast<AddrSpaceCastInst>(Addr)) {
-    unsigned AddrSpace = Inst->getSrcAddressSpace();
-    if (AddrSpace == 0) {
-      CacheAnalysis[Val] = false;
-      return false;
-    }
-    Addr = Inst->getPointerOperand();
-  }
-  CacheAnalysis[Val] = true;
-  return true;
-}
-
-inline static bool isPointerCastFamily(Value *Val) {
-  auto *Instr = dyn_cast<Instruction>(Val);
-  if (Instr == nullptr) {
-    return false;
-  }
-  if (Instr->getOpcode() == Instruction::AddrSpaceCast ||
-      Instr->getOpcode() == Instruction::BitCast ||
-      Instr->getOpcode() == Instruction::PtrToInt ||
-      Instr->getOpcode() == Instruction::IntToPtr) {
-    return true;
-  }
-  return false;
-}
-
-inline static bool isCJMallocObj(Value *V) {
-  if (auto *CB = dyn_cast<CallBase>(V)) {
-    return CB->getIntrinsicID() == Intrinsic::cj_malloc_object;
-  }
-  return false;
 }
 
 inline static bool isTypeHasPadding(Type *AddrElemType, const DataLayout &DL) {
@@ -205,34 +162,59 @@ inline static bool isTypeHasPadding(Type *AddrElemType, const DataLayout &DL) {
   return false;
 }
 
-static bool isDefChainConsistOfCastOrPHI(Value *V) {
-  if (auto *Instr = dyn_cast<Instruction>(V)) {
-    // Only process the source is the cj.malloc.object or alloc now
-    while (Instr && !(isa<AllocaInst>(Instr) || isCJMallocObj(Instr))) {
-      if (isPointerCastFamily(Instr)) {
-        Instr = dyn_cast<Instruction>(Instr->getOperand(0));
-      } else if (auto *PHI = dyn_cast<PHINode>(Instr);
-                 PHI && PHI->getNumIncomingValues() == 1) {
-        Instr = dyn_cast<Instruction>(PHI->getIncomingValue(0));
-      } else {
-        return false;
-      }
-    }
-    // Cast/PHI chain may end at Argument/GlobalVariable; dyn_cast then
-    // yields nullptr. isa<> on null is UB / EXC_BAD_ACCESS (FAR=16).
-    if (!Instr)
-      return false;
-    return isa<AllocaInst>(Instr) || isCJMallocObj(Instr);
+static const Instruction *getObjectAllocation(const Value *V) {
+  SmallPtrSet<const Value *, 8> Visited;
+  while (auto *I = dyn_cast<Instruction>(V)) {
+    if (!Visited.insert(I).second)
+      return nullptr;
+    if (isa<AllocaInst>(I))
+      return I;
+    if (auto *CB = dyn_cast<CallBase>(I))
+      return CB->getIntrinsicID() == Intrinsic::cj_malloc_object ? I : nullptr;
+
+    // These operations preserve the base address of the entire allocation.
+    if (isa<BitCastInst, AddrSpaceCastInst>(I))
+      V = I->getOperand(0);
+    else if (auto *Phi = dyn_cast<PHINode>(I);
+             Phi && Phi->getNumIncomingValues() == 1)
+      V = Phi->getIncomingValue(0);
+    else
+      return nullptr;
   }
-  return false;
+  return nullptr;
 }
 
-// Collect the same bit size of object memory which are not escape by Ctor
-// instruction
-void CJObjectReuseOpt::collectNoEscapeValue(
-    Function &F, CandidateReuseMap &BitSizeToNoEscapeVals) {
+static bool hasMatchingAllocationSize(const Instruction *Allocation,
+                                      uint64_t ByteSize, const DataLayout &DL) {
+  if (auto *AI = dyn_cast<AllocaInst>(Allocation)) {
+    auto *Count = dyn_cast<ConstantInt>(AI->getArraySize());
+    TypeSize ElemSize = DL.getTypeAllocSize(AI->getAllocatedType());
+    if (!Count || ElemSize.isScalable())
+      return false;
+    uint64_t ElemBytes = ElemSize.getFixedValue();
+    // Check the element count without overflowing a byte-size product.
+    return ElemBytes && ByteSize % ElemBytes == 0 &&
+           Count->equalsInt(ByteSize / ElemBytes);
+  }
+
+  auto *Malloc = cast<CallBase>(Allocation);
+  auto *Size = dyn_cast<ConstantInt>(Malloc->getArgOperand(1));
+  auto *TI = dyn_cast<GlobalVariable>(
+      Malloc->getArgOperand(0)->stripPointerCasts());
+  // Runtime lowering may reload the size from mutable allocation TypeInfo or
+  // select a specialized allocator when MallocType is present.
+  return Size && Size->equalsInt(ByteSize) &&
+         !Malloc->getMetadata("MallocType") &&
+         (Malloc->getMetadata("TrustedSize") ||
+          (TI && TI->hasAttribute("NotModifiableClass")));
+}
+
+void CJObjectReuseOpt::collectNoEscapeValue(Function &F,
+                                          CandidateReuseMap &HeapVars,
+                                          CandidateReuseMap &StackVars) {
   constexpr StringRef CONSTRUCTOR_KEY_WORD = "<init>";
   constexpr unsigned BYTE_BIT_WIDTH = 8;
+  const DataLayout &DL = F.getParent()->getDataLayout();
   for (auto &I : instructions(F)) {
     if (auto *CB = dyn_cast<CallBase>(&I)) {
       Function *Callee = CB->getCalledFunction();
@@ -241,7 +223,10 @@ void CJObjectReuseOpt::collectNoEscapeValue(
       if (Callee && CB->arg_size() >= 2 &&
           Callee->getName().contains(CONSTRUCTOR_KEY_WORD)) {
         Value *Addr = CB->getArgOperand(0);
-        if (!isDefChainConsistOfCastOrPHI(Addr)) {
+        // Class receivers are managed pointers, including those backed by
+        // native stack allocations.
+        if (!Addr->getType()->isPointerTy() ||
+            Addr->getType()->getPointerAddressSpace() != 1) {
           continue;
         }
         auto *GV =
@@ -254,17 +239,23 @@ void CJObjectReuseOpt::collectNoEscapeValue(
         if (ClassInfo->getNumOperands() <= ClassInfoFieldType::CIT_SIZE) {
           continue;
         }
-        uint64_t BitSize = dyn_cast<Constant>(ClassInfo->getOperand(
-                                                  ClassInfoFieldType::CIT_SIZE))
-                               ->getUniqueInteger()
-                               .getZExtValue() *
-                           BYTE_BIT_WIDTH;
-        if (BitSize == 0) {
+        auto *SizeCI = dyn_cast<ConstantInt>(
+            ClassInfo->getOperand(ClassInfoFieldType::CIT_SIZE));
+        if (!SizeCI) {
           continue;
         }
+        uint64_t ByteSize = SizeCI->getValue().getLimitedValue();
+        if (ByteSize == 0 || ByteSize > UINT64_MAX / BYTE_BIT_WIDTH) {
+          continue;
+        }
+        const Instruction *Allocation = getObjectAllocation(Addr);
+        if (!Allocation || !hasMatchingAllocationSize(Allocation, ByteSize, DL))
+          continue;
 
-        if (!isHeapZoneValue(Addr) || !PointerMayBeCaptured(Addr, true, true)) {
-          BitSizeToNoEscapeVals[BitSize].push_back(CB);
+        bool IsStack = isa<AllocaInst>(Allocation);
+        if (IsStack || !PointerMayBeCaptured(Addr, true, true)) {
+          uint64_t BitSize = ByteSize * BYTE_BIT_WIDTH;
+          (IsStack ? StackVars : HeapVars)[BitSize].push_back(CB);
 #ifndef NDEBUG
           LLVM_DEBUG(dbgs() << "BitSize: " << std::to_string(BitSize)
                             << ", no escape CB:" << *CB << "\n");
@@ -276,21 +267,8 @@ void CJObjectReuseOpt::collectNoEscapeValue(
 }
 
 void CJObjectReuseOpt::adjustForReuseByLiveInterval(
-    Function &F, CandidateReuseMap &BitSizeToNoEscapeVals,
+    Function &F, CandidateReuseMap &HeapVars, CandidateReuseMap &StackVars,
     FunctionVarLifeTimeResult &LifeTimeResult, BatchAAResults &AARes) {
-  CandidateReuseMap HeapVars;
-  CandidateReuseMap StackVar;
-
-  for (auto &[BitSize, VarArr] : BitSizeToNoEscapeVals) {
-    for (auto *CB : VarArr) {
-      if (isHeapZoneValue(CB->getArgOperand(0))) {
-        HeapVars[BitSize].push_back(CB);
-      } else {
-        StackVar[BitSize].push_back(CB);
-      }
-    }
-  }
-
   // Note in SSA form, one CJ var can map to multiple SSA vars
   // The CJVarLifeTime = ∪ {The SSA Var lifetime of memEquivalence}
   auto CalculateLiveIntervalForCJVar =
@@ -378,7 +356,7 @@ void CJObjectReuseOpt::adjustForReuseByLiveInterval(
   };
 
   HeapCJVarToLiveInterval = CalculateLiveIntervalForCJVar(HeapVars);
-  StackCJVarToLiveInterval = CalculateLiveIntervalForCJVar(StackVar);
+  StackCJVarToLiveInterval = CalculateLiveIntervalForCJVar(StackVars);
 
   auto SplitNonOverlappingCJVar =
       [](CandidateReuseMap &InputMap, ReuseMultiMap &OutputMap,
@@ -425,7 +403,7 @@ void CJObjectReuseOpt::adjustForReuseByLiveInterval(
       };
 
   SplitNonOverlappingCJVar(HeapVars, ReuseHeapVarMap, HeapCJVarToLiveInterval);
-  SplitNonOverlappingCJVar(StackVar, ReuseStackVarMap,
+  SplitNonOverlappingCJVar(StackVars, ReuseStackVarMap,
                            StackCJVarToLiveInterval);
 }
 

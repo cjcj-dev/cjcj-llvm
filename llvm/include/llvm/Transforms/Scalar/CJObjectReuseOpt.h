@@ -38,15 +38,14 @@ private:
       SmallDenseMap<Value *, FunctionVarLifeTimeResult::LiveInterval, 16>;
   using CJVarToMemEquivalenceVarsMap =
       SmallDenseMap<Value *, std::set<Value *>>;
-  void collectNoEscapeValue(Function &F,
-                            CandidateReuseMap &BitSizeToNoEscapeVals);
-  void adjustForReuseByLiveInterval(Function &F,
-                                    CandidateReuseMap &BitSizeToNoEscapeVals,
+  void collectNoEscapeValue(Function &F, CandidateReuseMap &HeapVars,
+                            CandidateReuseMap &StackVars);
+  void adjustForReuseByLiveInterval(Function &F, CandidateReuseMap &HeapVars,
+                                    CandidateReuseMap &StackVars,
                                     FunctionVarLifeTimeResult &LifeTimeResult,
                                     BatchAAResults &AARes);
   bool transformForMemReuse(DominatorTree &DT,
                             FunctionVarLifeTimeResult &LifeTimeResult);
-  bool isHeapZoneValue(Value *Val);
   bool runImpl(Function &F, FunctionVarLifeTimeResult &LifeTimeResult,
                AliasAnalysis &AA, DominatorTree &DT, LoopInfo &LI);
   void clearMap();
@@ -56,7 +55,6 @@ private:
   CJVarToLiveIntervalMap HeapCJVarToLiveInterval;
   CJVarToLiveIntervalMap StackCJVarToLiveInterval;
   CJVarToMemEquivalenceVarsMap CJVarToMemEquivalenceVars;
-  SmallDenseMap<Value *, bool, 4> CacheAnalysis;
 };
 
 } // end namespace llvm
