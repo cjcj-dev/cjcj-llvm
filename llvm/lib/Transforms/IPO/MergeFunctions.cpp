@@ -119,7 +119,6 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/IPO.h"
-#include "llvm/Transforms/Utils/CodeExtractor.h"
 #include "llvm/Transforms/Utils/FunctionComparator.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <algorithm>
@@ -201,7 +200,6 @@ public:
   }
 
   bool runOnModule(Module &M);
-  bool doExceptionOutline(Module &M);
 
 private:
   // The function comparison operator is provided here so that FunctionNodes do
@@ -411,118 +409,8 @@ static bool isEligibleForMerging(Function &F) {
          !F.hasFnAttribute(llvm::Attribute::NoMerge);
 }
 
-static bool isBBEligibleForOutline(llvm::BasicBlock *BB) {
-  if (!BB)
-    return false;
-
-  // Do not optimize the function to prevent the failure of stack frame throwing
-  // due to runtime computation exceptions.
-  if (BB->getParent()->getName().equals("rt$ThrowStackOverflowError"))
-    return false;
-  if (BB->getParent()->getName().equals("rt$ThrowImplicitException"))
-    return false;
-  for (auto &Inst : *BB) {
-    if (const GetElementPtrInst *GEP = dyn_cast<GetElementPtrInst>(&Inst)) {
-      return false;
-    }
-    if (CallInst *CI = dyn_cast<CallInst>(&Inst)) {
-      Function *Callee = CI->getCalledFunction();
-      if (!Callee)
-        return false;
-      if (Callee->isIntrinsic()) {
-        return false;
-      }
-      if (Callee->getName().isSetDebugLocation() ||
-          Callee->getName().startswith("__builtin_") ||
-          Callee->getName().startswith("llvm.")) {
-        return false;
-      }
-    }
-    for (auto &Use : Inst.operands()) {
-      if (auto *User = Use.get()) {
-        if (auto *UserInst = llvm::dyn_cast<llvm::Instruction>(User)) {
-          // If it's not a Instruction, there's no need to use it in the current
-          // context. For example GV.
-          if (UserInst->getParent() != BB) {
-            return false;
-          }
-        }
-      }
-    }
-  }
-  return true;
-}
-
-static bool isThrowExceptionInstruction(llvm::Instruction *Inst) {
-  if (auto *CallInst = llvm::dyn_cast<llvm::CallInst>(Inst)) {
-    if (auto *Callee = CallInst->getCalledFunction()) {
-      return Callee->getName() == "CJ_MCC_ThrowException";
-    }
-  }
-  return false;
-}
-
-static void getInputArgs(llvm::BasicBlock *BB, SetVector<Value *> &ArgInputs) {
-  for (auto &Inst : *BB) {
-    if (CallInst *CI = dyn_cast<CallInst>(&Inst)) {
-      Function *Callee = CI->getCalledFunction();
-      if (Callee && !Callee->getName().startswith("CJ_MCC") && !Callee->isIntrinsic()) {
-        ArgInputs.insert(Callee);
-      }
-    }
-    for (auto &Use : Inst.operands()) {
-      if (auto *User = Use.get()) {
-        // Values can be Input Arguement.
-        if (auto *GV = llvm::dyn_cast<GlobalVariable>(User)) {
-          ArgInputs.insert(GV);
-        } else if (auto *CE = dyn_cast<ConstantExpr>(User)) {
-          if (CE->getOpcode() == Instruction::BitCast)
-            ArgInputs.insert(CE);
-        } else if (ConstantInt *CI = dyn_cast<ConstantInt>(User)) {
-          ArgInputs.insert(CI);
-        }
-      }
-    }
-  }
-}
-
-static Function* generateFunc(BasicBlock *BB, Function *OrigF) {
-  SmallVector<BasicBlock *> BE;
-  BE.push_back(BB);
-  CodeExtractor CE(BE, nullptr, false, nullptr, nullptr, nullptr, false, false,
-                   nullptr, "exception_outlined_func");
-  SetVector<Value *> ArgInputs;
-  SetVector<Value *> Outputs;
-  getInputArgs(BB, ArgInputs);
-  CodeExtractorAnalysisCache CEAC(*OrigF);
-  Function *Func = CE.extractCodeRegion(CEAC, ArgInputs, Outputs);
-  return Func;
-}
-
-bool MergeFunctions::doExceptionOutline(Module &M) {
-  bool Changed = false;
-  SmallVector<std::pair<llvm::BasicBlock *, llvm::Function *>> ExceptionBBs;
-
-  for (Function &F : M) {
-    for (BasicBlock &BB : F) {
-      for (Instruction &Inst : BB) {
-        if (isThrowExceptionInstruction(&Inst)) {
-          if (!isBBEligibleForOutline(&BB))
-            continue;
-          ExceptionBBs.push_back(std::make_pair(&BB, &F));
-        }
-      }
-    }
-  }
-  for (auto &pair : ExceptionBBs) {
-      if (generateFunc(pair.first, pair.second))
-        Changed = true;
-  }
-  return Changed;
-}
-
 bool MergeFunctions::runOnModule(Module &M) {
-  bool Changed = doExceptionOutline(M);
+  bool Changed = false;
   SmallVector<GlobalValue *, 4> UsedV;
   collectUsedGlobalVariables(M, UsedV, /*CompilerUsed=*/false);
   collectUsedGlobalVariables(M, UsedV, /*CompilerUsed=*/true);

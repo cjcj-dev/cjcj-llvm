@@ -1198,7 +1198,8 @@ void PassBuilder::addCangjiePostOptPasses(ModulePassManager &MPM,
                                          OptimizationLevel Level, bool PreLink) {
   unsigned SpeedupLevel = Level.getSpeedupLevel();
   // Outlining shrinks bodies, so wait until the last inliner has run.
-  if (!PreLink && SpeedupLevel > 0)
+  // Full and ThinLTO pre-link pipelines leave these tails for the backend.
+  if (!PreLink)
     MPM.addPass(CJExceptionTailOutline());
   // Pre-link bitcode must carry barriers across the LTO boundary.
   if (transformCangjieGCInstructions(Level))

@@ -11,7 +11,8 @@
 
 declare noalias i8 addrspace(1)* @CJ_MCC_NewObject(i8*, i32)
 declare i8 addrspace(1)* @ctor(i8 addrspace(1)*, %TypeInfo*)
-declare i8 addrspace(1)* @ctor_msg(i8 addrspace(1)*, %"record.std.core:String"*, %TypeInfo*)
+; CodeGen can mark the String argument readonly and nocapture.
+declare i8 addrspace(1)* @ctor_msg(i8 addrspace(1)*, %"record.std.core:String"* nocapture readonly, %TypeInfo*)
 declare void @CJ_MCC_ThrowException(i8 addrspace(1)*)
 
 ; CHECK-LABEL: define void @formal_updated_receiver(

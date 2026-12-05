@@ -1,10 +1,9 @@
 ; RUN: opt -passes=cj-exception-tail-outline -S < %s | FileCheck %s
 ;
 ; `rt$ThrowImplicitException` runs right after an implicit check failed, so it
-; cannot afford the extra frame an outlined tail adds. MergeFunctions' exception
-; outline skips it for the same reason. @control has exactly the same body and
-; is outlined, so the test also shows the guard is what keeps the runtime
-; function untouched.
+; cannot afford the extra frame an outlined tail adds. @control has exactly
+; the same body and is outlined, so the test also shows the guard is what keeps
+; the runtime function untouched.
 
 %TypeInfo = type { i8*, i8, i8, i16, i32, i8*, i32, i8, i8, i32*, i8*, i8*, i8*, i8*, i8*, i8* }
 

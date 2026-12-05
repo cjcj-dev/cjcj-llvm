@@ -30,10 +30,13 @@
 
 #include "llvm/Transforms/Scalar/CJExceptionTailOutline.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -44,6 +47,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/CommandLine.h"
@@ -54,8 +58,6 @@
 using namespace llvm;
 
 namespace llvm {
-
-extern cl::opt<bool> CJLTOOpt;
 
 cl::opt<bool>
     EnableCJExceptionTailExtract("enable-cangjie-exception-tail-extract",
@@ -81,9 +83,10 @@ public:
   explicit CJExceptionTailOutliner(Module &M) : M(M), C(M.getContext()) {}
 
   bool extractExceptionTails(Function &F) {
-    if (!EnableCJExceptionTailExtract ||
-        Triple(F.getParent()->getTargetTriple()).isOSWindows() ||
-        isLTOCompileMode())
+    StringRef Name = F.getName();
+    if (!F.hasCangjieGC() || Name.startswith(ExceptionCtor0MangleStr) ||
+        Name.startswith(ExceptionCtorStringMangleStr) ||
+        Name.startswith(ExceptionFactoryMangleStr))
       return false;
 
     SmallVector<CallInst *, 8> ThrowCalls;
@@ -93,31 +96,27 @@ public:
         continue;
       if (!CI->getCalledFunction()->getName().equals("CJ_MCC_ThrowException"))
         continue;
-      if (!isa<UnreachableInst>(CI->getNextNode()))
+      if (!isa_and_nonnull<UnreachableInst>(CI->getNextNonDebugInstruction()))
         continue;
       ThrowCalls.push_back(CI);
     }
 
     bool Changed = false;
-    for (CallInst *ThrowCI : ThrowCalls) {
-      // The worklist is collected before we rewrite the function. Skip any
-      // entry that has already been removed while processing an earlier tail.
-      if (ThrowCI->getParent() == nullptr)
-        continue;
+    for (CallInst *ThrowCI : ThrowCalls)
       Changed |= tryExtractExceptionTail(ThrowCI);
-    }
     return Changed;
   }
 
 private:
-  // Helpers use the ordinary C ABI. FunctionType does not encode a calling
-  // convention or parameter/return attributes, so matching types alone cannot
-  // justify replacing a call with a new indirect call in a shared helper.
+  // Helpers use the ordinary C ABI. The constructor's String parameter, for
+  // example, can carry readonly and nocapture, which only describe the
+  // original call. Keep rejecting attributes that affect value passing.
   static bool hasOrdinaryCallABI(const CallInst *CI,
                                  bool AllowAllocationNoAlias = false) {
     const Function *Callee = CI->getCalledFunction();
     if (!Callee || CI->getCallingConv() != CallingConv::C ||
         Callee->getCallingConv() != CallingConv::C ||
+        Callee->getAddressSpace() != 0 || Callee->hasFnAttribute("record_mut") ||
         CI->getFunctionType()->isVarArg() || CI->hasOperandBundles() ||
         CI->isMustTailCall() || CI->isConvergent() ||
         CI->hasFnAttr(Attribute::NoDuplicate) ||
@@ -133,56 +132,87 @@ private:
         RetAttrs = RetAttrs.removeAttribute(CI->getContext(), Attribute::NoAlias);
       if (RetAttrs.hasAttributes())
         return true;
-      for (unsigned I = 0, E = CI->arg_size(); I < E; ++I)
-        if (Attrs.getParamAttrs(I).hasAttributes())
-          return true;
+      for (unsigned I = 0, E = CI->arg_size(); I < E; ++I) {
+        for (Attribute Attr : Attrs.getParamAttrs(I)) {
+          if (Attr.isStringAttribute())
+            return true;
+          switch (Attr.getKindAsEnum()) {
+          case Attribute::Alignment:
+          case Attribute::Dereferenceable:
+          case Attribute::DereferenceableOrNull:
+          case Attribute::NoAlias:
+          case Attribute::NoCapture:
+          case Attribute::NoFree:
+          case Attribute::NonNull:
+          case Attribute::ReadNone:
+          case Attribute::ReadOnly:
+          case Attribute::WriteOnly:
+            break;
+          default:
+            return true;
+          }
+        }
+      }
       return false;
     };
     return !HasArgumentABI(CI->getAttributes()) &&
            !HasArgumentABI(Callee->getAttributes());
   }
 
-  bool isLTOModule() const {
-    if (M.getModuleIdentifier() == "ld-temp.o")
-      return true;
-    return M.getModuleFlag("ThinLTO") != nullptr;
-  }
-
-  bool hasCommandLineFlag(StringRef Name) const {
-    auto &Opts = cl::getRegisteredOptions();
-    auto It = Opts.find(Name);
-    return It != Opts.end() && It->second->getNumOccurrences() > 0;
-  }
-
-  bool isLTOCompileMode() const {
-    return CJLTOOpt || hasCommandLineFlag("cangjie-lto") || isLTOModule();
-  }
-
-  /// An exception constructor's trailing operand is only a type info when it
-  /// really has that type. Constructors such as `Ex(obj, msg)` take a String
-  /// there instead, and treating it as a type info builds a helper with the
-  /// wrong ABI.
-  ///
-  /// Only the canonical address-space-zero TypeInfo shape is supported. The
-  /// helper forwards this constructor operand without interpreting its value.
-  bool isTypeInfoPtr(Type *Ty) const {
+  // Keep the canonical typed constructor shapes. When the IR uses opaque
+  // pointers, the helper can forward the address-space-zero operands using
+  // the original constructor's exact function type.
+  bool isConstructorPointer(Type *Ty, StringRef PointeeName) const {
     auto *PtrTy = dyn_cast<PointerType>(Ty);
     if (!PtrTy || PtrTy->getAddressSpace() != 0)
       return false;
-    auto *StructTy =
-        dyn_cast<StructType>(PtrTy->getNonOpaquePointerElementType());
-    return StructTy != nullptr && StructTy->hasName() &&
-           StructTy->getName().equals("TypeInfo");
+    if (PtrTy->isOpaque())
+      return true;
+    auto *StructTy = StructType::getTypeByName(C, PointeeName);
+    return StructTy && PtrTy->isOpaqueOrPointeeTypeMatches(StructTy);
   }
 
-  bool isStdCoreStringPtr(Type *Ty) const {
-    auto *PtrTy = dyn_cast<PointerType>(Ty);
-    if (!PtrTy)
-      return false;
-    auto *StructTy =
-        dyn_cast<StructType>(PtrTy->getNonOpaquePointerElementType());
-    return StructTy != nullptr && StructTy->hasName() &&
-           StructTy->getName().equals("record.std.core:String");
+  Value *getTransferableArgument(Value *V) const {
+    auto *PT = dyn_cast<PointerType>(V->getType());
+    if (!PT)
+      return V->getType()->isIntegerTy() || V->getType()->isFloatingPointTy()
+                 ? V
+                 : nullptr;
+
+    if (PT->getAddressSpace() == 0) {
+      SmallVector<const Value *, 2> Roots;
+      getUnderlyingObjects(V, Roots);
+      for (const Value *Root : Roots) {
+        if (Root->getType()->getPointerAddressSpace() != 0)
+          return nullptr;
+        if (auto *Arg = dyn_cast<Argument>(Root))
+          if (Arg->hasStructRetAttr() || Arg->hasByValAttr())
+            return nullptr;
+      }
+      return V;
+    }
+    if (PT->getAddressSpace() != 1)
+      return nullptr;
+
+    // A bitcast of a canonical object reference is still a base. A GEP or
+    // addrspacecast can produce a derived address even with type i8 addrspace(1)*.
+    while (auto *Cast = dyn_cast<BitCastOperator>(V))
+      V = Cast->getOperand(0);
+    if (V->getType() != Type::getInt8PtrTy(C, 1))
+      return nullptr;
+    if (auto *Arg = dyn_cast<Argument>(V)) {
+      Function *Parent = Arg->getParent();
+      unsigned ThisIndex = Parent->hasStructRetAttr() ? 1 : 0;
+      if (Arg->hasStructRetAttr() || Arg->hasByValAttr() ||
+          (Parent->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex))
+        return nullptr;
+      return V;
+    }
+    // Ordinary Cangjie calls return object bases. Pointer intrinsics such as
+    // ptrmask can instead carry the provenance of an interior operand.
+    if (auto *CB = dyn_cast<CallBase>(V))
+      return CB->getIntrinsicID() == Intrinsic::not_intrinsic ? V : nullptr;
+    return isa<LoadInst, ConstantPointerNull>(V) ? V : nullptr;
   }
 
   enum class ExceptionTailHelperKind {
@@ -203,17 +233,44 @@ private:
     llvm_unreachable("unknown exception tail helper kind");
   }
 
-  void initializeExceptionTailHelper(Function &Func, Function &Caller) {
+  struct HelperEntry {
+    Function *Helper;
+    FunctionType *IndirectCallTy;
+    Constant *Personality;
+  };
+
+  std::pair<Function *, bool> getOrCreateHelper(StringRef Name,
+                                               FunctionType *HelperTy,
+                                               FunctionType *IndirectCallTy,
+                                               Function &Caller) {
+    Constant *Personality = Caller.hasPersonalityFn()
+                                ? Caller.getPersonalityFn()
+                                : M.getFunction("__cj_personality_v0$");
+    auto &Entries = Helpers[Name];
+    for (const HelperEntry &Entry : Entries)
+      if (Entry.Helper->getFunctionType() == HelperTy &&
+          Entry.IndirectCallTy == IndirectCallTy &&
+          Entry.Personality == Personality)
+        return {Entry.Helper, false};
+
+    // The indirect signature is part of the key even if opaque pointers or
+    // GC argument coercion give two helpers the same interface.
+    Function &Func = *Function::Create(HelperTy, GlobalValue::InternalLinkage,
+                                       Name, &M);
     Func.addFnAttr(Attribute::NoReturn);
     Func.addFnAttr(Attribute::NoInline);
     Func.addFnAttr(Attribute::Cold);
     Func.addFnAttr(Attribute::OptimizeForSize);
     Func.addFnAttr(Attribute::MinSize);
     Func.setGC("cangjie");
-    if (Caller.hasPersonalityFn())
-      Func.setPersonalityFn(Caller.getPersonalityFn());
-    else if (Function *Personality = M.getFunction("__cj_personality_v0$"))
+    // Win64 stack walking requires unwind data for this new managed frame,
+    // including when all direct calls are known not to unwind in LLVM IR.
+    if (Triple(M.getTargetTriple()).isOSWindows())
+      Func.setUWTableKind(UWTableKind::Default);
+    if (Personality)
       Func.setPersonalityFn(Personality);
+    Entries.push_back({&Func, IndirectCallTy, Personality});
+    return {&Func, true};
   }
 
   Function *getOrInsertNewObjectFunc() {
@@ -315,18 +372,11 @@ private:
       Name += "_ref";
     if (AllocationNoAlias)
       Name += "_alloc_noalias";
-    Function *Func = M.getFunction(Name);
-    if (Func == nullptr) {
-      Func = Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
-      initializeExceptionTailHelper(*Func, Caller);
-      buildExceptionTailHelperBody(*Func, Kind, TypeInfoTy, MsgTy, CtorRetTy,
+    auto Entry = getOrCreateHelper(Name, FT, CtorTy, Caller);
+    if (Entry.second)
+      buildExceptionTailHelperBody(*Entry.first, Kind, TypeInfoTy, MsgTy, CtorRetTy,
                                    AllocationNoAlias);
-    } else if (Func->getFunctionType() != FT) {
-      // One helper is shared per kind, so a call site whose types disagree with
-      // the helper already built cannot use it. Leave that tail alone.
-      return nullptr;
-    }
-    return Func;
+    return Entry.first;
   }
 
   /// Body of the factory helper: everything the factory needs to run, then the
@@ -342,8 +392,8 @@ private:
     // share one helper no matter which exception it throws.
     SmallVector<Value *, 4> Args;
     auto ArgIt = Func.arg_begin();
-    for (unsigned I = 0, E = Func.arg_size() - 1; I != E; ++I, ++ArgIt)
-      Args.push_back(&*ArgIt);
+    for (Type *ArgTy : FactoryTy->params())
+      Args.push_back(IRB.CreateBitCast(&*ArgIt++, ArgTy));
     Argument *Factory = &*ArgIt;
     Factory->setName("factory");
 
@@ -358,22 +408,18 @@ private:
                                        Function &Caller) {
     SmallVector<Type *, 4> HelperArgTys(FactoryTy->param_begin(),
                                         FactoryTy->param_end());
+    for (Type *&Ty : HelperArgTys)
+      if (Ty->isPointerTy() && Ty->getPointerAddressSpace() == 1)
+        Ty = Type::getInt8PtrTy(C, 1);
     HelperArgTys.push_back(PointerType::getUnqual(FactoryTy));
     auto *FT = FunctionType::get(Type::getVoidTy(C), HelperArgTys, false);
 
     StringRef Name =
         getExceptionTailHelperName(ExceptionTailHelperKind::Factory);
-    Function *Func = M.getFunction(Name);
-    if (Func == nullptr) {
-      Func = Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
-      initializeExceptionTailHelper(*Func, Caller);
-      buildFactoryTailHelperBody(*Func, FactoryTy);
-    } else if (Func->getFunctionType() != FT) {
-      // One helper is shared per factory signature, so a call site whose
-      // factory shape disagrees with the helper already built cannot use it.
-      return nullptr;
-    }
-    return Func;
+    auto Entry = getOrCreateHelper(Name, FT, FactoryTy, Caller);
+    if (Entry.second)
+      buildFactoryTailHelperBody(*Entry.first, FactoryTy);
+    return Entry.first;
   }
 
   /// `rt$Create...Exception_msg` builds the exception object and returns it so
@@ -393,23 +439,18 @@ private:
       return false;
     if (ThrowCI->getArgOperand(0) != FactoryCall)
       return false;
-    if (FactoryCall->getFunctionType()->isVarArg())
-      return false;
-    // Operand bundles would be dropped with the call, and they carry meaning of
-    // their own (the gc-live set of a statepoint in particular).
-    if (FactoryCall->hasOperandBundles())
-      return false;
+    SmallVector<Value *, 4> HelperArgs;
+    for (Value *Arg : FactoryCall->args()) {
+      Value *Transferable = getTransferableArgument(Arg);
+      if (!Transferable)
+        return false;
+      HelperArgs.push_back(Transferable);
+    }
+    HelperArgs.push_back(FactoryCall->getCalledOperand());
 
     Function *Helper =
         getOrInsertFactoryTailFunc(FactoryCall->getFunctionType(),
                                    *ThrowCI->getFunction());
-    if (Helper == nullptr)
-      return false;
-
-    SmallVector<Value *, 4> HelperArgs;
-    for (Value *Arg : FactoryCall->args())
-      HelperArgs.push_back(Arg);
-    HelperArgs.push_back(FactoryCall->getCalledOperand());
 
     IRBuilder<> IRB(ThrowCI);
     auto *HelperCall = IRB.CreateCall(Helper, HelperArgs);
@@ -447,12 +488,6 @@ private:
     if (!hasOrdinaryCallABI(ThrowCI) ||
         ThrowCI->getFunctionType() != ThrowTy)
       return false;
-    StringRef FuncName = ThrowCI->getFunction()->getName();
-    if (FuncName.startswith(ExceptionCtor0MangleStr) ||
-        FuncName.startswith(ExceptionCtorStringMangleStr) ||
-        FuncName.startswith(ExceptionFactoryMangleStr))
-      return false;
-
     // The factory shape has no NewObject/ctor pair to share, the throw of the
     // object it returns is the whole tail.
     if (auto *FactoryCall = dyn_cast<CallInst>(ThrowCI->getArgOperand(0)))
@@ -496,54 +531,33 @@ private:
         CtorCall->getNextNonDebugInstruction() != ThrowCI)
       return false;
 
-    Value *TypeInfo = nullptr;
-    Function *Helper = nullptr;
-    SmallVector<Value *, 5> HelperArgs;
+    unsigned Arity = CtorCall->arg_size();
+    if (Arity != 2 && Arity != 3)
+      return false;
+    Value *TypeInfo = CtorCall->getArgOperand(Arity - 1);
+    Value *Msg = Arity == 3 ? CtorCall->getArgOperand(1) : nullptr;
+    if (CtorCall->getFunctionType()->getParamType(0) != RefTy ||
+        !isConstructorPointer(TypeInfo->getType(), "TypeInfo") ||
+        (Msg && !isConstructorPointer(Msg->getType(), "record.std.core:String")))
+      return false;
+
+    SmallVector<Value *, 5> HelperArgs{
+        NewObjCall->getArgOperand(0), NewObjCall->getArgOperand(1),
+        CtorCall->getCalledOperand(), TypeInfo};
+    if (Msg)
+      HelperArgs.push_back(Msg);
+    if (!llvm::all_of(HelperArgs, [this](Value *Arg) {
+          return getTransferableArgument(Arg) != nullptr;
+        }))
+      return false;
+
+    bool AllocationNoAlias =
+        NewObjCall->getAttributes().hasRetAttr(Attribute::NoAlias);
+    Function *Helper = getOrInsertExceptionTailFunc(
+        Msg ? ExceptionTailHelperKind::CtorString : ExceptionTailHelperKind::Ctor0,
+        cast<PointerType>(TypeInfo->getType()), Msg ? Msg->getType() : nullptr,
+        CtorCall->getType(), AllocationNoAlias, *ThrowCI->getFunction());
     IRBuilder<> IRB(ThrowCI);
-    Value *CtorPtr = CtorCall->getCalledOperand();
-    bool AllocationNoAlias = NewObjCall->getAttributes().hasRetAttr(
-        Attribute::NoAlias);
-
-    if (CtorCall->arg_size() == 2 &&
-        isTypeInfoPtr(CtorCall->getArgOperand(1)->getType())) {
-      TypeInfo = CtorCall->getArgOperand(1);
-      // The helper accepts a pointer to this exact constructor type. Merely
-      // matching argument count and the trailing TypeInfo does not establish
-      // its return type or receiver type, even for ordinary C calls.
-      if (CtorCall->getFunctionType() !=
-          FunctionType::get(CtorCall->getType(),
-                            {RefTy, TypeInfo->getType()}, false))
-        return false;
-      Helper =
-          getOrInsertExceptionTailFunc(ExceptionTailHelperKind::Ctor0,
-                                       cast<PointerType>(TypeInfo->getType()),
-                                       nullptr, CtorCall->getType(), AllocationNoAlias,
-                                       *ThrowCI->getFunction());
-      HelperArgs = {NewObjCall->getArgOperand(0), NewObjCall->getArgOperand(1),
-                    CtorPtr, TypeInfo};
-    } else if (CtorCall->arg_size() == 3 &&
-               isStdCoreStringPtr(CtorCall->getArgOperand(1)->getType()) &&
-               isTypeInfoPtr(CtorCall->getArgOperand(2)->getType())) {
-      TypeInfo = CtorCall->getArgOperand(2);
-      if (CtorCall->getFunctionType() !=
-          FunctionType::get(CtorCall->getType(),
-                            {RefTy, CtorCall->getArgOperand(1)->getType(),
-                             TypeInfo->getType()},
-                            false))
-        return false;
-      Helper = getOrInsertExceptionTailFunc(
-          ExceptionTailHelperKind::CtorString,
-          cast<PointerType>(TypeInfo->getType()),
-          CtorCall->getArgOperand(1)->getType(), CtorCall->getType(),
-          AllocationNoAlias, *ThrowCI->getFunction());
-      HelperArgs = {NewObjCall->getArgOperand(0), NewObjCall->getArgOperand(1),
-                    CtorPtr, TypeInfo, CtorCall->getArgOperand(1)};
-    } else {
-      return false;
-    }
-    if (Helper == nullptr)
-      return false;
-
     auto *HelperCall = IRB.CreateCall(Helper, HelperArgs);
     HelperCall->setDebugLoc(ThrowCI->getDebugLoc());
     HelperCall->setDoesNotReturn();
@@ -576,26 +590,22 @@ private:
 
   Module &M;
   LLVMContext &C;
+  StringMap<SmallVector<HelperEntry, 2>> Helpers;
 };
 } // namespace
 
 PreservedAnalyses CJExceptionTailOutline::run(Module &M,
                                               ModuleAnalysisManager &AM) const {
-  if (CJLTOOpt)
+  if (!EnableCJExceptionTailExtract)
     return PreservedAnalyses::all();
 
   CJExceptionTailOutliner Outliner(M);
   bool Changed = false;
   for (Function &F : M) {
-    // This one runs right after an implicit check failed, so it cannot afford
-    // the extra frame an outlined tail adds. MergeFunctions' exception outline
-    // skips it for the same reason, and outlining it here would silently
-    // reintroduce the failure that guard exists to prevent. The stack overflow
-    // entry point is not listed: the standard library stopped defining
-    // `core.throwStackOverflowError`, so `rt$ThrowStackOverflowError` is no
-    // longer emitted, and the overflow path goes through the runtime's
-    // CJ_MCC_ThrowStackOverflowError instead.
-    if (F.getName().equals("rt$ThrowImplicitException"))
+    // These runtime paths must throw without adding a frame after a failed
+    // stack check. Keep the legacy overflow entry safe in linked bitcode.
+    if (F.getName() == "rt$ThrowImplicitException" ||
+        F.getName() == "rt$ThrowStackOverflowError")
       continue;
     Changed |= Outliner.extractExceptionTails(F);
   }
