@@ -133,6 +133,12 @@ static Type *getAccessType(const Value *V) {
   return getCJPointeeType(V);
 }
 
+static Value *stripOuterBitCasts(Value *Ptr) {
+  while (auto *Cast = dyn_cast<BitCastOperator>(Ptr))
+    Ptr = Cast->getOperand(0);
+  return Ptr;
+}
+
 // Match the same-address-space bitcast used to adapt a typed pointer to an
 // intrinsic's ABI. The conversion is an identity in opaque IR.
 static Value *getPointerBeforeCast(Value *V, PointerType *DstTy) {
@@ -451,32 +457,38 @@ public:
            &AI);
     Type *T = AI.getAllocatedType();
     if (auto *PT = dyn_cast<PointerType>(T)) {
-      bool HoldsStructPointer = false;
-      auto CheckPointee = [&](Type *ET) {
-        if (!ET)
-          return;
-        HoldsStructPointer |= ET->isStructTy();
-        if (isGCPointerType(PT) && ET->isStructTy())
-          checkFailed("Alloca %struct addrspace(1)* is not allowed.", &AI);
-        if (isGCPointerType(ET))
-          checkFailed("Alloca addrspace(1)** is not allowed.", &AI);
-      };
-      if (Type *ET = getCJTypedPointeeType(PT)) {
-        CheckPointee(ET);
-      } else {
-        for (const User *U : AI.users()) {
+      Type *ET = getCJTypedPointeeType(PT);
+      if (!ET) {
+        // An opaque slot may hold an erased base reference or a debug cast.
+        // Only a declared reference slot or an interior heap field supplies
+        // independent evidence about the stored address.
+        for (User *U : AI.users()) {
           auto *Store = dyn_cast<StoreInst>(U);
-          if (!Store || Store->getPointerOperand() != &AI)
+          if (!Store || Store->getPointerOperand() != &AI ||
+              Store->getValueOperand()->getType() != PT)
             continue;
-          const Value *V = Store->getValueOperand();
-          // A heap allocation's layout describes its payload. Its result
-          // is still an ordinary managed base reference.
-          if (V->getType() == PT && !isa<CallBase>(V->stripPointerCasts()))
-            CheckPointee(getAccessType(V));
+          Value *V = stripOuterBitCasts(Store->getValueOperand());
+          if (auto *Slot = dyn_cast<AllocaInst>(V))
+            Assert(!isGCPointerType(Slot->getAllocatedType()),
+                   "Alloca addrspace(1)** is not allowed.", &AI);
+          auto *GEP = dyn_cast<GEPOperator>(V);
+          if (!isGCPointerType(PT) || !GEP || GEP->getNumIndices() < 2 ||
+              !GEP->getSourceElementType()->isStructTy())
+            continue;
+          APInt Offset(DL.getIndexTypeSizeInBits(PT), 0);
+          Value *Base = V->stripAndAccumulateConstantOffsets(DL, Offset, true);
+          Assert(!isGCPointerType(Base->getType()) || Offset.isZero(),
+                 "Alloca %struct addrspace(1)* is not allowed.", &AI);
         }
-      }
-      if (!HoldsStructPointer)
         return;
+      }
+
+      Assert(!isGCPointerType(ET), "Alloca addrspace(1)** is not allowed.",
+             &AI);
+      if (!ET->isStructTy())
+        return;
+      if (isGCPointerType(PT))
+        checkFailed("Alloca %struct addrspace(1)* is not allowed.", &AI);
 
       for (const User *U : AI.users()) {
         Assert(isa<StoreInst>(U) || isIntrinsicX(U, Intrinsic::dbg_declare),
@@ -533,16 +545,33 @@ public:
     return (Bits & ColorKeep) != ColorKeep;
   }
 
+  // A barrier can start at the first record inside a struct or array.
+  bool startsWithBarrierPayload(Type *View, StructType *Payload) {
+    if (auto *AT = dyn_cast<ArrayType>(View))
+      return AT->getNumElements() &&
+             startsWithBarrierPayload(AT->getElementType(), Payload);
+    auto *ST = dyn_cast<StructType>(View);
+    if (!ST || !ST->isSized())
+      return false;
+    if (ST->isLayoutIdentical(Payload))
+      return true;
+    const StructLayout *Layout = DL.getStructLayout(ST);
+    for (unsigned I = 0; I != ST->getNumElements() &&
+                         Layout->getElementOffset(I) == 0; ++I)
+      if (startsWithBarrierPayload(ST->getElementType(I), Payload))
+        return true;
+    return false;
+  }
+
   // Cross-check the payload view and its underlying storage independently.
   // A byte GEP may select a nested record without naming that record, and
   // the pointer-sized GEP over a heap header describes only the stride.
   bool matchesBarrierLayout(Value *Ptr, StructType *Payload, uint64_t Length) {
     if (!Ptr->getType()->isOpaquePointerTy())
       return true;
-    Type *View = getCJPointeeType(Ptr);
-    if (auto *ST = dyn_cast_or_null<StructType>(View))
-      if (!ST->isSized() || (!ST->isLayoutIdentical(Payload) &&
-                             !findStructSubObjectType(ST, 0, Payload)))
+    Ptr = stripOuterBitCasts(Ptr);
+    if (auto *ST = dyn_cast_or_null<StructType>(getCJPointeeType(Ptr)))
+      if (!startsWithBarrierPayload(ST, Payload))
         return false;
 
     APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
@@ -634,8 +663,7 @@ public:
   bool matchesPointerSlot(Value *Ptr, Type *ValueTy) {
     if (!Ptr->getType()->isOpaquePointerTy() || !ValueTy->isPointerTy())
       return true;
-    while (auto *Cast = dyn_cast<BitCastOperator>(Ptr))
-      Ptr = Cast->getOperand(0);
+    Ptr = stripOuterBitCasts(Ptr);
     if (auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
       if (GEP->getNumIndices() < 2)
         return true;
@@ -736,8 +764,13 @@ public:
                "Struct barrier AggType must resolve to a sized struct.", &Call);
       } else if (Dst->getType()->isOpaquePointerTy()) {
         ST = dyn_cast_or_null<StructType>(getCJPointeeType(Dst));
-        if (!ST)
-          ST = dyn_cast_or_null<StructType>(getCJPointeeType(Src));
+        auto *SrcST = dyn_cast_or_null<StructType>(getCJPointeeType(Src));
+        // Either end may describe an enclosing record at offset zero.
+        if (!ST || (SrcST && SrcST->isSized() && Size &&
+                    Size->getValue().getActiveBits() <= 64 &&
+                    DL.getTypeAllocSize(SrcST) ==
+                        TypeSize::Fixed(Size->getZExtValue())))
+          ST = SrcST;
       }
       if (ST && Dst->getType()->isOpaquePointerTy()) {
         Assert(ST->isSized() && !DL.getTypeAllocSize(ST).isScalable(),
@@ -798,12 +831,19 @@ public:
       if (!Call.getArgOperand(0)->getType()->isOpaquePointerTy())
         break;
       Type *Element = nullptr;
-      for (Value *Ptr : {getDest(&Call), getSource(&Call)}) {
+      for (unsigned Arg : {ArrayCopy::DstObj, ArrayCopy::DstPtr,
+                           ArrayCopy::SrcObj, ArrayCopy::SrcPtr}) {
+        Value *Ptr = Call.getArgOperand(Arg);
         Assert(!hasConflictingArrayLayout(Ptr),
                "Array copy GEP disagrees with the known array layout.", &Call);
-        Type *Ty = getUniqueArrayLayoutElementType(Ptr, true);
-        if (!Ty)
-          Ty = getUniqueArrayLayoutElementType(Ptr);
+        Type *Ty;
+        if (Arg == ArrayCopy::DstObj || Arg == ArrayCopy::SrcObj) {
+          Ty = getArrayLayoutElementType(getCJPointeeType(Ptr));
+        } else {
+          Ty = getUniqueArrayLayoutElementType(Ptr, true);
+          if (!Ty)
+            Ty = getUniqueArrayLayoutElementType(Ptr);
+        }
         if (!Ty)
           continue;
         Assert(IID != Intrinsic::cj_array_copy_ref || isGCPointerType(Ty),
@@ -861,10 +901,8 @@ public:
                  "Bare memcpy/memmove of reference payload must use "
                  "cj_array_copy_ref or another typed GC barrier.",
                  &Call);
-          if (!ConstantSize)
-            continue;
           KnownCarrierRange Range =
-              classifyKnownFieldCarrierRange(Ptr, ConstantSize->getZExtValue());
+              classifyKnownFieldCarrierRange(Ptr, ConstantSize);
           Assert(Range != KnownCarrierRange::ContainsReference,
                  "Bare memcpy/memmove of reference payload must use "
                  "cj_array_copy_ref or another typed GC barrier.",
@@ -916,7 +954,7 @@ public:
           // The cast's Plain pointee cannot overrule an independently known
           // allocation layout. Keep this check local to this admission family.
           KnownCarrierRange Range = classifyKnownFieldCarrierRange(
-              Src, cast<ConstantInt>(Copy->getLength())->getZExtValue());
+              Src, cast<ConstantInt>(Copy->getLength()));
           if (Range == KnownCarrierRange::ContainsReference) {
             checkFailed("Bare memcpy/memmove of reference payload must use "
                         "cj_array_copy_ref or another typed GC barrier.",
@@ -1775,6 +1813,20 @@ private:
     return nullptr;
   }
 
+  Type *getArrayLayoutElementType(Type *Ty) {
+    auto *Layout = dyn_cast_or_null<StructType>(Ty);
+    if (!Layout || !Layout->hasName() ||
+        !Layout->getName().startswith("ArrayLayout.") ||
+        Layout->getNumElements() != 2)
+      return nullptr;
+    auto *Base = dyn_cast<StructType>(Layout->getElementType(0));
+    auto *Tail = dyn_cast<ArrayType>(Layout->getElementType(1));
+    if (!Base || !Base->hasName() || Base->getName() != "ArrayBase" || !Tail ||
+        Tail->getNumElements() != 0)
+      return nullptr;
+    return Tail->getElementType();
+  }
+
   // Recover E from one unique
   //   %ArrayLayout.T = type { %ArrayBase, [0 x E] }
   // payload-selection GEP in a pointer-identity chain.  GEPs after the
@@ -1801,31 +1853,18 @@ private:
       if (!GEP)
         break;
 
-      auto *LayoutTy = dyn_cast<StructType>(GEP->getSourceElementType());
-      ArrayType *FlexibleArrayTy = nullptr;
-      bool IsPayloadSelector = false;
-      if (LayoutTy && LayoutTy->hasName() &&
-          LayoutTy->getName().startswith("ArrayLayout.") &&
-          LayoutTy->getNumElements() == 2) {
-        auto *ArrayBaseTy = dyn_cast<StructType>(LayoutTy->getElementType(0));
-        FlexibleArrayTy = dyn_cast<ArrayType>(LayoutTy->getElementType(1));
-        unsigned NumIdx = GEP->getNumIndices();
-        unsigned Wanted = RequireIndexedElement ? 3u : 2u;
-        auto Index = GEP->idx_begin();
-        auto *Zero = NumIdx == Wanted ? dyn_cast<ConstantInt>(Index->get())
-                                      : nullptr;
-        auto *One = Zero ? dyn_cast<ConstantInt>((++Index)->get()) : nullptr;
-        IsPayloadSelector =
-            ArrayBaseTy && ArrayBaseTy->hasName() &&
-            ArrayBaseTy->getName() == "ArrayBase" && FlexibleArrayTy &&
-            FlexibleArrayTy->getNumElements() == 0 && Zero && Zero->isZero() &&
-            One && One->isOne();
+      Type *SelectedTy = nullptr;
+      if (GEP->getNumIndices() == (RequireIndexedElement ? 3u : 2u)) {
+        auto *First = dyn_cast<ConstantInt>(GEP->getOperand(1));
+        auto *Field = dyn_cast<ConstantInt>(GEP->getOperand(2));
+        if (First && First->isZero() && Field && Field->isOne())
+          SelectedTy = getArrayLayoutElementType(GEP->getSourceElementType());
       }
 
-      if (IsPayloadSelector) {
+      if (SelectedTy) {
         if (ElementTy)
           return nullptr;
-        ElementTy = FlexibleArrayTy->getElementType();
+        ElementTy = SelectedTy;
         for (const GEPOperator *Descendant : DescendantGEPs) {
           Type *IndexedTy = Descendant->getSourceElementType();
           if (IndexedTy != ElementTy && !IndexedTy->isIntegerTy(8))
@@ -2654,10 +2693,12 @@ private:
     return KnownCarrierRange::Unknown;
   }
 
-  KnownCarrierRange classifyKnownFieldCarrierRange(Value *Root, uint64_t Size) {
+  KnownCarrierRange classifyKnownFieldCarrierRange(Value *Root,
+                                                 ConstantInt *CopySize) {
     unsigned Bits = DL.getIndexTypeSizeInBits(Root->getType());
     APInt Offset(Bits, 0);
     bool Invalid = false;
+    bool DynamicOffset = false;
     while (true) {
       if (auto *Cast = dyn_cast<BitCastOperator>(Root)) {
         Root = Cast->getOperand(0);
@@ -2668,8 +2709,10 @@ private:
         break;
       for (auto I = gep_type_begin(GEP), E = gep_type_end(GEP); I != E; ++I) {
         auto *Index = dyn_cast<ConstantInt>(I.getOperand());
-        if (!Index)
-          return KnownCarrierRange::Unknown;
+        if (!Index) {
+          DynamicOffset = true;
+          continue;
+        }
         APInt Delta(Bits, 0);
         if (StructType *ST = I.getStructTypeOrNull()) {
           uint64_t FieldOffset =
@@ -2678,8 +2721,10 @@ private:
           Delta = APInt(Bits, FieldOffset);
         } else {
           TypeSize Stride = DL.getTypeAllocSize(I.getIndexedType());
-          if (Stride.isScalable())
-            return KnownCarrierRange::Unknown;
+          if (Stride.isScalable()) {
+            DynamicOffset = true;
+            continue;
+          }
           Invalid |= !Index->getValue().isSignedIntN(Bits) ||
                      !APInt(65, Stride.getFixedSize()).isSignedIntN(Bits);
           bool Overflow = false;
@@ -2695,9 +2740,22 @@ private:
     }
     StructType *Layout = nullptr;
     IntrinsicInst *Allocation = getKnownHeapAllocation(Root, Layout);
-    if (!Allocation ||
-        Allocation->getIntrinsicID() != Intrinsic::cj_malloc_object ||
-        !Layout->isSized())
+    if (!Allocation || !Layout->isSized())
+      return KnownCarrierRange::Unknown;
+    if (Allocation->getIntrinsicID() == Intrinsic::cj_malloc_array) {
+      Type *Element = getArrayLayoutElementType(Layout);
+      if (!Element || !containsGCPtrType(Element))
+        return KnownCarrierRange::Unknown;
+      if (Invalid || (!DynamicOffset && Offset.isNegative()))
+        return KnownCarrierRange::Invalid;
+      // A dynamic range can reach the payload. A known header-only copy
+      // does not touch any elements.
+      if (DynamicOffset || Offset.uge(ArrayHeadSize) || !CopySize ||
+          CopySize->getZExtValue() > ArrayHeadSize - Offset.getZExtValue())
+        return KnownCarrierRange::ContainsReference;
+      return KnownCarrierRange::NoReference;
+    }
+    if (!CopySize || DynamicOffset)
       return KnownCarrierRange::Unknown;
     auto *AllocationSize =
         dyn_cast<ConstantInt>(Allocation->getArgOperand(1));
@@ -2717,6 +2775,7 @@ private:
       return KnownCarrierRange::Invalid;
     uint64_t Begin = Offset.getZExtValue() - HeaderSize;
 
+    uint64_t Size = CopySize->getZExtValue();
     if (Begin > PayloadSize || Size > PayloadSize - Begin)
       return KnownCarrierRange::Invalid;
     return classifyKnownLayoutRange(Layout, Begin, Begin + Size);
@@ -2857,6 +2916,7 @@ private:
       return Ty;
     if (!isa<Argument>(Root) || Root->getType()->getPointerAddressSpace() != 0)
       return nullptr;
+    Address = stripOuterBitCasts(Address);
     Type *EnclosingTy = nullptr;
     while (auto *GEP = dyn_cast<GEPOperator>(Address)) {
       if (EnclosingTy && GEP->getResultElementType() != EnclosingTy)

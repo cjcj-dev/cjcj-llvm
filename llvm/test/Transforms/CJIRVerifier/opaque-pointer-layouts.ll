@@ -71,8 +71,70 @@ define void @forward_record(ptr noalias sret(%Record) %out, ptr noalias %in) gc 
   ret void
 }
 
+%TypeInfo = type { i64 }
+@ti = external global %TypeInfo
+@StringData = constant %Plain zeroinitializer
+
+define ptr addrspace(1) @reload_typeinfo() gc "cangjie" {
+  %slot = alloca ptr
+  store ptr @ti, ptr %slot
+  %info = load ptr, ptr %slot
+  %obj = call ptr addrspace(1) @CJ_MCC_NewObject(ptr %info, i32 24)
+  ret ptr addrspace(1) %obj
+}
+
+define ptr addrspace(1) @reload_string_data() gc "cangjie" {
+  %slot = alloca ptr addrspace(1)
+  store ptr addrspace(1) addrspacecast (ptr @StringData to ptr addrspace(1)), ptr %slot
+  %ref = load ptr addrspace(1), ptr %slot
+  ret ptr addrspace(1) %ref
+}
+
+define void @debug_slot() gc "cangjie" !dbg !5 {
+  %s = alloca %Plain
+  %slot = alloca ptr addrspace(1)
+  %ref = addrspacecast ptr %s to ptr addrspace(1)
+  store ptr addrspace(1) %ref, ptr %slot
+  call void @llvm.dbg.declare(metadata ptr %slot, metadata !8, metadata !DIExpression()), !dbg !9
+  ret void
+}
+
+define void @bitcast_forward(ptr noalias sret(%Record) %out, ptr noalias %in) gc "cangjie" {
+  %record = getelementptr %Record, ptr %in, i32 0
+  %src = bitcast ptr %record to ptr
+  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %src, i64 16, i1 false)
+  ret void
+}
+
+define void @bitcast_subobject(ptr noalias %in) gc "cangjie" {
+  %dst = alloca %Record
+  call void @llvm.cj.memset(ptr %dst, i8 0, i64 16, i1 false)
+  %field = getelementptr %Outer, ptr %in, i32 0, i32 1
+  %src = bitcast ptr %field to ptr
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  ret void
+}
+
+%FirstRecord = type { %Record, i64 }
+define void @unannotated_first_record(ptr addrspace(1) %owner) gc "cangjie" {
+  %dst = alloca %FirstRecord
+  call void @llvm.cj.memset(ptr %dst, i8 0, i64 24, i1 false)
+  %payload = getelementptr ptr, ptr addrspace(1) %owner, i32 1
+  %src = getelementptr %Record, ptr addrspace(1) %payload, i32 0
+  call void @llvm.cj.gcread.struct(ptr %dst, ptr addrspace(1) %owner, ptr addrspace(1) %src, i64 16)
+  ret void
+}
+
+%RecordArray = type { [2 x %Record] }
+@records = global %RecordArray zeroinitializer
+define void @first_array_record() gc "cangjie" {
+  call void @llvm.cj.gcwrite.static.struct(ptr @records, ptr @shared, i64 16), !AggType !0
+  ret void
+}
+
 declare void @llvm.cj.array.copy.ref.i64(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), i64)
 declare void @llvm.cj.gcwrite.struct.p0.i64(ptr addrspace(1), ptr addrspace(1), ptr, i64)
+declare void @llvm.dbg.declare(metadata, metadata, metadata)
 declare void @use_aggregate(ptr addrspace(1))
 declare ptr addrspace(1) @CJ_MCC_NewObject(ptr, i32)
 declare void @llvm.cj.memset(ptr, i8, i64, i1)
@@ -85,3 +147,15 @@ declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
 declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1)
 
 !0 = !{!"Record"}
+
+!llvm.dbg.cu = !{!1}
+!llvm.module.flags = !{!4}
+!1 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus, file: !2, producer: "cangjie", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!2 = !DIFile(filename: "slot.cj", directory: ".")
+!3 = !{null}
+!4 = !{i32 2, !"Debug Info Version", i32 3}
+!5 = distinct !DISubprogram(name: "debug_slot", scope: !2, file: !2, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !1)
+!6 = !DISubroutineType(types: !3)
+!7 = !DIBasicType(name: "object", size: 64, encoding: DW_ATE_address)
+!8 = !DILocalVariable(name: "s", scope: !5, file: !2, line: 1, type: !7)
+!9 = !DILocation(line: 1, column: 1, scope: !5)

@@ -14,7 +14,22 @@
 ; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/no-ref-layout.ll 2>&1 | FileCheck %s --check-prefixes=NOREFLAYOUT,ABORT
 ; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/scalar-cast.ll 2>&1 | FileCheck %s --check-prefixes=SCALARCAST,ABORT
 ; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/stack-byte.ll 2>&1 | FileCheck %s --check-prefixes=BYTE,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/malloc_array_memcpy.ll 2>&1 | FileCheck %s --check-prefixes=ARRAYMEMCPY,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/dynamic_array_memcpy.ll 2>&1 | FileCheck %s --check-prefixes=DYNARRAY,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/plain_array_dst.ll 2>&1 | FileCheck %s --check-prefixes=PLAINDST,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/plain_array_src.ll 2>&1 | FileCheck %s --check-prefixes=PLAINSRC,ABORT
+; RUN: not --crash opt -opaque-pointers -passes=cj-ir-verifier -disable-output %t/bitcast_barrier.ll 2>&1 | FileCheck %s --check-prefixes=CASTBARRIER,ABORT
 
+; ARRAYMEMCPY: Bare memcpy/memmove of reference payload must use
+; ARRAYMEMCPY: in function malloc_array_memcpy
+; DYNARRAY: Bare memcpy/memmove of reference payload must use
+; DYNARRAY: in function dynamic_array_memcpy
+; PLAINDST: Reference array copy requires addrspace(1) elements.
+; PLAINDST: in function plain_array_dst
+; PLAINSRC: Reference array copy requires addrspace(1) elements.
+; PLAINSRC: in function plain_array_src
+; CASTBARRIER: Struct barrier AggType disagrees with operand layout.
+; CASTBARRIER: in function bitcast_barrier
 ; BYTE: Store disagrees with the GC slots in stack storage.
 ; BYTE: in function stack_byte
 ; REFSLOT: Reference barrier requires an addrspace(1) reference slot.
@@ -193,3 +208,77 @@ define void @stack_byte() gc "cangjie" {
   ret void
 }
 declare void @llvm.cj.memset(ptr, i8, i64, i1)
+
+;--- malloc_array_memcpy.ll
+%ArrayBase = type { ptr, i64 }
+%ArrayLayout.Refs = type { %ArrayBase, [0 x ptr addrspace(1)] }
+@layout = external global %ArrayLayout.Refs
+@ti = external global i8, !RelatedType !0
+define void @malloc_array_memcpy(i64 %count, ptr %dst) gc "cangjie" {
+  %arr = call ptr addrspace(1) @llvm.cj.malloc.array(ptr @ti, i64 %count, i64 8)
+  %src = getelementptr i8, ptr addrspace(1) %arr, i64 16
+  call void @llvm.memcpy.p0.p1.i64(ptr %dst, ptr addrspace(1) %src, i64 8, i1 false)
+  ret void
+}
+declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
+declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
+!0 = !{!"ArrayLayout.Refs"}
+
+;--- dynamic_array_memcpy.ll
+%Record = type { i64, ptr addrspace(1) }
+%ArrayBase = type { ptr, i64 }
+%ArrayLayout.Records = type { %ArrayBase, [0 x %Record] }
+@layout = external global %ArrayLayout.Records
+@ti = external global i8, !RelatedType !0
+define void @dynamic_array_memcpy(i64 %count, i64 %offset, i64 %size, ptr %src) gc "cangjie" {
+  %arr = call ptr addrspace(1) @llvm.cj.malloc.array(ptr @ti, i64 %count, i64 16)
+  %dst = getelementptr i8, ptr addrspace(1) %arr, i64 %offset
+  call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) %dst, ptr %src, i64 %size, i1 false)
+  ret void
+}
+declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
+declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1)
+!0 = !{!"ArrayLayout.Records"}
+
+;--- plain_array_dst.ll
+%ArrayBase = type { ptr, i64 }
+%ArrayLayout.Plain = type { %ArrayBase, [0 x i64] }
+@layout = external global %ArrayLayout.Plain
+@ti = external global i8, !RelatedType !0
+define void @plain_array_dst(ptr addrspace(1) %other, ptr addrspace(1) %data) gc "cangjie" {
+  %arr = call ptr addrspace(1) @llvm.cj.malloc.array(ptr @ti, i64 2, i64 8)
+  %slot = getelementptr i8, ptr addrspace(1) %arr, i64 16
+  call void @llvm.cj.array.copy.ref.i64(ptr addrspace(1) %arr, ptr addrspace(1) %slot, ptr addrspace(1) %other, ptr addrspace(1) %data, i64 8)
+  ret void
+}
+declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
+declare void @llvm.cj.array.copy.ref.i64(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), i64)
+!0 = !{!"ArrayLayout.Plain"}
+
+;--- plain_array_src.ll
+%ArrayBase = type { ptr, i64 }
+%ArrayLayout.Plain = type { %ArrayBase, [0 x i64] }
+@layout = external global %ArrayLayout.Plain
+@ti = external global i8, !RelatedType !0
+define void @plain_array_src(ptr addrspace(1) %other, ptr addrspace(1) %data) gc "cangjie" {
+  %arr = call ptr addrspace(1) @llvm.cj.malloc.array(ptr @ti, i64 2, i64 8)
+  %slot = getelementptr i8, ptr addrspace(1) %arr, i64 16
+  call void @llvm.cj.array.copy.ref.i64(ptr addrspace(1) %other, ptr addrspace(1) %data, ptr addrspace(1) %arr, ptr addrspace(1) %slot, i64 8)
+  ret void
+}
+declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
+declare void @llvm.cj.array.copy.ref.i64(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), i64)
+!0 = !{!"ArrayLayout.Plain"}
+
+;--- bitcast_barrier.ll
+%Record = type { ptr addrspace(1) }
+%Plain = type { i64, i64 }
+@record = global %Record zeroinitializer
+define void @bitcast_barrier(ptr %base) gc "cangjie" {
+  %field = getelementptr %Plain, ptr %base, i32 0, i32 1
+  %src = bitcast ptr %field to ptr
+  call void @llvm.cj.gcwrite.static.struct(ptr @record, ptr %src, i64 8), !AggType !0
+  ret void
+}
+declare void @llvm.cj.gcwrite.static.struct(ptr, ptr, i64)
+!0 = !{!"Record"}
