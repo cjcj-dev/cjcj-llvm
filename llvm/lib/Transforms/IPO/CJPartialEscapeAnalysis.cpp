@@ -28,11 +28,13 @@
 #include "llvm/Analysis/LazyCallGraph.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstVisitor.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
@@ -156,6 +158,8 @@ Type *getAllocaType(GlobalVariable *Klass, bool &HasRef, uint32_t &AS,
   Module *M = Klass->getParent();
   LLVMContext &C = M->getContext();
   StructType *ST = getTypeLayoutType(Klass);
+  if (!ST || !ST->isSized())
+    return nullptr;
   const DataLayout &DL = M->getDataLayout();
   uint32_t ObjSize =
       static_cast<unsigned>(DL.getTypeAllocSize(ST).getFixedSize());
@@ -376,9 +380,9 @@ private:
   }
 
   // Alignment that may be promised for a struct/array copy operand. On 64-bit
-  // native targets the 8-byte header makes 8 the existing contract. With the
-  // compact Wasm header the payload starts at +4 and the array elements
-  // at +12, so derive it from the constant offset to the stack object, or else
+  // native targets the 8-byte header makes 8 the existing contract. On wasm32
+  // the payload starts at byte 8 and the array elements at byte 16. Derive
+  // alignment from the constant offset to the stack object, or else
   // from what is known about the pointer (byte-sized fields may be at any
   // offset).
   Align getAccessAlign(Value *Ptr, Instruction &CxtI) {
@@ -507,8 +511,11 @@ private:
   Type *getObjAllocaType(Type *LayoutType) {
     LLVMContext &C = M->getContext();
     const DataLayout &DL = M->getDataLayout();
-    auto *KlassType = StructType::getTypeByName(C, "TypeInfo");
-    SmallVector<Type *, 3> Elems{KlassType->getPointerTo()};
+    Type *HeaderType = Type::getInt8PtrTy(C);
+    if (C.supportsTypedPointers())
+      if (auto *KlassType = StructType::getTypeByName(C, "TypeInfo"))
+        HeaderType = KlassType->getPointerTo();
+    SmallVector<Type *, 3> Elems{HeaderType};
     if (isWasm32Module(*M))
       Elems.push_back(Type::getInt32Ty(C));
     unsigned LayoutIndex = Elems.size();
@@ -546,16 +553,15 @@ private:
       SmallVector<Value *, 2> GEPIndices;
       GEPIndices.push_back(IRB.getInt32(0));
       GEPIndices.push_back(IRB.getInt32(isWasm32Module(*M) ? 2 : 1));
-      auto SizeP = IRB.CreateInBoundsGEP(
-          NewInst->getType()->getNonOpaquePointerElementType(), NewInst,
-          GEPIndices);
+      auto *SizeP = IRB.CreateInBoundsGEP(NewInst->getAllocatedType(), NewInst,
+                                         GEPIndices);
       SmallVector<Value *, 2> GEPSizeIndices;
       GEPSizeIndices.push_back(IRB.getInt32(0));
       GEPSizeIndices.push_back(IRB.getInt32(0));
       GEPSizeIndices.push_back(IRB.getInt32(0));
-      auto SizeP64 = IRB.CreateInBoundsGEP(
-          SizeP->getType()->getNonOpaquePointerElementType(), SizeP,
-          GEPSizeIndices);
+      Type *SizePType = GetElementPtrInst::getIndexedType(
+          NewInst->getAllocatedType(), GEPIndices);
+      auto *SizeP64 = IRB.CreateInBoundsGEP(SizePType, SizeP, GEPSizeIndices);
       // The length follows the 8-byte wasm32 object header.
       IRB.CreateAlignedStore(I->getOperand(1), SizeP64,
                              getPayloadAlign(*M)); // store array size
@@ -1010,6 +1016,25 @@ static bool isValueInvalid(Value *V) {
   return V->getValueID() == llvm::Value::ConstantPointerNullVal;
 }
 
+static bool mayAccessGCReferences(Value *V) {
+  auto *PT = dyn_cast<PointerType>(V->getType());
+  if (!PT)
+    return false;
+  if (isGCPointerType(PT))
+    return true;
+  if (!PT->isOpaque())
+    return isMemoryContainsGCPtrType(PT);
+
+  Value *Base = findMemoryBasePointer(V);
+  if (isGCPointerType(Base->getType()))
+    return true;
+  if (Type *AccessType = getCJPointeeType(V))
+    if (containsGCPtrType(AccessType))
+      return true;
+  Type *BaseType = getCJPointeeType(Base);
+  return !BaseType || containsGCPtrType(BaseType);
+}
+
 class EADepthImpl : public InstVisitor<EADepthImpl> {
   // Befriend the base class so it can delegate to private visit methods.
   friend class InstVisitor<EADepthImpl>;
@@ -1246,14 +1271,10 @@ public:
 
   ObjectLocation *getOrCreateLocation(Value *V) {
     if (!dyn_cast<Argument>(V) && !dyn_cast<Instruction>(V)) {
-      if (isa<GlobalVariable>(V) || isa<ConstantExpr>(V)) {
+      if (isa<GlobalVariable, ConstantExpr>(V) && V->getType()->isPointerTy()) {
         Value *Base = findMemoryBasePointer(V);
-        PointerType *PT = dyn_cast<PointerType>(Base->getType());
-        if (PT == nullptr) {
-          return nullptr;
-        }
-        Type *PointeeType = PT->getNonOpaquePointerElementType();
-        if (containsGCPtrType(PointeeType)) {
+        Type *PointeeType = getCJPointeeType(Base);
+        if (!PointeeType || containsGCPtrType(PointeeType)) {
           return HeapLoc;
         }
       }
@@ -1636,8 +1657,7 @@ private:
       }
     }
 
-    if (isGCPointerType(I->getType()) ||
-        isMemoryContainsGCPtrType(I->getType())) {
+    if (mayAccessGCReferences(I)) {
       if (auto Loc = getOrCreateLocation(I)) {
         markEscaped(Loc, I);
       }
@@ -1651,8 +1671,7 @@ private:
     for (unsigned i = IsClosureCall; i < I->getNumOperands() - IsClosureCall;
          i++) {
       auto V = I->getOperand(i);
-      if (!(isGCPointerType(V->getType()) ||
-          isMemoryContainsGCPtrType(V->getType())))
+      if (!mayAccessGCReferences(V))
         continue;
       if (auto Loc = getOrCreateLocation(V)) {
         markEscaped(Loc, I);
@@ -2557,18 +2576,18 @@ Value *CJEscapeAnalysis::getBaseValue(Value *CV, int &Offset) {
       if (isa<IntToPtrInst>(V)) {
         V = CI->getOperand(0);
       }
-    } else if (auto *GEPI = dyn_cast<GetElementPtrInst>(V)) {
-      APInt GEPOffset(GEPI->getModule()->getDataLayout().getIndexSizeInBits(
-                          GEPI->getPointerAddressSpace()),
-                      0);
-      if (GEPI->accumulateConstantOffset(GEPI->getModule()->getDataLayout(),
-                                         GEPOffset)) {
+    } else if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+      const DataLayout &DL = ProcessedFunc->getParent()->getDataLayout();
+      APInt GEPOffset(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+      if (GEP->accumulateConstantOffset(DL, GEPOffset)) {
         Offset += GEPOffset.getZExtValue();
       } else {
         InfoEscapeInfo = true;
       }
-      V = GEPI->getPointerOperand();
+      V = GEP->getPointerOperand();
     } else if (auto *CE = dyn_cast<ConstantExpr>(V)) {
+      if (CE->getOpcode() == Instruction::IntToPtr)
+        break;
       V = CE->getOperand(0);
     } else {
       break;
@@ -2587,12 +2606,8 @@ bool CJEscapeAnalysis::isEscapedValue(Value *V) {
     return true;
   }
   if (isa<GlobalVariable>(Base) || isa<ConstantExpr>(Base)) {
-    if (auto PT = dyn_cast<PointerType>(Base->getType())) {
-      if (!containsGCPtrType(PT->getNonOpaquePointerElementType())) {
-        return false;
-      }
-    }
-    return true;
+    Type *PointeeType = getCJPointeeType(Base);
+    return !PointeeType || containsGCPtrType(PointeeType);
   }
   return false;
 }
@@ -3164,7 +3179,7 @@ public:
     GCPtr *GV = GCPtr::create(getBaseValue(V, Off), *this, LI);
     if (GP == nullptr || GV == nullptr)
       return;
-    unsigned Size = 0;
+    uint64_t Size = 0;
     const DataLayout &DL = M->getDataLayout();
     StructType *ST = nullptr;
     if (isa<LoadInst>(I)) {
@@ -3180,22 +3195,50 @@ public:
       bindInfoEscape(GP, GV, I->getParent());
       return;
     } else if (Size == 0) {
-      Size = CSI->getZExtValue();
+      Size = CSI->getLimitedValue();
     }
-    Type *CopyType = nullptr;
+    if (Size == 0)
+      return;
 
     SmallVector<uint64_t, 8> RefOffsets;
     Value *BaseV = getBaseValue(V, Off);
-    int BeginOff = Off;
-    if (ST != nullptr) {
-      CopyType = ST;
-      BeginOff = 0;
-    } else {
-      if (!isa<PointerType>(BaseV->getType())) {
-        return;
+    uint64_t BeginOff = 0;
+    Type *CopyType = ST;
+    if (!CopyType) {
+      BeginOff = Off;
+      if (V->getContext().supportsTypedPointers()) {
+        if (auto *PT = dyn_cast<PointerType>(BaseV->getType()))
+          CopyType = getCJTypedPointeeType(PT);
+      } else {
+        CopyType = getCJPointeeType(BaseV);
+        // A managed allocation's layout describes its payload, which can
+        // start past the base address. An explicit GEP describes the copy
+        // origin and lets us use offsets relative to that origin instead.
+        if (isa<CallBase>(BaseV) && isGCPointerType(BaseV->getType()))
+          CopyType = nullptr;
+        if (!isa_and_nonnull<StructType>(CopyType)) {
+          Value *Access = V;
+          while (isa<BitCastOperator, AddrSpaceCastOperator>(Access))
+            Access = cast<Operator>(Access)->getOperand(0);
+          if (auto *GEP = dyn_cast<GEPOperator>(Access)) {
+            Type *ResultType = GEP->getResultElementType();
+            if (ResultType->isStructTy()) {
+              CopyType = ResultType;
+              BeginOff = 0;
+            }
+          }
+        }
+        if (isa_and_nonnull<StructType>(CopyType) &&
+            (!CopyType->isSized() || Size > UINT32_MAX ||
+             BeginOff + Size > DL.getTypeAllocSize(CopyType).getFixedSize()))
+          CopyType = nullptr;
       }
-      CopyType =
-          cast<PointerType>(BaseV->getType())->getNonOpaquePointerElementType();
+    }
+    if (!CopyType || Size > UINT32_MAX - BeginOff) {
+      // The copy can transfer references at offsets we cannot enumerate.
+      setInfoEscaped(GP, I->getParent());
+      setInfoEscaped(GV, I->getParent());
+      return;
     }
     if (auto *CopyST = dyn_cast<StructType>(CopyType)) {
       if (!containsGCPtrType(CopyST)) {
@@ -3383,8 +3426,7 @@ public:
 
     for (unsigned Idx = 0; Idx < I->getNumOperands(); Idx++) {
       auto V = I->getOperand(Idx);
-      if (!(isGCPointerType(V->getType()) ||
-            isMemoryContainsGCPtrType(V->getType())))
+      if (!mayAccessGCReferences(V))
         continue;
       GCPtr *Base = GCPtr::create(getBaseValue(V, Offset), *this, LI);
       if (Base != nullptr) {
