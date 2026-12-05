@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/IR/CJStructTypeGCInfo.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Triple.h"
 
 #include "llvm/IR/Instructions.h"
@@ -56,6 +57,22 @@ Type *llvm::getCJPointeeType(const Value *V, const CallBase *Site) {
       return Ty;
     if (auto *Ty = Arg->getParamByValType())
       return Ty;
+    // Known-size Cangjie value parameters retain their layout by name when
+    // opaque pointers erase the pointee type.
+    if (Arg->getType()->isOpaquePointerTy() &&
+        Arg->getType()->getPointerAddressSpace() == 0) {
+      Attribute Attr = Arg->getParent()->getAttributes().getParamAttr(
+          Arg->getArgNo(), "cj-agg-type");
+      if (Attr.isValid()) {
+        StringRef Name = Attr.getValueAsString();
+        auto *ST = StructType::getTypeByName(C, Name);
+        if (!ST && Name.consume_front("%"))
+          ST = StructType::getTypeByName(C, Name);
+        SmallPtrSet<Type *, 8> Visited;
+        if (ST && ST->isSized(&Visited))
+          return ST;
+      }
+    }
   }
   if (auto *CB = dyn_cast<CallBase>(V)) {
     if (auto *Ty = getNamedLayout(C, CB->getMetadata("gc_type")))

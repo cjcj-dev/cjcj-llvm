@@ -15,6 +15,7 @@
 
 #include "llvm/Transforms/Scalar/CJIRVerifier.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -131,6 +132,35 @@ static Type *getAccessType(const Value *V) {
     if (Type *Ty = Arg->getParamByRefType())
       return Ty;
   return getCJPointeeType(V);
+}
+
+// Generic instantiations can give each level of the same aggregate layout a
+// distinct name. Compare the aggregate DAG without following pointer leaves.
+static bool hasIdenticalStructLayout(const Type *A, const Type *B) {
+  using TypePair = std::pair<const Type *, const Type *>;
+  SmallVector<TypePair, 8> Worklist{{A, B}};
+  SmallDenseSet<TypePair, 8> Seen;
+  while (!Worklist.empty()) {
+    std::tie(A, B) = Worklist.pop_back_val();
+    if (A == B || !Seen.insert({A, B}).second)
+      continue;
+    if (auto *SA = dyn_cast<StructType>(A)) {
+      auto *SB = dyn_cast<StructType>(B);
+      if (!SB || SA->isOpaque() || SB->isOpaque() ||
+          SA->isPacked() != SB->isPacked() ||
+          SA->getNumElements() != SB->getNumElements())
+        return false;
+      for (unsigned I = 0; I != SA->getNumElements(); ++I)
+        Worklist.emplace_back(SA->getElementType(I), SB->getElementType(I));
+      continue;
+    }
+    auto *AA = dyn_cast<ArrayType>(A);
+    auto *AB = dyn_cast<ArrayType>(B);
+    if (!AA || !AB || AA->getNumElements() != AB->getNumElements())
+      return false;
+    Worklist.emplace_back(AA->getElementType(), AB->getElementType());
+  }
+  return true;
 }
 
 static Value *stripOuterBitCasts(Value *Ptr) {
@@ -411,10 +441,13 @@ public:
                F.getArg(I));
       if (ArgAttrs.hasAttribute(Attribute::StructRet)) {
         Assert(I == 0, "sret is not on the first parameter!", F.getArg(I));
-        Assert(PT->getAddressSpace() == 0, "sret must use native storage.",
+        Type *SRetTy = F.getArg(I)->getParamStructRetType();
+        // Generic returns use i8 to describe a dynamically sized result slot.
+        Assert(PT->getAddressSpace() == 0 ||
+                   (PT->getAddressSpace() == 1 && SRetTy->isIntegerTy(8)),
+               "sret must use native storage.", F.getArg(I));
+        Assert(SRetTy->isSized(), "sret must describe sized storage.",
                F.getArg(I));
-        Assert(F.getArg(I)->getParamStructRetType()->isSized(),
-               "sret must describe sized storage.", F.getArg(I));
         HasSRet = true;
         continue;
       }
@@ -553,7 +586,7 @@ public:
     auto *ST = dyn_cast<StructType>(View);
     if (!ST || !ST->isSized())
       return false;
-    if (ST->isLayoutIdentical(Payload))
+    if (hasIdenticalStructLayout(ST, Payload))
       return true;
     const StructLayout *Layout = DL.getStructLayout(ST);
     for (unsigned I = 0; I != ST->getNumElements() &&
@@ -1896,7 +1929,7 @@ private:
       Value *Base = getObjectBeforeHeader(Ptr);
       Type *Known = getCJPointeeType(Base ? Base : Ptr);
       if (auto *ST = dyn_cast_or_null<StructType>(Known))
-        if (!ST->isLayoutIdentical(View))
+        if (!hasIdenticalStructLayout(ST, View))
           return true;
     }
   }
