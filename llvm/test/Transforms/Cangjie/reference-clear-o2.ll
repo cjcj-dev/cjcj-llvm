@@ -17,8 +17,8 @@ declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1 immarg)
 declare void @llvm.cj.gcwrite.struct.p0i8.i64(i8 addrspace(1)*, i8 addrspace(1)*, i8*, i64)
 
 ; CHECK-LABEL: define void @clear_entry40(
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 1)
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 1)
+; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref({{(i8 addrspace\(1\)\*|ptr addrspace\(1\))}} null, {{.*}}i32 1)
+; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref({{(i8 addrspace\(1\)\*|ptr addrspace\(1\))}} null, {{.*}}i32 1)
 ; CHECK-NOT: @llvm.cj.gcwrite.ref
 ; CHECK: ret void
 ; ASM-LABEL: clear_entry40:
@@ -47,8 +47,8 @@ define void @clear_entry40(i8 addrspace(1)* %base) gc "cangjie" {
 }
 
 ; CHECK-LABEL: define void @clear_entry48(
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 1)
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 1)
+; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref({{(i8 addrspace\(1\)\*|ptr addrspace\(1\))}} null, {{.*}}i32 1)
+; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref({{(i8 addrspace\(1\)\*|ptr addrspace\(1\))}} null, {{.*}}i32 1)
 ; CHECK-NOT: @llvm.cj.gcwrite.ref
 ; CHECK: ret void
 ; ASM-LABEL: clear_entry48:

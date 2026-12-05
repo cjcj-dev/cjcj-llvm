@@ -1,4 +1,5 @@
-; RUN: opt --passes='instcombine' --cangjie-pipeline -S < %s | FileCheck %s
+; RUN: opt -opaque-pointers=0 --passes='instcombine' --cangjie-pipeline -S < %s | FileCheck %s
+; RUN: opt -opaque-pointers --passes='instcombine' --cangjie-pipeline -S < %s | FileCheck %s --check-prefix=OPAQUE
 
 %ObjLayout.Object = type { i8* }
 %"ObjLayout._ZN11std$FS$core6ObjectE" = type { %ObjLayout.Object }
@@ -10,6 +11,10 @@
 declare i64 @"_ZN11std$FS$core6Extendl4nextEl"(i64, i64) gc "cangjie"
 
 define void @_ZN7default4mainEv(%record._ZN7default24Struct_1694636776828_218E* sret(%record._ZN7default24Struct_1694636776828_218E) %0, i8 addrspace(1)* %"$env") #1 gc "cangjie" {
+; OPAQUE-LABEL: @_ZN7default4mainEv(
+; OPAQUE: [[FIELD:%.*]] = getelementptr inbounds %"ObjLayout._ZN7default11$Auto_Env$0E", ptr addrspace(1) %"$env", i64 0, i32 1
+; OPAQUE: [[REF:%.*]] = load ptr addrspace(1), ptr addrspace(1) [[FIELD]], align 8
+; OPAQUE-NEXT: store ptr addrspace(1) [[REF]], ptr %0, align 8
 ; CHECK-LABEL: @_ZN7default4mainEv(
 ; CHECK-LABEL: entry
 ; CHECK-NEXT: %1 = bitcast i8 addrspace(1)* %"$env" to %"ObjLayout._ZN7default11$Auto_Env$0E" addrspace(1)*

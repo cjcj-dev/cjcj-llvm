@@ -21,6 +21,7 @@
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -645,6 +646,18 @@ void DeadArgumentEliminationPass::surveyFunction(const Function &F) {
       Result = surveyUses(&*AI, MaybeLiveArgUses);
     }
 
+    // An opaque GC parameter can be the base of the preceding record.
+    // Keep that dependency even when the record's liveness is still pending.
+    if (CJPipeline && ArgI && AI->getType()->isOpaquePointerTy() &&
+        isGCPointerType(AI->getType())) {
+      const Argument *Prev = F.getArg(ArgI - 1);
+      if (isGCPointerType(Prev->getType()) && !Prev->use_empty()) {
+        Type *Layout = getCJPointeeType(Prev);
+        if ((!Layout || Layout->isStructTy()) && Result != Live)
+          Result = markIfNotLive(createArg(&F, ArgI - 1), MaybeLiveArgUses);
+      }
+    }
+
     // Mark the result.
     markValue(createArg(&F, ArgI), Result, MaybeLiveArgUses);
     // Clear the vector again for the next iteration.
@@ -655,7 +668,7 @@ void DeadArgumentEliminationPass::surveyFunction(const Function &F) {
     if (CJPipeline) {
       Type *AT = AI->getType();
       if (isGCPointerType(AT) &&
-          AT->getNonOpaquePointerElementType()->isStructTy() &&
+          isa_and_nonnull<StructType>(getCJTypedPointeeType(cast<PointerType>(AT))) &&
           isLive(createArg(&F, ArgI))) {
         HasStructGCAlive = true;
         unsigned BasePtrIdx = ArgI + 1;
@@ -671,7 +684,8 @@ void DeadArgumentEliminationPass::surveyFunction(const Function &F) {
     }
   }
   // If all struct gcptr argument are dead, then remove record_mut attribute.
-  if (CJPipeline && !HasStructGCAlive && F.hasFnAttribute("record_mut"))
+  if (CJPipeline && F.getContext().supportsTypedPointers() &&
+      !HasStructGCAlive && F.hasFnAttribute("record_mut"))
     const_cast<Function &>(F).removeFnAttr("record_mut");
 }
 
@@ -757,6 +771,15 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
   // Don't modify fully live functions
   if (LiveFunctions.count(F))
     return false;
+
+  // In opaque IR a pair can become live after surveyFunction. Only drop
+  // record_mut once the receiver's final liveness is known.
+  if (CJPipeline && !F->getContext().supportsTypedPointers() &&
+      F->hasFnAttribute("record_mut")) {
+    unsigned Receiver = F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
+    if (!isLive(createArg(F, Receiver)))
+      F->removeFnAttr("record_mut");
+  }
 
   // Start by computing a new prototype for the function, which is the same as
   // the old function, but has fewer arguments and a different return type.

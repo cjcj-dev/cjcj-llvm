@@ -1249,12 +1249,7 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
     ActualCallee = DAG.getUNDEF(Callee.getValueType());
   } else {
     ActualCallee = Callee;
-    auto *FTy = dyn_cast_or_null<FunctionType>(
-        dyn_cast_or_null<PointerType>(I.getActualCalledOperand()->getType())
-            ->getElementType());
-    if (FTy != nullptr) {
-      VarArg = FTy->isVarArg();
-    }
+    VarArg = I.getActualFunctionType()->isVarArg();
   }
 
   StatepointLoweringInfo SI(DAG);

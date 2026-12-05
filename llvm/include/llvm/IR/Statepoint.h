@@ -130,21 +130,21 @@ public:
     return dyn_cast_or_null<Function>(getActualCalledOperand());
   }
 
-  /// Return the type of the value returned by the call underlying the
-  /// statepoint.
+  /// Return the wrapped signature, or null if the operand has no function type.
+  FunctionType *getActualFunctionType() const {
+    if (Type *Ty = getParamElementType(CalledFunctionPos))
+      return dyn_cast<FunctionType>(Ty);
+    if (Function *F = getActualCalledFunction())
+      return F->getFunctionType();
+    auto *PT = dyn_cast<PointerType>(getActualCalledOperand()->getType());
+    if (!PT || PT->isOpaque())
+      return nullptr;
+    return dyn_cast<FunctionType>(PT->getNonOpaquePointerElementType());
+  }
+
+  /// Return the type of the value returned by the wrapped call.
   Type *getActualReturnType() const {
-    Function *CalledFunction = getActualCalledFunction();
-    if (CalledFunction) {
-      return CalledFunction->getReturnType();
-    } else {
-      Type *TargetElemType = getParamElementType(CalledFunctionPos);
-      if (TargetElemType == nullptr) {
-        TargetElemType = getArgOperand(CalledFunctionPos)
-                             ->getType()
-                             ->getNonOpaquePointerElementType();
-      }
-      return cast<FunctionType>(TargetElemType)->getReturnType();
-    }
+    return getActualFunctionType()->getReturnType();
   }
 
   /// Return the number of arguments to the underlying call.

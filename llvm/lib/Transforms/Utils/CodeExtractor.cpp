@@ -28,6 +28,7 @@
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
@@ -625,6 +626,42 @@ bool CodeExtractor::isEligible() const {
   BasicBlock *Header = *Blocks.begin();
   Function *F = Header->getParent();
 
+  // Outlining changes the calling convention for struct pointers. If an
+  // opaque input or output has no layout, its base cannot be identified.
+  // Check before splitting blocks or modifying the caller.
+  if (CJPipeline && !F->getContext().supportsTypedPointers()) {
+    ValueSet Inputs, Outputs, Casts;
+    if (!findInputsOutputs(Inputs, Outputs, {}, Casts))
+      return false;
+    auto UnknownLayout = [](Value *V) {
+      return V->getType()->isPointerTy() && !getCJPointeeType(V);
+    };
+    if (any_of(Inputs, UnknownLayout) || any_of(Outputs, UnknownLayout))
+      return false;
+
+    // Splitting entry/exit PHIs or returns can create additional inputs and
+    // outputs. A merged pointer has no single layout for its base argument.
+    auto HasPointerPHI = [](BasicBlock *BB) {
+      return any_of(BB->phis(), [](PHINode &PN) {
+        return PN.getType()->isPointerTy();
+      });
+    };
+    if (HasPointerPHI(Header) &&
+        count_if(predecessors(Header),
+                 [&](BasicBlock *BB) { return !Blocks.count(BB); }) > 1)
+      return false;
+    for (BasicBlock *BB : Blocks) {
+      if (auto *Ret = dyn_cast<ReturnInst>(BB->getTerminator()))
+        if (Ret->getReturnValue() && UnknownLayout(Ret->getReturnValue()))
+          return false;
+      for (BasicBlock *Succ : successors(BB))
+        if (!Blocks.count(Succ) && HasPointerPHI(Succ) &&
+            count_if(predecessors(Succ),
+                     [&](BasicBlock *Pred) { return Blocks.count(Pred); }) > 1)
+          return false;
+    }
+  }
+
   // For functions with varargs, check that varargs handling is only done in the
   // outlined function, i.e vastart and vaend are only used in outlined blocks.
   if (AllowVarArgs && F->getFunctionType()->isVarArg()) {
@@ -663,13 +700,13 @@ static Value *findBaseValueAndCalculateGEPOffsets(Value *V, uint64_t &Offset) {
       }
       CV = Def;
     } else if (auto *GEP = dyn_cast<GetElementPtrInst>(CV)) {
-      APInt GEPOffset(64, 0);
-      if (!GEP->accumulateConstantOffset(GEP->getModule()->getDataLayout(),
-                                         GEPOffset)) {
+      const DataLayout &DL = GEP->getModule()->getDataLayout();
+      APInt GEPOffset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+      if (!GEP->accumulateConstantOffset(DL, GEPOffset)) {
         // we do not handle inconstant gep offset.
         return nullptr;
       }
-      Offset += GEPOffset.getZExtValue();
+      Offset += GEPOffset.getSExtValue();
       CV = GEP->getPointerOperand();
     } else {
       break;
@@ -683,11 +720,19 @@ static Value *findBaseValueAndCalculateGEPOffsets(Value *V, uint64_t &Offset) {
   return CV;
 }
 
+static Type *getExtractedPointeeType(Value *V) {
+  if (auto *PT = dyn_cast<PointerType>(V->getType())) {
+    if (Type *Ty = getCJTypedPointeeType(PT))
+      return Ty;
+    return getCJPointeeType(V);
+  }
+  return nullptr;
+}
+
 void CodeExtractor::insertStructBaseInArguments(Function *F, ValueSet &Values,
                                                 ValueMap &BasePtrCands) {
   for (Value *V : Values) {
-    if (isa<PointerType>(V->getType()) &&
-        V->getType()->getNonOpaquePointerElementType()->isStructTy()) {
+    if (isa_and_nonnull<StructType>(getExtractedPointeeType(V))) {
       // if V is a struct ptr in arguments, it cannot be the first one cause its
       // base ptr must be in front of itself. Therefor, I starts from 1.
       size_t I = 1;
@@ -713,8 +758,14 @@ bool CodeExtractor::findInputsOutputs(ValueSet &Inputs, ValueSet &Outputs,
   auto InsertValueOrBase = [&](Value *V) {
     // If a value is cast to addrspace(1)* but it is not a struct, insert its
     // base instead of the value itself.
-    if (isa<CastInst>(V) && isGCPointerType(V->getType()) &&
-        !V->getType()->getNonOpaquePointerElementType()->isStructTy()) {
+    if (isa<CastInst>(V) && isGCPointerType(V->getType())) {
+      Type *Layout = getExtractedPointeeType(V);
+      if (!Layout)
+        return false;
+      if (Layout->isStructTy()) {
+        Inputs.insert(V);
+        return true;
+      }
       uint64_t Offset = 0;
       if (Value *Base = findBaseValueAndCalculateGEPOffsets(V, Offset)) {
         Inputs.insert(Base);
@@ -728,15 +779,15 @@ bool CodeExtractor::findInputsOutputs(ValueSet &Inputs, ValueSet &Outputs,
     return true;
   };
 
-  bool Result = true;
   for (BasicBlock *BB : Blocks) {
     // If a used value is defined outside the region, it's an input.  If an
     // instruction is used outside the region, it's an output.
     for (Instruction &II : *BB) {
       for (auto &OI : II.operands()) {
         Value *V = OI;
-        if (!SinkCands.count(V) && definedInCaller(Blocks, V))
-          Result = InsertValueOrBase(V);
+        if (!SinkCands.count(V) && definedInCaller(Blocks, V) &&
+            !InsertValueOrBase(V))
+          return false;
       }
 
       for (User *U : II.users())
@@ -746,7 +797,7 @@ bool CodeExtractor::findInputsOutputs(ValueSet &Inputs, ValueSet &Outputs,
         }
     }
   }
-  return Result;
+  return true;
 }
 
 void CodeExtractor::findInputsOutputs(ValueSet &Inputs, ValueSet &Outputs,
@@ -1204,14 +1255,21 @@ Function *CodeExtractor::constructFunction(const ValueSet &Inputs,
         ++ArgNo;
       }
 
-      Type *SourceElementType =
-          Base->getType()->getNonOpaquePointerElementType();
+      auto *BaseTy = cast<PointerType>(Base->getType());
+      Type *SourceElementType = getCJTypedPointeeType(BaseTy);
+      // Offset is already in bytes. An opaque GEP can index i8 directly.
+      if (!SourceElementType)
+        SourceElementType = Type::getInt8Ty(M->getContext());
+      Type *IndexTy = BaseTy->isOpaque()
+                          ? M->getDataLayout().getIndexType(BaseTy)
+                          : Type::getInt32Ty(M->getContext());
       auto *NewGEP = GetElementPtrInst::CreateInBounds(
           SourceElementType, newFunction->getArg(ArgNo),
-          ConstantInt::get(M->getContext(), APInt(32, Offset)), "pi_gep",
-          InsertBefore);
-      RewriteVal = new BitCastInst(NewGEP, Bitcast->getType(), "pi_bitcastgep",
-                                   InsertBefore);
+          ConstantInt::get(IndexTy, Offset), "pi_gep", InsertBefore);
+      RewriteVal = NewGEP;
+      if (NewGEP->getType() != Bitcast->getType())
+        RewriteVal = CastInst::CreatePointerBitCastOrAddrSpaceCast(
+            NewGEP, Bitcast->getType(), "pi_bitcastgep", InsertBefore);
     }
 
     std::vector<User *> Users(Bitcast->user_begin(), Bitcast->user_end());

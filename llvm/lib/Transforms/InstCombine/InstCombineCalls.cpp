@@ -31,6 +31,7 @@
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -124,9 +125,23 @@ static bool hasUndefSource(AnyMemTransferInst *MI) {
 // If can find actual type, return it.
 // Others, return nullptr.
 static Type *getMatchedType(Value *V, const DataLayout &DL, uint64_t Size) {
-  APInt Offset(DL.getIndexSizeInBits(0u), 0);
+  APInt Offset(DL.getIndexTypeSizeInBits(V->getType()), 0);
   auto *Base = V->stripAndAccumulateConstantOffsets(DL, Offset, true);
-  Type *Ty = Base->getType()->getNonOpaquePointerElementType();
+  Type *Ty = getCJTypedPointeeType(cast<PointerType>(Base->getType()));
+  if (!Ty) {
+    // A GEP can describe the field even when its base is an opaque argument.
+    Ty = getCJPointeeType(Base);
+    if (!Ty) {
+      Ty = getCJPointeeType(V);
+      Offset = 0;
+    }
+    if (!Ty)
+      return nullptr;
+    Type *Element = Ty->isArrayTy() ? Ty->getArrayElementType() : Ty;
+    if (Element->isPointerTy() &&
+        (DL.getPointerTypeSize(Element) != Size || Offset.urem(Size) != 0))
+      return nullptr;
+  }
   if (Ty->isPointerTy()) {
     return Ty;
   } else if (Ty->isArrayTy()) {
@@ -148,6 +163,8 @@ static Type *getMatchedType(Value *V, const DataLayout &DL, uint64_t Size) {
   }
 
   if (auto ST = dyn_cast<StructType>(Ty)) {
+    if (!ST->isSized() || Offset.uge(DL.getTypeAllocSize(ST)))
+      return nullptr;
     auto *InnerTy = getInnerTypeByOffset(DL, ST, Offset.getZExtValue());
     if (InnerTy)
       return DL.getTypeSizeInBits(InnerTy) / 8 == Size ? InnerTy : nullptr;
@@ -221,6 +238,9 @@ Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
   if (CJPipeline) {
     Type *Arg0T = getMatchedType(MI->getArgOperand(0), DL, Size);
     Type *Arg1T = getMatchedType(MI->getArgOperand(1), DL, Size);
+    // An integer copy could hide a GC reference when neither layout is known.
+    if (!Arg0T && !Arg1T && MI->getRawDest()->getType()->isOpaquePointerTy())
+      return nullptr;
     if (Arg0T && Arg0T->isPointerTy() && Size == 8) { // 8: ptr size
       NewType = Arg0T;
     } else if (Arg1T && Arg1T->isPointerTy() && Size == 8) { // 8: ptr size

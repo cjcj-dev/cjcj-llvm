@@ -2267,22 +2267,10 @@ void Verifier::verifyStatepoint(const CallBase &Call) {
         "positive",
         Call);
 
-  FunctionType *TargetFuncType = nullptr;
-  Function *CalledFunction = dyn_cast_or_null<Function>(Call.getArgOperand(2));
-  if (CalledFunction) {
-    TargetFuncType = CalledFunction->getFunctionType();
-  } else {
-    Type *TargetElemType = Call.getParamElementType(2);
-    if (TargetElemType == nullptr) {
-      TargetElemType =
-          Call.getArgOperand(2)->getType()->getNonOpaquePointerElementType();
-    }
-    Check(TargetElemType,
-          "gc.statepoint callee argument have not elementtype attribute", Call);
-    TargetFuncType = dyn_cast<FunctionType>(TargetElemType);
-  }
+  auto *TargetFuncType = cast<GCStatepointInst>(Call).getActualFunctionType();
   Check(TargetFuncType,
-        "gc.statepoint callee elementtype must be function type", Call);
+        "gc.statepoint callee must have a function type (use elementtype for "
+        "an opaque indirect callee)", Call);
 
   const int NumCallArgs = cast<ConstantInt>(Call.getArgOperand(3))->getZExtValue();
   Check(NumCallArgs >= 0,
@@ -5229,22 +5217,10 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
           Call.getArgOperand(0));
 
     // Check that result type matches wrapped callee.
-    FunctionType *TargetFuncType = nullptr;
-    Function *CalledFunction =
-        dyn_cast_or_null<Function>(StatepointCall->getArgOperand(2));
-    if (CalledFunction) {
-      TargetFuncType = CalledFunction->getFunctionType();
-    } else {
-      Type *TargetElemType = StatepointCall->getParamElementType(2);
-      if (TargetElemType == nullptr) {
-        TargetElemType = StatepointCall->getArgOperand(2)
-                             ->getType()
-                             ->getNonOpaquePointerElementType();
-      }
-      Check(TargetElemType,
-            "gc.statepoint callee argument have not elementtype attribute", Call);
-      TargetFuncType = dyn_cast<FunctionType>(TargetElemType);
-    }
+    auto *TargetFuncType =
+        cast<GCStatepointInst>(StatepointCall)->getActualFunctionType();
+    Check(TargetFuncType, "gc.result statepoint has no callee function type",
+          Call);
     Check(Call.getType() == TargetFuncType->getReturnType(),
           "gc.result result type does not match wrapped callee", Call);
     break;

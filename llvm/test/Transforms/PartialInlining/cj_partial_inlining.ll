@@ -1,4 +1,11 @@
-; RUN: opt --cangjie-pipeline -partial-inliner -skip-partial-inlining-cost-analysis -S < %s | FileCheck %s
+; RUN: opt -opaque-pointers=0 --cangjie-pipeline -partial-inliner -skip-partial-inlining-cost-analysis -S < %s | FileCheck %s
+; RUN: opt -opaque-pointers --cangjie-pipeline -partial-inliner -skip-partial-inlining-cost-analysis -S < %s | FileCheck %s --check-prefix=OPAQUE
+
+; The managed parameters in the outlined region have no recoverable layout.
+; OPAQUE: define internal fastcc void @"_ZN17numeric$FS$bigint6BigInt10sumOrdered
+; OPAQUE-NOT: codeRepl
+; OPAQUE-NOT: newFuncRoot
+; OPAQUE: ret void
 
 ; CHECK: %pi_gep
 ; CHECK: %pi_bitcastgep
