@@ -21,6 +21,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/CJMetadata.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -32,6 +33,7 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -767,6 +769,51 @@ private:
     return false;
   }
 
+  // Instruction selection can copy adjacent integer fields of a Cangjie
+  // aggregate parameter with one GPR load. Its address may be on the caller's
+  // stack, but the loaded word consists of independent sub-pointer-sized fields.
+  bool loadsNarrowIntegerFields(const MachineInstr &MI) const {
+    if (!MI.hasOneMemOperand())
+      return false;
+    const MachineMemOperand *MMO = *MI.memoperands_begin();
+    const Value *Addr = MMO->getValue();
+    if (!Addr || !Addr->hasOneUse() || MMO->getOffset() || MMO->getSize() != 8)
+      return false;
+    // Use the original access as well as its ABI layout. A pointer load
+    // through a type-punned field must still propagate to the destination.
+    auto *Load = dyn_cast<LoadInst>(*Addr->user_begin());
+    auto *Lanes = Load ? dyn_cast<FixedVectorType>(Load->getType()) : nullptr;
+    if (!Lanes || Lanes->getNumElements() < 2 ||
+        !Lanes->getElementType()->isIntegerTy())
+      return false;
+    const DataLayout &DL = MF.getDataLayout();
+    if (DL.getTypeSizeInBits(Lanes) != 64 ||
+        Lanes->getElementType()->getIntegerBitWidth() % 8 != 0)
+      return false;
+    int64_t Offset;
+    auto *Arg = dyn_cast<Argument>(
+        GetPointerBaseWithConstantOffset(Addr, Offset, DL));
+    if (!Arg || Offset < 0 ||
+        !Arg->getParent()->getAttributes().hasParamAttr(Arg->getArgNo(),
+                                                        "cj-agg-type"))
+      return false;
+    auto *ST = dyn_cast_or_null<StructType>(getCJPointeeType(Arg));
+    if (!ST || !ST->isSized())
+      return false;
+    auto *Layout = DL.getStructLayout(ST);
+    if (uint64_t(Offset) + MMO->getSize() > Layout->getSizeInBytes())
+      return false;
+    unsigned First = Layout->getElementContainingOffset(Offset);
+    if (Lanes->getNumElements() > ST->getNumElements() - First)
+      return false;
+    uint64_t LaneBytes = DL.getTypeStoreSize(Lanes->getElementType());
+    for (unsigned I = 0; I < Lanes->getNumElements(); ++I)
+      if (ST->getElementType(First + I) != Lanes->getElementType() ||
+          Layout->getElementOffset(First + I) != Offset + I * LaneBytes)
+        return false;
+    return true;
+  }
+
   void transferLoad(const MachineInstr &MI, StringRef Op,
                     const SetVector<SPType *> &Tmp, bool ReadsReg,
                     SmallSet<Register, 2> &Produced) {
@@ -795,7 +842,7 @@ private:
     // A dereference through a tracked register can itself load a pointer.
     // Folded arithmetic/selects also read their register input and can define
     // flags implicitly.
-    if (ReadsReg) {
+    if (ReadsReg && (Folded || Pair || !loadsNarrowIntegerFields(MI))) {
       const TargetRegisterClass *PointerRC = TRI->getPointerRegClass(MF);
       for (const MachineOperand &Def : MI.defs())
         if (!Def.isDead() && !TRI->isConstantPhysReg(Def.getReg()) &&

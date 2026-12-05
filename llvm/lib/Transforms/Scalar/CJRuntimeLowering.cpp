@@ -210,8 +210,7 @@ struct LowerGetFieldOffset {
   Value *getArrayFieldOffset(CallBase *CI, IRBuilder<> &IRB) {
     SmallVector<Value *> Idxs;
     Value *Offset = nullptr;
-    StructType *KlassType =
-        StructType::getTypeByName(IRB.getContext(), "TypeInfo");
+    StructType *KlassType = getTypeInfoLayout(IRB.getContext());
     Value *TICast = IRB.CreateBitCast(TI, KlassType->getPointerTo());
 
     Idxs.push_back(IRB.getInt32(0));
@@ -249,8 +248,7 @@ struct LowerGetFieldOffset {
     Type *I32Ty = IRB.getInt32Ty();
     SmallVector<Value *> Idxs;
     Value *Offset = nullptr;
-    StructType *KlassType =
-        StructType::getTypeByName(IRB.getContext(), "TypeInfo");
+    StructType *KlassType = getTypeInfoLayout(IRB.getContext());
     Value *TICast = IRB.CreateBitCast(TI, KlassType->getPointerTo());
     Idxs.push_back(IRB.getInt32(0));
     Idxs.push_back(IRB.getInt32(CIT_OFFSETS));
@@ -352,15 +350,14 @@ public:
       CI->setArgOperand(1, V);
     };
     auto GetTISizePointer = [this](Value *TI, IRBuilder<> &IRB) -> Value * {
-      auto *ST = StructType::getTypeByName(C, "TypeInfo");
       auto *GV = dyn_cast<GlobalVariable>(TI);
-      auto *Layout = GV ? dyn_cast<StructType>(GV->getValueType()) : ST;
+      auto *Layout = GV ? dyn_cast<StructType>(GV->getValueType()) : nullptr;
+      if (!Layout || Layout->isOpaque())
+        Layout = getTypeInfoLayout(C);
       auto *PT = cast<PointerType>(TI->getType());
-      if (Layout && PT->isOpaqueOrPointeeTypeMatches(Layout))
+      if (PT->isOpaqueOrPointeeTypeMatches(Layout))
         return IRB.CreateStructGEP(Layout, TI, CIT_SIZE);
-      if (!ST)
-        report_fatal_error("Missing TypeInfo layout");
-      auto *SL = M.getDataLayout().getStructLayout(ST);
+      auto *SL = M.getDataLayout().getStructLayout(getTypeInfoLayout(C));
       unsigned AS = PT->getAddressSpace();
       auto *Bytes = IRB.CreateBitCast(TI, IRB.getInt8PtrTy(AS));
       auto *GEP = IRB.CreateGEP(IRB.getInt8Ty(), Bytes,
@@ -480,8 +477,7 @@ public:
         return;
       }
     }
-    StructType *ST = StructType::getTypeByName(C, "TypeInfo");
-    assert(ST && "TypeInfo type doesn't exist!");
+    StructType *ST = getTypeInfoLayout(C);
     Value *TypePtr = IRB.CreateBitCast(
         Arg, ST->getPointerTo(Arg->getType()->getPointerAddressSpace()));
     SmallVector<Value *> Idxs;
@@ -638,8 +634,7 @@ public:
     IRBuilder<> IRB(CI);
     Value *Arg0 = CI->getArgOperand(0)->stripPointerCasts();
     Value *Arg1 = CI->getArgOperand(1)->stripPointerCasts();
-    StructType *ST = StructType::getTypeByName(C, "TypeInfo");
-    assert(ST && "TypeInfo type doesn't exist!");
+    StructType *ST = getTypeInfoLayout(C);
     Value *TypePtr0 = IRB.CreateBitCast(
         Arg0, ST->getPointerTo(Arg0->getType()->getPointerAddressSpace()));
     Value *TypePtr1 = IRB.CreateBitCast(
@@ -699,7 +694,7 @@ public:
   void replaceGetVTableFunc(CallBase *CB) {
     IRBuilder<> IRB(CB);
     auto *TI = CB->getArgOperand(0);
-    auto *ST = StructType::getTypeByName(CB->getContext(), "TypeInfo");
+    auto *ST = getTypeInfoLayout(C);
     auto *SL = CB->getModule()->getDataLayout().getStructLayout(ST);
     auto VOffset = SL->getElementOffset(CIT_VTABLE);
     auto *Int8PtrTy = IRB.getInt8PtrTy();
@@ -722,6 +717,13 @@ public:
     IRB.CreateCall(Callee, {CB->getArgOperand(0), CB->getArgOperand(3), LI1});
 
     auto *ExtTy = StructType::getTypeByName(C, "ExtensionDef");
+    if (!ExtTy || ExtTy->isOpaque()) {
+      // CGType::GetOrCreateExtensionDefType. Let the target layout place
+      // ET_FUNC_TABLE after the fixed header and three native pointers.
+      ExtTy = StructType::get(C, {IRB.getInt32Ty(), IRB.getInt8Ty(),
+                                  IRB.getInt8Ty(), IRB.getInt16Ty(), Int8PtrTy,
+                                  Int8PtrTy, Int8PtrTy, Int8PtrTy});
+    }
     auto *BS1 = IRB.CreateBitCast(LI1, ExtTy->getPointerTo());
     auto *GEP2 = IRB.CreateGEP(ExtTy, BS1,
                                {IRB.getInt64(0), IRB.getInt32(ET_FUNC_TABLE)});
@@ -1111,7 +1113,7 @@ private:
     BasicBlock &EntryBB = CI->getFunction()->getEntryBlock();
     Instruction *InsertPos = &*EntryBB.getFirstInsertionPt();
     IRBuilder<> IRB(InsertPos);
-    auto *TIType = StructType::getTypeByName(C, "TypeInfo");
+    auto *TIPtrTy = GV->getType();
     const Triple TT(CI->getModule()->getTargetTriple());
     // Wasm32 boxes keep the payload right after the 4-byte TypeInfo pointer
     // (CJW_OBJECT_HEADER_SIZE), which the generic read/write/assign entries
@@ -1119,7 +1121,7 @@ private:
     const bool IsWasm = TT.isWasm();
     if (isPrimitiveTypeInfo(GV)) {
       SmallVector<Type *> ElemTypes;
-      ElemTypes.push_back(TIType->getPointerTo());
+      ElemTypes.push_back(TIPtrTy);
       if (TT.isArch32Bit() && !IsWasm)
         ElemTypes.push_back(IRB.getInt32Ty());
       ElemTypes.push_back(IRB.getInt64Ty());
@@ -1134,7 +1136,7 @@ private:
       StructType *ST = getTypeLayoutType(GV);
       assert(ST && "alloca.generic layout info missing!");
       SmallVector<Type *> ElemTypes;
-      ElemTypes.push_back(TIType->getPointerTo());
+      ElemTypes.push_back(TIPtrTy);
       if (TT.isArch32Bit() && !IsWasm)
         ElemTypes.push_back(IRB.getInt32Ty());
       ElemTypes.push_back(ST);
@@ -1151,7 +1153,7 @@ private:
       // like the heap object from CJ_MCC_NewObject, the payload follows the
       // 4-byte TypeInfo pointer.
       uint64_t HeaderSize =
-          DL.getTypeAllocSize(TIType->getPointerTo()).getFixedSize() +
+          DL.getTypeAllocSize(TIPtrTy).getFixedSize() +
           (TT.isArch32Bit() && !IsWasm ? 4 : 0);
       uint64_t MemSize = AllocaSL->getSizeInBytes() - HeaderSize;
       // %x.payload = getelementptr i8*, %x.i, HeaderSize

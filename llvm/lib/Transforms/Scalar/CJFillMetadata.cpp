@@ -28,6 +28,22 @@ namespace {
 const char *CFileKlassStr = "CFileKlass";
 } // namespace
 
+// A module can use the runtime ABI through opaque pointer arguments alone.
+// In that case bitcode need not contain an identified TypeInfo type.
+StructType *llvm::getTypeInfoLayout(LLVMContext &C) {
+  if (auto *ST = StructType::getTypeByName(C, "TypeInfo"))
+    if (!ST->isOpaque())
+      return ST;
+  if (C.supportsTypedPointers())
+    report_fatal_error("Missing TypeInfo layout");
+  auto *P = PointerType::getUnqual(C);
+  auto *I8 = Type::getInt8Ty(C);
+  auto *I16 = Type::getInt16Ty(C);
+  auto *I32 = Type::getInt32Ty(C);
+  return StructType::get(C, {P, I8, I8, I16, I32, P, I32, I8, I8, I16,
+                             P, P, P, P, P, P, P, P});
+}
+
 StructType *llvm::getTypeLayoutType(GlobalVariable *GV) {
   const MDNode *Metadata = GV->getMetadata("RelatedType");
   if (!Metadata)

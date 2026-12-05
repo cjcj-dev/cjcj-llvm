@@ -279,6 +279,7 @@ constexpr uint32_t SyncSize = 168;
 constexpr uint32_t MaxAllocaObj = 10000;
 constexpr uint32_t MaxArrayFast = 16 * 1024; // 16kb (< 64 KiB LARGE_ARRAY_INIT_SEGMENT_SIZE)
 
+StructType *getTypeInfoLayout(LLVMContext &C);
 StructType *getTypeLayoutType(GlobalVariable *GV);
 std::string getPrimitiveTypeName(Type *Ty);
 bool isPrimitiveTypeInfo(GlobalVariable *GV);

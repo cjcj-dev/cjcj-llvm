@@ -6225,17 +6225,14 @@ static void reuseTableCompare(
 }
 
 static bool isPtrContainsGCPtr(Type *Ty) {
-  if (!Ty->isPointerTy()) {
+  if (!Ty->isPointerTy())
     return false;
-  }
-  Type *ET = Ty->getNonOpaquePointerElementType();
-  if (isGCPointerType(ET)) {
+  // Even an AS0 pointer can address storage containing managed references.
+  // Opaque PHIs carry no pointee layout with which to exclude that case.
+  if (Ty->isOpaquePointerTy())
     return true;
-  }
-  if (isMemoryContainsGCPtrType(Ty)) {
-    return true;
-  }
-  return false;
+  return isGCPointerType(Ty->getNonOpaquePointerElementType()) ||
+         isMemoryContainsGCPtrType(Ty);
 }
 
 /// If the switch is only used to initialize one or more phi nodes in a common

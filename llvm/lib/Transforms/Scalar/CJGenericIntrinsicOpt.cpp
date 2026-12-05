@@ -209,7 +209,7 @@ static bool processAssignGeneric(CallInst *CI, MemorySSAUpdater &MSSAU) {
       }
       return lowerToMemcpy(CI, Size, MSSAU);
     } else {
-      auto *TIType = StructType::getTypeByName(CI->getContext(), "TypeInfo");
+      auto *TIType = getTypeInfoLayout(CI->getContext());
       IRBuilder<> IRB(CI);
       Value *TIPtr = IRB.CreateBitCast(TIOp, TIType->getPointerTo());
       SmallVector<Value *> Idxs;
