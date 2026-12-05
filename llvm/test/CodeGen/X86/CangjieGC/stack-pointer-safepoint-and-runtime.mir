@@ -9,7 +9,7 @@
 # 3. Guard A: MO.isRegMask() clears clobbered caller-saved regs across both
 #    ordinary statepoint calls and gc-leaf non-statepoint calls.
 # 4. Guard B: non-SP defs (including sub-register writes like $ecx/$dl and
-#    in-place deref/non-SP LEA/COPY/load) and non-SP stores to reused stack
+#    non-SP LEA/COPY/load) and non-SP stores to reused stack
 #    slots clear overwritten entries from the live stack-pointer set.
 
 --- |
@@ -248,11 +248,11 @@ body:             |
   bb.0.entry:
     liveins: $rdi, $rsi
 
-    ; Every overwritten register ($rcx via $ecx, $rdx via $dl, $r8 via in-place
-    ; deref load, $r9 via non-SP LEA, $r10 via non-SP COPY, $r11 via non-SP
-    ; stack-slot load) must be evicted; only untouched $rbx remains.
+    ; The in-place load through the incoming pointer in $r8 may itself load
+    ; a stack pointer. The scalar writes, untainted LEA/COPY and slot load
+    ; evict the other registers. The untouched copy in $rbx also survives.
     ; CHECK-LABEL: name: non_sp_def_and_subreg_clears_reg
-    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rbx, csr_64_mostregs
+    ; CHECK: STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 2, $r8, $rbx, csr_64_mostregs
     MOV64mr %stack.0, 1, $noreg, 0, $noreg, $rsi :: (store (s64) into %stack.0)
     renamable $rcx = COPY $rdi
     renamable $rdx = COPY $rdi

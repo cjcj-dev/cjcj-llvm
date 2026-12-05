@@ -88,7 +88,7 @@ for name, poll in [("slot_neighbor", 1), ("slot_leaf", 1), ("slot_gc_leaf", 0)]:
     desc = descriptor(name)
     # Do not stop at descriptor presence: every target invariant is evaluated.
     size_ok = desc is not None and desc[0] == symbols[name][2]
-    poll_ok = desc is not None and desc[1] == poll
+    poll_ok = desc is not None and (desc[1] & 1) == poll
     observed_frame = frame_size(desc[2]) if desc is not None and size_ok else None
     expected_frame = expected_frames.get(name)
     map_ok = (observed_frame is not None and expected_frame is not None

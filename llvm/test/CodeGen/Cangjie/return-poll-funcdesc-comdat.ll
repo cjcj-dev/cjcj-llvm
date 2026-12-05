@@ -18,7 +18,7 @@ define linkonce_odr void @member() comdat($member) gc "cangjie" {
 ; CHECK-NEXT: {{\.?Ltmp[0-9]+}}:
 ; CHECK-NEXT: .{{long|word}} {{.*}}
 ; CHECK-NEXT: .org .Lmethod_desc.member+28, 0
-; CHECK-NEXT: .{{long|word}} 1
+; CHECK-NEXT: .{{long|word}} 3
 
 ; Legacy leaf input is not excluded from the comdat table.
 $leaf_member = comdat any
@@ -29,7 +29,7 @@ define linkonce_odr void @leaf_member() "leaf-function" comdat($leaf_member) gc 
 ; CHECK-LABEL: .Lmethod_desc.leaf_member:
 ; CHECK-NEXT: .{{long|word}} .Lstack_map.leaf_member-.Lmethod_desc.leaf_member
 ; CHECK: .org .Lmethod_desc.leaf_member+28, 0
-; CHECK-NEXT: .{{long|word}} 1
+; CHECK-NEXT: .{{long|word}} 3
 
 ; A call-free gc-leaf comdat needs a real frame header even without a poll.
 $gc_leaf_member = comdat any
@@ -40,4 +40,4 @@ define linkonce_odr void @gc_leaf_member() "gc-leaf-function" comdat($gc_leaf_me
 ; CHECK-LABEL: .Lmethod_desc.gc_leaf_member:
 ; CHECK-NEXT: .{{long|word}} .Lstack_map.gc_leaf_member-.Lmethod_desc.gc_leaf_member
 ; CHECK: .org .Lmethod_desc.gc_leaf_member+28, 0
-; CHECK-NEXT: .{{long|word}} 0
+; CHECK-NEXT: .{{long|word}} 2

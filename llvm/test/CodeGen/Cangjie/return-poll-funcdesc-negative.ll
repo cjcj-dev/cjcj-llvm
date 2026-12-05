@@ -13,7 +13,7 @@
 ; LEAF-LABEL: .Lmethod_desc.{{(returnpoll._)?}}leaf:
 ; LEAF-NEXT: .{{long|word}} .Lstack_map.{{_?}}leaf-
 ; LEAF: .org .Lmethod_desc.{{(returnpoll._)?}}leaf+{{28|32}}, 0
-; LEAF-NEXT: .{{long|word}} 1
+; LEAF-NEXT: .{{long|word}} 3
 ; NOPOLL-LABEL: no_poll:
 ; NOPOLL-NOT: cmpq {{[0-9]+}}(%r15), %rsp
 ; NOPOLL-LABEL: fast:
@@ -33,7 +33,7 @@
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 0
+; META-NEXT: .{{long|word}} 2
 ; MACHO-NEXT: .{{long|word}} 0
 ; META-LABEL: .Lmethod_desc.{{(returnpoll._)?}}fast:
 ; META-NEXT: .{{long|word}} {{.*}}
@@ -47,7 +47,7 @@
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 0
+; META-NEXT: .{{long|word}} 2
 ; MACHO-NEXT: .{{long|word}} 0
 ; META-LABEL: .Lmethod_desc.{{(returnpoll._)?}}bare:
 ; META-NEXT: .{{long|word}} {{.*}}
@@ -76,7 +76,7 @@
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 0
+; META-NEXT: .{{long|word}} 2
 ; MACHO-NEXT: .{{long|word}} 0
 
 ; NOOS-NOT: CJ_MCC_HandleReturnSafepoint
@@ -90,7 +90,7 @@
 ; NOOS-NEXT: {{\.?Ltmp[0-9]+}}:
 ; NOOS-NEXT: .word {{.*}}
 ; NOOS-NEXT: .org .Lmethod_desc.poll+28, 0
-; NOOS-NEXT: .word 0
+; NOOS-NEXT: .word 2
 ; NOOS-LABEL: .Lmethod_desc.init:
 ; NOOS-NEXT: .word {{.*}}
 ; NOOS-NEXT: .word {{.*}}
@@ -101,4 +101,4 @@
 ; NOOS-NEXT: {{\.?Ltmp[0-9]+}}:
 ; NOOS-NEXT: .word {{.*}}
 ; NOOS-NEXT: .org .Lmethod_desc.init+28, 0
-; NOOS-NEXT: .word 0
+; NOOS-NEXT: .word 2

@@ -48,7 +48,7 @@ define void @init() #4 gc "cangjie" {
 }
 
 ; An asm-name override is absent from Module::getFunction under the emitted
-; symbol spelling. Its descriptor conservatively records zero.
+; symbol spelling. Its descriptor leaves the return-poll bit clear.
 define void @"\01asm_named"() gc "cangjie" {
   call void @callee()
   ret void
@@ -74,7 +74,7 @@ attributes #4 = { "cjinit" }
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 1
+; META-NEXT: .{{long|word}} 3
 ; MACHO-NEXT: .{{long|word}} 0
 ; META-LABEL: .Lmethod_desc.{{(returnpoll._)?}}no_poll:
 ; META-NEXT: .{{long|word}} {{.*}}
@@ -88,7 +88,7 @@ attributes #4 = { "cjinit" }
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 0
+; META-NEXT: .{{long|word}} 2
 ; MACHO-NEXT: .{{long|word}} 0
 ; META-LABEL: .Lmethod_desc.{{(returnpoll._)?}}fast:
 ; META-NEXT: .{{long|word}} {{.*}}
@@ -102,7 +102,7 @@ attributes #4 = { "cjinit" }
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 0
+; META-NEXT: .{{long|word}} 2
 ; MACHO-NEXT: .{{long|word}} 0
 ; META-LABEL: .Lmethod_desc.{{(returnpoll._)?}}bare:
 ; META-NEXT: .{{long|word}} {{.*}}
@@ -130,7 +130,7 @@ attributes #4 = { "cjinit" }
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 1
+; META-NEXT: .{{long|word}} 3
 ; MACHO-NEXT: .{{long|word}} 0
 ; META-LABEL: .Lmethod_desc.{{(returnpoll._)?}}init:
 ; META-NEXT: .{{long|word}} {{.*}}
@@ -144,5 +144,5 @@ attributes #4 = { "cjinit" }
 ; MACHO-NEXT: .quad {{.*}}
 ; ELF-NEXT: .org .Lmethod_desc.{{.*}}+28, 0
 ; MACHO-NEXT: .org .Lmethod_desc.{{.*}}+32, 0
-; META-NEXT: .{{long|word}} 1
+; META-NEXT: .{{long|word}} 3
 ; MACHO-NEXT: .{{long|word}} 0
