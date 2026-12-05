@@ -20,6 +20,7 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CJIntrinsics.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/DataLayout.h"
@@ -64,6 +65,13 @@ void checkFailed(const Twine &Message, Instruction *I) {
       return;                                                                  \
     }                                                                          \
   } while (false)
+
+// Opaque pointers retain the address space. The storage definition supplies
+// the layout of the stack slot independently of the pointer representation.
+static bool memoryContainsGCPtr(Value *V) {
+  Type *Ty = getCJPointeeType(V);
+  return Ty && !isGCPointerType(V->getType()) && containsGCPtrType(Ty);
+}
 
 namespace llvm {
 static bool findAllocaInstsOfVector(Value *V, SetVector<Value *> &BaseSet,
@@ -126,7 +134,7 @@ bool findAllocaInsts(Value *V, SetVector<Value *> &BaseSet, bool HasArg) {
     } else if (isa<GetElementPtrInst>(Ptr) || isa<CastInst>(Ptr)) {
       WorkList.insert(Ptr->stripInBoundsOffsets());
     } else if (isa<AllocaInst>(Ptr)) {
-      if (isMemoryContainsGCPtrType(Ptr->getType())) {
+      if (memoryContainsGCPtr(Ptr)) {
         BaseSet.insert(Ptr);
       }
       IsAlloca = true;
@@ -641,7 +649,7 @@ FieldInfo *StructLiveAnalysis::getBarrierFieldInfo(Value *Ptr) {
   // object instead of classifying the field pointer as a GC pointer.
   for (Value *Candidate : {Ptr->stripPointerCasts(), Ptr}) {
     FieldInfo *Field = getStackFieldInfo(Candidate);
-    if (Field && isMemoryContainsGCPtrType(Field->V->getType()))
+    if (Field && memoryContainsGCPtr(Field->V))
       return Field;
   }
   return nullptr;
@@ -671,7 +679,7 @@ bool StructLiveAnalysis::containGCPtrByOffset(Value *Ptr, uint64_t Size) {
 // The base of phi is an alloca and contains gcptr.
 bool StructLiveAnalysis::isBaseContainGCPtr(Value *V) {
   Value *Base = findMemoryBasePointer(V);
-  if (isMemoryContainsGCPtrType(Base->getType())) {
+  if (memoryContainsGCPtr(Base)) {
     return true;
   }
 
@@ -783,15 +791,14 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
     if (CallInst *CI = dyn_cast<CallInst>(&I)) {
       if (CI->getIntrinsicID() == Intrinsic::lifetime_start) {
         Value *Base = CI->getArgOperand(1)->stripPointerCasts();
-        if (isa<AllocaInst>(Base) &&
-            isMemoryContainsGCPtrType(Base->getType())) {
+        if (isa<AllocaInst>(Base) && memoryContainsGCPtr(Base)) {
           LifetimeStarts[Base].push_back(CI);
         }
       } else if (CI->getIntrinsicID() == Intrinsic::memset) {
         // Only a whole-object zero can be reused at a lifetime start.
         auto Write = getGCWrite(I, DL, /*RequireZero=*/true);
         if (Write && !Write->Offset && !cast<MemSetInst>(CI)->isVolatile() &&
-            isMemoryContainsGCPtrType(Write->AI->getType()) &&
+            memoryContainsGCPtr(Write->AI) &&
             Write->Size == DL.getTypeAllocSize(Write->AI->getAllocatedType()))
           Memsets[Write->AI].push_back(CI);
       }
@@ -1178,9 +1185,11 @@ bool StructLiveAnalysis::isStackContainGCPtr(Value *V, uint64_t Size) {
     }
 
     Value *Def = V->stripPointerCasts();
-    if (isMemoryContainsGCPtrType(Def->getType())) {
+    Type *DefPointee = getCJPointeeType(Def);
+    if (DefPointee && !isGCPointerType(Def->getType()) &&
+        containsGCPtrType(DefPointee)) {
       Ret = true;
-    } else if (Def->getType()->getNonOpaquePointerElementType()->isStructTy()) {
+    } else if (DefPointee && DefPointee->isStructTy()) {
       if (containGCPtrByOffset(Def, Size)) {
         Ret = true;
       } else {
@@ -1891,7 +1900,7 @@ void StructLiveAnalysis::visitMemoryStore(StoreInst *SI,
     // Only if the PointerType and ValueType of Store Inst are equal,
     // we consider this store inst to be a define point.
     // And do nothing for partial store.
-    if (ValType == cast<PointerType>(BasePtr->getType())->getElementType())
+    if (ValType == getCJPointeeType(BasePtr))
       addGCFieldsByMemory(BasePtr, AllocaDefs);
   }
 }
@@ -2008,9 +2017,13 @@ void StructLiveAnalysis::visitMemoryCallBase(
     unsigned Size = 0;
     Value *Arg = CB->getArgOperand(ArgIdx);
     Type *Ty = Arg->getType();
-    if (Ty->isPointerTy() && !Ty->isOpaquePointerTy()) {
-      auto *Pointee = Ty->getNonOpaquePointerElementType();
-      if (isa<StructType>(Pointee) || isa<ArrayType>(Pointee))
+    if (Ty->isPointerTy()) {
+      Type *Pointee = CB->getParamStructRetType(ArgIdx);
+      if (!Pointee)
+        Pointee = CB->getParamByValType(ArgIdx);
+      if (!Pointee)
+        Pointee = getCJTypedPointeeType(cast<PointerType>(Ty));
+      if (Pointee && Pointee->isSized() && Pointee->isAggregateType())
         Size =
             static_cast<unsigned>(DL.getTypeAllocSize(Pointee).getFixedSize());
     }
@@ -2106,7 +2119,7 @@ void StructLiveAnalysis::insertGEPForField(CallBase *Call,
   for (FieldInfo *FI : FieldInfos) {
     Value *Base = FI->V;
     int Offset = FI->Offset;
-    assert(isMemoryContainsGCPtrType(Base->getType()) &&
+    assert(memoryContainsGCPtr(Base) &&
            "Unexpected values are recorded in struct-live.");
     auto *AI = dyn_cast<AllocaInst>(Base);
     if (!AI) {
@@ -2130,8 +2143,9 @@ void StructLiveAnalysis::insertGEPForField(CallBase *Call,
              "FieldInfos contains incorrect value.");
 
       Value *Int8Ptr = Builder.CreateBitCast(Base, Builder.getInt8PtrTy());
-      cast<Instruction>(Int8Ptr)->setMetadata(
-          "noreloc", MDNode::get(Builder.getContext(), {}));
+      if (Int8Ptr != Base)
+        cast<Instruction>(Int8Ptr)->setMetadata(
+            "noreloc", MDNode::get(Builder.getContext(), {}));
       Value *GEP = Builder.CreateGEP(Builder.getInt8Ty(), Int8Ptr,
                                      Builder.getInt64(Offset), "field", true);
       FieldSet.insert(GEP);

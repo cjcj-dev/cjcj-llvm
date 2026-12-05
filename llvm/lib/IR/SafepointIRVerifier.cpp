@@ -41,6 +41,7 @@
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CJIntrinsics.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -329,7 +330,15 @@ static enum BaseType getBaseType(const Value *Val) {
       continue;
 
     if (const auto *CI = dyn_cast<CastInst>(V)) {
-      Worklist.push_back(CI->stripPointerCasts());
+      const Value *Base = CI->stripPointerCasts();
+      // A cast that cannot be stripped is a new definition. Do not revisit
+      // it and mistake an empty worklist for proof of a null base.
+      if (Base == CI) {
+        if (!isa<IntToPtrInst>(CI) || !isa<ConstantInt>(CI->getOperand(0)))
+          return BaseType::NonConstant;
+        Base = CI->getOperand(0);
+      }
+      Worklist.push_back(Base);
       continue;
     }
     if (const auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
@@ -947,7 +956,8 @@ bool llvm::isHandledGCPointerType(Type *T) {
 
 bool llvm::isMemoryContainsGCPtrType(Type *T) {
   if (auto *PT = dyn_cast<PointerType>(T)) {
-    return !isGCPointerType(PT) && containsGCPtrType(PT->getElementType());
+    Type *Pointee = getCJTypedPointeeType(PT);
+    return Pointee && !isGCPointerType(PT) && containsGCPtrType(Pointee);
   }
   return false;
 }
@@ -1226,7 +1236,7 @@ bool llvm::isInt8AS1Pty(Type *Ty) {
   }
   // 8: for i8 addrspace(1)*
   return (PT->getAddressSpace() == 1) &&
-         (PT->getElementType()->isIntegerTy(8));
+         PT->isOpaqueOrPointeeTypeMatches(Type::getInt8Ty(PT->getContext()));
 }
 
 // Check if i8 AS(0)*
@@ -1237,17 +1247,20 @@ bool llvm::isInt8AS0Pty(Value *Ptr) {
   }
   // 8: for i8 addrspace(0)*
   return (PT->getAddressSpace() == 0) &&
-         (PT->getElementType()->isIntegerTy(8));
+         PT->isOpaqueOrPointeeTypeMatches(Type::getInt8Ty(PT->getContext()));
 }
 
 Type *llvm::getUniqueActualType(Value *V) {
   Type *CommonTy = nullptr;
   for (Value *U : V->users()) {
     if (auto *BCI = dyn_cast<BitCastInst>(U)) {
-      auto *Ty = BCI->getDestTy();
+      auto *PT = dyn_cast<PointerType>(BCI->getDestTy());
+      Type *Pointee = PT ? getCJTypedPointeeType(PT) : nullptr;
+      if (!Pointee)
+        continue;
       if (CommonTy == nullptr)
-        CommonTy = Ty->getNonOpaquePointerElementType();
-      else if (CommonTy != Ty)
+        CommonTy = Pointee;
+      else if (CommonTy != Pointee)
         return nullptr;
     }
   }
@@ -1262,17 +1275,22 @@ void llvm::getAllStructTypes(Value *V, SmallSet<StructType *, 8> &STs) {
     auto *Ptr = WorkList.pop_back_val();
     if (!Visited.insert(Ptr).second)
       continue;
-    if (isa<StructType>(Ptr->getType()->getNonOpaquePointerElementType()))
-      STs.insert(
-          cast<StructType>(Ptr->getType()->getNonOpaquePointerElementType()));
+    if (auto *ST = dyn_cast_or_null<StructType>(getCJPointeeType(Ptr)))
+      STs.insert(ST);
+    if (auto *PT = dyn_cast<PointerType>(Ptr->getType()))
+      if (auto *ST = dyn_cast_or_null<StructType>(getCJTypedPointeeType(PT)))
+        STs.insert(ST);
     if (auto *BI = dyn_cast<BitCastInst>(Ptr))
       WorkList.push_back(BI->getOperand(0));
     else if (auto *ASCI = dyn_cast<AddrSpaceCastInst>(Ptr))
       WorkList.push_back(ASCI->getPointerOperand());
     else if (auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+      if (auto *ST = dyn_cast<StructType>(GEP->getSourceElementType()))
+        STs.insert(ST);
       for (auto GTI = ++gep_type_begin(GEP), GTE = gep_type_end(GEP);
            GTI != GTE; ++GTI)
-        STs.insert(GTI.getStructTypeOrNull());
+        if (auto *ST = GTI.getStructTypeOrNull())
+          STs.insert(ST);
       WorkList.push_back(GEP->getPointerOperand());
     } else if (auto *PN = dyn_cast<PHINode>(Ptr)) {
       for (Value *Val : PN->incoming_values())

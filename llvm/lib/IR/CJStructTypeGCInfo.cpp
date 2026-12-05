@@ -32,9 +32,11 @@ Type *llvm::getCJPointeeType(const Value *V, const CallBase *Site) {
   if (!V || !V->getType()->isPointerTy())
     return nullptr;
   LLVMContext &C = V->getContext();
-  if (Site)
-    if (auto *Ty = getNamedLayout(C, Site->getMetadata(LLVMContext::MD_cj_agg)))
-      return Ty;
+  if (Site) {
+    auto *AggMD = Site->getMetadata(LLVMContext::MD_cj_agg);
+    if (AggMD)
+      return getNamedLayout(C, AggMD);
+  }
 
   // stripPointerCasts also strips zero-index GEPs. Even the first field
   // of a struct can have a different type from the enclosing allocation.

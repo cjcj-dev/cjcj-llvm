@@ -15,12 +15,14 @@
 
 #include "llvm/Transforms/Scalar/CJBarrierOpt.h"
 
+#include "llvm/ADT/Optional.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -302,7 +304,7 @@ public:
     }
 
     for (auto Mem : MemSet) {
-      if (!verifierMemcpy(Mem)) {
+      if (barriersCheckFail(Mem->getArgOperand(0), Mem)) {
         report_fatal_error("Need write barrier in function: " +
                            Twine(F->getName()) + "!!!");
       }
@@ -332,39 +334,6 @@ private:
   DenseMap<Value *, SetVector<Value *>> UsesMaps;
   // Record if there is safepoint in each BB
   DenseMap<BasicBlock *, bool> BBSafepointMaps;
-
-  bool verifierMemcpy(CallBase *Mem) {
-    auto GetBeginOffset = [&](Value *V, uint64_t &BeginPos) {
-      APInt Offset(DL.getIndexSizeInBits(0u), 0);
-      Value *Base = V->stripAndAccumulateConstantOffsets(DL, Offset, true);
-      BeginPos = Offset.getZExtValue();
-      StructType *ST = dyn_cast<StructType>(
-          Base->getType()->getNonOpaquePointerElementType());
-      return ST;
-    };
-
-    Value *Dst = Mem->getArgOperand(0);
-    Value *Src = Mem->getArgOperand(1);
-    StructType *ST = nullptr;
-    uint64_t BeginPos;
-    if (StructType *DstST = GetBeginOffset(Dst, BeginPos)) {
-      ST = DstST;
-    } else if (StructType *SrcST = GetBeginOffset(Src, BeginPos)) {
-      ST = SrcST;
-    } else {
-      return true;
-    }
-    uint64_t EndPos;
-    if (auto Constant = dyn_cast<ConstantInt>(Mem->getArgOperand(2))) {
-      EndPos = BeginPos + Constant->getZExtValue();
-    } else {
-      EndPos = DL.getStructLayout(ST)->getSizeInBytes();
-    }
-    if (!containsRefInStruct(ST, BeginPos, EndPos)) {
-      return true;
-    }
-    return !barriersCheckFail(Mem->getArgOperand(0), Mem);
-  }
 
   bool isStackBarrier(CallBase *Barrier) {
     switch (Barrier->getIntrinsicID()) {
@@ -602,28 +571,12 @@ private:
     }
 
     if (Barrier->getIntrinsicID() == Intrinsic::cj_gcwrite_struct) {
-      auto Src = Barrier->getArgOperand(2)->stripPointerCasts();
-      // 64 is 64-bit integer
-      APInt Offset(DL.getIndexSizeInBits(0u), -1);
-      StructType *ST = nullptr;
-      auto Size = dyn_cast<ConstantInt>(Barrier->getArgOperand(3));
-      if (auto AI = dyn_cast<AllocaInst>(Src)) {
-        Offset = 0;
-        ST = dyn_cast<StructType>(AI->getAllocatedType());
-      } else if (auto GEP = dyn_cast<GetElementPtrInst>(Src)) {
-        if (!GEP->accumulateConstantOffset(DL, Offset))
-          Offset = -1;
-        ST = dyn_cast<StructType>(GEP->getPointerOperand()
-                                      ->getType()
-                                      ->getNonOpaquePointerElementType());
-      } else if (auto Arg = dyn_cast<Argument>(Src)) {
-        Offset = 0;
-        ST = dyn_cast<StructType>(
-            Arg->getType()->getNonOpaquePointerElementType());
-      }
-      if (Offset != -1 && ST != nullptr && Size != nullptr &&
-          !containsRefInStruct(ST, Offset.getSExtValue(),
-                               Offset.getSExtValue() + Size->getSExtValue())) {
+      Value *Src = Barrier->getArgOperand(2);
+      auto *Size = dyn_cast<ConstantInt>(Barrier->getArgOperand(3));
+      if (!Size)
+        return false;
+
+      if (copyRangeContainsRef(Src, Barrier, Size->getZExtValue()) == false) {
         replaceBarrier(Barrier);
         return true;
       }
@@ -768,34 +721,48 @@ private:
     return false;
   }
 
-  bool tryCheckMemContainsRef(MemIntrinsic *Mem) {
-    auto SizeOp = dyn_cast<ConstantInt>(Mem->getLength());
-    if (!SizeOp)
-      return false;
+  // AggType describes the payload at Ptr. Offsets apply only when looking
+  // through a GEP to the enclosing layout. An unproven range cannot license
+  // removing a barrier.
+  Optional<bool> copyRangeContainsRef(Value *Ptr, CallBase *Site,
+                                      uint64_t Bytes,
+                                      bool CheckSourcePrefix = false) {
+    auto Check = [&](Type *Ty, uint64_t Offset) -> Optional<bool> {
+      auto *ST = dyn_cast_or_null<StructType>(Ty);
+      if (!ST || !ST->isSized())
+        return None;
+      uint64_t Extent = DL.getTypeAllocSize(ST);
+      if (Offset > Extent)
+        return None;
+      if (Bytes > Extent - Offset) {
+        // A reference in the known prefix of the source is still copied.
+        if (CheckSourcePrefix && containsRefInStruct(ST, Offset, Extent))
+          return true;
+        return None;
+      }
+      return containsRefInStruct(ST, Offset, Offset + Bytes);
+    };
 
-    uint64_t Size = SizeOp->getZExtValue();
-    Value *Src = Mem->getArgOperand(1)->stripPointerCasts();
-    Value *Dst = Mem->getArgOperand(0)->stripPointerCasts();
-    Type *SrcTy = Src->getType()->getNonOpaquePointerElementType();
-    Type *DstTy = Dst->getType()->getNonOpaquePointerElementType();
-    if (SrcTy->isStructTy() &&
-        containsRefInStruct(cast<StructType>(SrcTy), 0, Size))
-      return true;
+    auto Payload = Check(getCJPointeeType(Ptr, Site), 0);
+    if (Payload.hasValue() || Site->getMetadata(LLVMContext::MD_cj_agg))
+      return Payload;
 
-    if (DstTy->isStructTy() &&
-        containsRefInStruct(cast<StructType>(DstTy), 0, Size))
-      return true;
+    // Use the GEP's explicit source layout even for a bare opaque argument.
+    // Do not strip zero-index GEPs along with the pointer casts.
+    while (isa<BitCastOperator, AddrSpaceCastOperator>(Ptr))
+      Ptr = cast<Operator>(Ptr)->getOperand(0);
+    APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    if (auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+      if (GEP->accumulateConstantOffset(DL, Offset)) {
+        auto Range = Check(GEP->getSourceElementType(), Offset.getZExtValue());
+        if (Range.hasValue())
+          return Range;
+      }
+    }
 
-    APInt Offset(DL.getIndexSizeInBits(0), 0);
-    Value *PtrBase = Src->stripAndAccumulateConstantOffsets(DL, Offset, false);
-    uint64_t Off = Offset.getZExtValue();
-    uint64_t End = Off + Size;
-    Type *BaseTy = PtrBase->getType()->getNonOpaquePointerElementType();
-    if (BaseTy->isStructTy() &&
-        containsRefInStruct(cast<StructType>(BaseTy), Off, End))
-      return true;
-
-    return false;
+    Offset = 0;
+    Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
+    return Check(getCJPointeeType(Base), Offset.getZExtValue());
   }
 
   // Returns true when should be a barrier, false otherwise. Note that you need
@@ -815,10 +782,14 @@ private:
 
     MemIntrinsic *MI = dyn_cast<MemIntrinsic>(Cur);
     assert(MI && "It should be a memory instruction.");
-    bool ContainsRef = tryCheckMemContainsRef(MI);
-    if (!ContainsRef) {
+    auto *Size = dyn_cast<ConstantInt>(MI->getLength());
+    if (!Size || Size->isZero())
       return false;
-    }
+    uint64_t Bytes = Size->getZExtValue();
+    if (copyRangeContainsRef(MI->getArgOperand(0), MI, Bytes) != true &&
+        copyRangeContainsRef(MI->getArgOperand(1), MI, Bytes,
+                             /*CheckSourcePrefix=*/true) != true)
+      return false;
 
     bool NeedBarrier = false;
     for (auto Origin : Origins) {

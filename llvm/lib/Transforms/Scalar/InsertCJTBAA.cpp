@@ -19,6 +19,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJIntrinsics.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -507,7 +508,9 @@ static bool getSrcTyAndOffset(TBAAProcessUnit &TBAAUnit, Value *OP,
     return true;
   } else if (isa<GlobalVariable>(OP) || isa<Argument>(OP)) {
     assert(OP->getType()->isPointerTy());
-    Type *ET = OP->getType()->getNonOpaquePointerElementType();
+    Type *ET = getCJPointeeType(OP);
+    if (!ET || !ET->isSized())
+      return false;
     if (auto SET = dyn_cast<StructType>(ET)) {
       TBAAUnit.SrcTy = SET;
       return true;
@@ -718,7 +721,8 @@ static MDNode *getInstStructTBAANode(const DataLayout &DL, Value *I) {
 // Some optimization points that can be done in the future: ref uses the
 // exact type instead of i8 addrspace(1) *, so that the type can be read from
 // the parent (base) tbaa, which can help the child instruction insert tbaa.
-static bool updateBySibling(const DataLayout &DL, Instruction *I, Value *Ptr) {
+static bool updateBySibling(const DataLayout &DL, Instruction *I, Value *Ptr,
+                            Type *AccessTy) {
   APInt Offset(DL.getIndexSizeInBits(0u), 0);
   auto *BasePtr = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
   // {i64, [0 x %record.T]}
@@ -733,8 +737,7 @@ static bool updateBySibling(const DataLayout &DL, Instruction *I, Value *Ptr) {
   if (!N)
     return false;
   auto *BaseMD = N;
-  std::string TypeStr =
-      getTypeString(Ptr->getType()->getNonOpaquePointerElementType());
+  std::string TypeStr = getTypeString(AccessTy);
   uint64_t OffsetValue = Offset.getZExtValue();
   while (N && N->getNumOperands() > 1) {
     if (OffsetValue == 0)
@@ -779,9 +782,8 @@ static bool maybeAllocaWithTwoDifferentType(Value *Ptr, Type *Ty,
     I->setMetadata(LLVMContext::MD_tbaa, nullptr);
     return true;
   }
-  if (isa<AllocaInst>(BPtr) && Ty != Ptr->stripPointerCasts()
-                                         ->getType()
-                                         ->getNonOpaquePointerElementType()) {
+  if (isa<AllocaInst>(BPtr) &&
+      Ty != getCJPointeeType(Ptr->stripPointerCasts())) {
     I->setMetadata(LLVMContext::MD_tbaa, nullptr);
     return true;
   }
@@ -810,12 +812,9 @@ bool llvm::updateTBAA(const DataLayout &DL, Instruction *I) {
       Ty = II->getOperand(0)->getType();
       break;
     case Intrinsic::cj_gcread_ref:
-      Ptr = getPointerArg(II);
-      Ty = Ptr->getType()->getNonOpaquePointerElementType();
-      break;
     case Intrinsic::cj_gcread_static_ref:
       Ptr = getPointerArg(II);
-      Ty = Ptr->getType()->getNonOpaquePointerElementType();
+      Ty = II->getType();
       break;
     default:
       llvm_unreachable(
@@ -841,7 +840,7 @@ bool llvm::updateTBAA(const DataLayout &DL, Instruction *I) {
     return false;
   // These instructions should not use tbaa.struct.
   I->setMetadata(LLVMContext::MD_tbaa_struct, nullptr);
-  return prepareCJTBAA(DL, I, Ptr, Ty) || updateBySibling(DL, I, Ptr);
+  return prepareCJTBAA(DL, I, Ptr, Ty) || updateBySibling(DL, I, Ptr, Ty);
 }
 
 static bool insertCJTBAA(Function &F) {
@@ -885,12 +884,12 @@ static bool insertCJTBAA(Function &F) {
         break;
       case Intrinsic::cj_gcread_static_ref:
         OpNO = 0;
-        DstTy = getPointerArg(CB)->getType()->getNonOpaquePointerElementType();
+        DstTy = CB->getType();
         IsTBAAStruct = false;
         break;
       case Intrinsic::cj_gcread_ref:
         OpNO = 1;
-        DstTy = getPointerArg(CB)->getType()->getNonOpaquePointerElementType();
+        DstTy = CB->getType();
         IsTBAAStruct = false;
         break;
       case Intrinsic::cj_gcwrite_ref: {
