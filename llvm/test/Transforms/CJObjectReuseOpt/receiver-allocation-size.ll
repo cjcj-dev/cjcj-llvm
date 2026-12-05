@@ -5,7 +5,7 @@
 
 declare void @"receiverless<init>"(i8* nocapture, %TypeInfo*)
 declare void @"class<init>"(i8 addrspace(1)* nocapture, %TypeInfo*)
-declare noalias i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
+declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 
 ; After receiver elimination an unrelated, smaller native pointer can become
 ; the first argument while the original TypeInfo remains in the last slot.
@@ -38,9 +38,9 @@ define void @stack_size_mismatch() {
 ; CHECK: call void @"class<init>"(i8 addrspace(1)* %small,
 ; CHECK: call void @"class<init>"(i8 addrspace(1)* %full,
 define void @heap_size_mismatch() {
-  %small = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 1)
+  %small = call noalias i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 1)
   call void @"class<init>"(i8 addrspace(1)* %small, %TypeInfo* @info)
-  %full = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 8)
+  %full = call noalias i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 8)
   call void @"class<init>"(i8 addrspace(1)* %full, %TypeInfo* @info)
   ret void
 }
@@ -49,9 +49,9 @@ define void @heap_size_mismatch() {
 ; CHECK: call void @"class<init>"(i8 addrspace(1)* %a,
 ; CHECK: call void @"class<init>"(i8 addrspace(1)* %a,
 define void @heap_size_matches() {
-  %a = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 8)
+  %a = call noalias i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 8)
   call void @"class<init>"(i8 addrspace(1)* %a, %TypeInfo* @info)
-  %b = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 8)
+  %b = call noalias i8 addrspace(1)* @llvm.cj.malloc.object(i8* bitcast (%TypeInfo* @info to i8*), i32 8)
   call void @"class<init>"(i8 addrspace(1)* %b, %TypeInfo* @info)
   ret void
 }
