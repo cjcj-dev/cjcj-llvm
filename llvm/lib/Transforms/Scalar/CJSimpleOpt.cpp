@@ -17,11 +17,12 @@
 
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/Triple.h"
-#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -29,8 +30,6 @@
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/PatternMatch.h"
-#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Scalar.h"
@@ -133,12 +132,12 @@ struct CallRetState {
     }
     for (auto *FuncInst : FuncInsts) {
       auto *CB = dyn_cast<CallBase>(FuncInst);
-      if (CB == nullptr ||
-          CB->getArgOperandWithAttribute(Attribute::StructRet) == nullptr)
+      if (!CB || CB->arg_empty() || !CB->getParamStructRetType(0))
         continue;
       auto *CallRet =
           dyn_cast<AllocaInst>(CB->getArgOperand(0)->stripPointerCasts());
-      if (CallRet == nullptr)
+      if (!CallRet ||
+          CallRet->getAllocatedType() != CB->getParamStructRetType(0))
         continue;
       CallRetUnit CRU(CB, CallRet, nullptr, nullptr, nullptr, nullptr);
       SetVector<Instruction *> Uses;
@@ -150,6 +149,14 @@ struct CallRetState {
           !isa<GetElementPtrInst>(CRU.DST)) {
         continue;
       }
+      // A memcpy may copy just a prefix. Forwarding sret writes the whole
+      // object, and opaque pointer equality says nothing about its layout.
+      Type *RetTy = CallRet->getAllocatedType();
+      auto *Bytes = dyn_cast<ConstantInt>(CRU.Memcpy->getArgOperand(2));
+      TypeSize RetSize = F->getParent()->getDataLayout().getTypeAllocSize(RetTy);
+      if (getCJPointeeType(CRU.DST) != RetTy || !Bytes || RetSize.isScalable() ||
+          Bytes->getValue() != RetSize.getFixedValue())
+        continue;
       SetVector<Value *> DstUses;
       auto *GEP = dyn_cast<GetElementPtrInst>(CRU.DST);
       if (GEP != nullptr) {
@@ -542,13 +549,7 @@ constexpr char MutexLockLower::StubFuncName[];
 constexpr char MutexLockLower::RTSlowPathName[];
 constexpr char MutexLockLower::GetCJThreadIDName[];
 
-// Icmp of a and b.
-// 1. If a > 0, then
-//   a slt b => a ult b;
-//   also for sgt and ugt.
-// 2. If a < 0, then
-//   a ult b => a slt b;
-//   also for ugt and sgt.
+// Eliminate an unsigned bounds check implied by a dominating check.
 struct ICmpOptimization {
   Function &F;
   DominatorTree &DT;
@@ -562,187 +563,55 @@ struct ICmpOptimization {
     return BI;
   }
 
-  bool isLoadFromArray(Value *Ptr, unsigned Times = 3) {
-    auto IsArrayType = [](Type *Ty) {
-      auto *ST = dyn_cast_or_null<StructType>(Ty);
-      return ST && ST->hasName() &&
-             (ST->getName().isCangjieArrayLayout() ||
-              ST->getName().isCangjieArrayRecord());
-    };
-    if (Times == 0)
-      return false;
-    if (auto *GEP = dyn_cast<GEPOperator>(Ptr))
-      return IsArrayType(GEP->getSourceElementType()) ||
-             isLoadFromArray(GEP->getPointerOperand(), --Times);
-    else if (auto *BC = dyn_cast<BitCastInst>(Ptr)) {
-      Value *OP = BC->getOperand(0);
-      return isLoadFromArray(OP, Times - 1);
-    }
-    return IsArrayType(getCJPointeeType(Ptr));
-  }
-
-  bool isPositiveOrZeroValue(Value *V, SmallSet<Value *, 8> &Set) {
-    if (auto *CI = dyn_cast<ConstantInt>(V))
-      return CI->getValue().isNonNegative();
-    if (Set.contains(V))
-      return true;
-    Instruction *I = dyn_cast<Instruction>(V);
-    if (!I)
-      return false;
-    Set.insert(I);
-    switch (I->getOpcode()) {
-    default:
-      return false;
-    case Instruction::Call: {
-      auto *CB = cast<CallBase>(I);
-      auto IID = CB->getIntrinsicID();
-      if (IID != Intrinsic::smul_with_overflow &&
-          IID != Intrinsic::umul_with_overflow &&
-          IID != Intrinsic::sadd_with_overflow &&
-          IID != Intrinsic::uadd_with_overflow)
-        return false;
-    }
-      [[fallthrough]];
-    case Instruction::Add:
-    case Instruction::Mul:
-    case Instruction::Xor:
-    case Instruction::And:
-      return isPositiveOrZeroValue(I->getOperand(0), Set) &&
-             isPositiveOrZeroValue(I->getOperand(1), Set);
-    case Instruction::PHI: {
-      auto *Phi = cast<PHINode>(I);
-      for (Value *Val : Phi->incoming_values()) {
-        if (!isPositiveOrZeroValue(Val, Set))
-          return false;
-      }
-      return true;
-    } break;
-    case Instruction::Select: {
-      auto *SI = cast<SelectInst>(I);
-      return isPositiveOrZeroValue(SI->getTrueValue(), Set) &&
-             isPositiveOrZeroValue(SI->getFalseValue(), Set);
-    } break;
-    case Instruction::ExtractValue:
-      return isPositiveOrZeroValue(I->getOperand(0), Set);
-    case Instruction::Load:
-      auto *LI = cast<LoadInst>(I);
-      return isLoadFromArray(LI->getPointerOperand());
-    }
-  }
-
   bool tryEliminateICmp(BranchInst *BI, BasicBlock *BB, unsigned Times = 3) {
-    auto *Condition = cast<ICmpInst>(BI->getCondition());
-    auto Pred = Condition->getPredicate();
-    switch (Pred) {
-    default:
-      return false; // Current, return false
-    case CmpInst::ICMP_ULT:
-      Value *OP = Condition->getOperand(0);
-      SmallSet<Value *, 8> Set;
-      if (!isPositiveOrZeroValue(OP, Set))
-        return false;
-      break;
-    }
-    auto *DTNode = DT.getNode(BB);
-    if (DTNode == nullptr)
+    auto *Check = cast<ICmpInst>(BI->getCondition());
+    Value *Index = Check->getOperand(0);
+    if (Check->getPredicate() != ICmpInst::ICMP_ULT ||
+        !Index->getType()->isIntegerTy())
       return false;
-    auto *N = DTNode->getIDom();
-    while (N != nullptr && Times--) {
-      BasicBlock *BB = N->getBlock();
-      assert(DT.getNode(BB) && "DTNode of BB can not be nullptr!");
-      N = DT.getNode(BB)->getIDom();
-      if (auto *BI1 = brAndICmpConditional(BB); BI1 && icmpInstMatch(BI, BI1))
+    auto *Node = DT.getNode(BB);
+    if (!Node)
+      return false;
+    const DataLayout &DL = F.getParent()->getDataLayout();
+    for (Node = Node->getIDom(); Node && Times--; Node = Node->getIDom()) {
+      auto *Guard = brAndICmpConditional(Node->getBlock());
+      if (!Guard)
+        continue;
+      auto *Cmp = cast<ICmpInst>(Guard->getCondition());
+      auto Pred = Cmp->getPredicate();
+      Value *Limit = Cmp->getOperand(1);
+      if (Cmp->getOperand(0) != Index) {
+        if (Limit != Index)
+          continue;
+        Pred = ICmpInst::getSwappedPredicate(Pred);
+        Limit = Cmp->getOperand(0);
+      }
+      BasicBlockEdge TrueEdge(Guard->getParent(), Guard->getSuccessor(0));
+      if (!DT.dominates(TrueEdge, BB)) {
+        BasicBlockEdge FalseEdge(Guard->getParent(), Guard->getSuccessor(1));
+        if (!DT.dominates(FalseEdge, BB))
+          continue;
+        Pred = ICmpInst::getInversePredicate(Pred);
+      }
+
+      // On the guarded edge, a signed upper bound is also nonnegative
+      // if the index is. Array length loads can establish this via !range.
+      if (ICmpInst::isSigned(Pred)) {
+        if (!isKnownNonNegative(Index, DL))
+          continue;
+        Pred = ICmpInst::getUnsignedPredicate(Pred);
+      }
+      if (Pred != ICmpInst::ICMP_ULT && Pred != ICmpInst::ICMP_ULE)
+        continue;
+      // A non-strict guard needs a strictly larger final bound.
+      // Let LLVM prove the relation, including whether bound arithmetic wraps.
+      auto BoundPred = Pred == ICmpInst::ICMP_ULT ? ICmpInst::ICMP_ULE
+                                                  : ICmpInst::ICMP_ULT;
+      Value *Implied =
+          simplifyICmpInst(BoundPred, Limit, Check->getOperand(1),
+                           SimplifyQuery(DL, BI).getWithoutUndef());
+      if (auto *C = dyn_cast_or_null<ConstantInt>(Implied); C && C->isOne())
         return true;
-    }
-    return false;
-  }
-
-  bool icmpInstMatch(BranchInst *OriginBI, BranchInst *CurrentBI) {
-    using namespace PatternMatch;
-    auto *ICI0 = cast<ICmpInst>(OriginBI->getCondition());
-    auto *ICI1 = cast<ICmpInst>(CurrentBI->getCondition());
-
-    // If we know that OP1 and OP2 are related by a simple relation like OP2 =
-    // OP1
-    // + x (x > 0), then we can determine that OP1 < OP2.
-    auto IsLessThanEQ = [](Value *OP1, Value *OP2, bool EQ) {
-      Value *V1 = nullptr;
-      Value *V2 = nullptr;
-      if (match(OP2, m_Add(m_Value(V1), m_Value(V2))) ||
-          match(OP2, m_Or(m_Value(V1), m_Value(V2)))) {
-        // OP2 = OP1 + x, x >= 0
-        auto *CI1 = V1 == OP1 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        auto *CI2 = V2 == OP1 ? dyn_cast<ConstantInt>(V1) : nullptr;
-        return (CI1 && (EQ ? CI1->getValue().isNonNegative()
-                           : CI1->getValue().isStrictlyPositive())) ||
-               (CI2 && (EQ ? CI2->getValue().isNonNegative()
-                           : CI2->getValue().isStrictlyPositive()));
-      } else if (match(OP2, m_Sub(m_Value(V1), m_Value(V2)))) {
-        // OP2 = OP1 - x, x <= 0
-        auto *CI = V1 == OP1 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        return CI && (EQ ? CI->getValue().isNonPositive()
-                         : CI->getValue().isNegative());
-      }
-
-      if (match(OP1, m_Sub(m_Value(V1), m_Value(V2)))) {
-        // OP1 = OP2 - x, x >= 0
-        auto *CI = V1 == OP2 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        return CI && (EQ ? CI->getValue().isNonNegative()
-                         : CI->getValue().isStrictlyPositive());
-      } else if (match(OP1, m_Add(m_Value(V1), m_Value(V2))) ||
-                 match(OP1, m_Add(m_Value(V1), m_Value(V2)))) {
-        // OP1 = OP2 + x, x <= 0
-        auto *CI1 = V1 == OP2 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        auto *CI2 = V2 == OP2 ? dyn_cast<ConstantInt>(V1) : nullptr;
-        return (CI1 && (EQ ? CI1->getValue().isNonPositive()
-                           : CI1->getValue().isNegative())) ||
-               (CI2 && (EQ ? CI2->getValue().isNonPositive()
-                           : CI2->getValue().isNegative()));
-      }
-      return false;
-    };
-
-    switch (ICI0->getPredicate()) {
-    default:
-      break;
-    case CmpInst::ICMP_ULT:
-      Value *OP = ICI0->getOperand(0);
-      auto Pred = ICI1->getPredicate();
-      if (ICI1->getOperand(0) == OP) {
-        bool Tag1 =
-            (Pred == CmpInst::ICMP_ULT || Pred == CmpInst::ICMP_SLT) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
-        bool Tag2 =
-            (Pred == CmpInst::ICMP_UGE || Pred == ICmpInst::ICMP_SGE) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
-        if (Tag1 || Tag2)
-          return IsLessThanEQ(ICI1->getOperand(1), ICI0->getOperand(1), true);
-        bool Tag3 =
-            (Pred == CmpInst::ICMP_ULE || Pred == CmpInst::ICMP_SLE) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
-        bool Tag4 =
-            (Pred == CmpInst::ICMP_UGT || Pred == CmpInst::ICMP_SGT) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
-        if (Tag3 || Tag4)
-          return IsLessThanEQ(ICI1->getOperand(1), ICI0->getOperand(1), false);
-      } else if (ICI1->getOperand(1) == OP) {
-        bool Tag1 =
-            (Pred == CmpInst::ICMP_UGT || Pred == CmpInst::ICMP_SGT) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
-        bool Tag2 =
-            (Pred == CmpInst::ICMP_SLE || Pred == CmpInst::ICMP_ULE) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
-        if (Tag1 || Tag2)
-          return IsLessThanEQ(ICI1->getOperand(0), ICI0->getOperand(1), true);
-        bool Tag3 =
-            (Pred == CmpInst::ICMP_UGE || Pred == CmpInst::ICMP_SGE) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
-        bool Tag4 =
-            (Pred == CmpInst::ICMP_SLT || Pred == CmpInst::ICMP_ULT) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
-        if (Tag3 || Tag4)
-          return IsLessThanEQ(ICI1->getOperand(0), ICI0->getOperand(1), false);
-      }
     }
     return false;
   }
@@ -765,110 +634,33 @@ struct ArraySizeConstantFold {
 
   explicit ArraySizeConstantFold(Function &F) : F(F) {}
 
-  bool isArraySizeGEP(CallBase *CB, GetElementPtrInst *GEP) {
-    // The Base of the GEP must be CB.
-    Value *Base = getUnderlyingObject(GEP->getPointerOperand());
-    if (Base != CB)
-      return false;
-    // %0 = call i8 addrspace (1)* @CJ_MCC_NewArrayStub(i64 size, arrayKlass)
-    // %1 = getelementptr inbounds i8, i8 addrspace (1)* %0, i64 8
-    if (isInt8AS1Pty(Base->getType())) {
-      if (GEP->getNumIndices() > 1)
-        return false;
-      auto *Const = dyn_cast<ConstantInt>(GEP->getOperand(1));
-      // Check whether GEP is to get array size.
-      return Const && Const->getZExtValue() == CangjieRuntimeLayout::ArrayLengthOffset;
-    }
-    // %ArrayLayout.xxx = type { %ArrayBase, [ 0 * xxx ] }
-    // %ArrayBase = type { %ObjLayout.Object, i64 }
-    // ...
-    // %0 = call i8 addrspace (1)* @CJ_MCC_NewArrayStub(i64 size, arrayKlass)
-    // %1 = bitcast i8 addrspace (1)* %0 to %ArrayLayout.xxx addrspace (1)*
-    // %2 = getelementptr inbounds ArrayLayout.xxx,
-    //   %ArrayLayout.xxx addrspace (1)* %0, i64 0, i32 0, i32 1
-    auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
-    // gepIndexNum: Number of other parameters except SrcPtr
-    // example:
-    //    GEP %SrcPtr, 0, 0, 1
-    constexpr int gepIndexNum = 3;
-    if (ST == nullptr || !ST->getStructName().isCangjieArrayLayout() ||
-        GEP->getNumIndices() != gepIndexNum)
-      return false;
-
-    auto *Const0 = dyn_cast<ConstantInt>(GEP->getOperand(1));
-    auto *Const1 = dyn_cast<ConstantInt>(GEP->getOperand(2));
-    auto *Const2 = dyn_cast<ConstantInt>(GEP->getOperand(3));
-    return Const0 != nullptr && Const0->getZExtValue() == 0 &&
-           Const1 != nullptr && Const1->getZExtValue() == 0 &&
-           Const2 != nullptr && Const2->getZExtValue() == 1;
-  }
-
-  void getArraySizeGEP(CallBase *CB, SetVector<Value *> &Uses,
-                       SetVector<GetElementPtrInst *> &ArraySizeGEP) {
-    for (auto *Use : Uses) {
-      if (auto *GEP = dyn_cast<GetElementPtrInst>(Use);
-          GEP && isArraySizeGEP(CB, GEP)) {
-        ArraySizeGEP.insert(GEP);
-      }
-    }
-  }
-
-  bool replaceSizeGEPtoConst(SetVector<Value *> &Uses, ConstantInt *Size,
-                             SetVector<GetElementPtrInst *> &ArraySizeGEP) {
-    bool Changed = false;
-    for (auto *Use : Uses) {
-      auto *LI = dyn_cast<LoadInst>(Use);
-      if (LI == nullptr)
-        continue;
-      auto *GEP = dyn_cast<GetElementPtrInst>(
-          LI->getPointerOperand()->stripPointerCasts());
-      if (GEP == nullptr)
-        continue;
-      if (ArraySizeGEP.contains(GEP)) {
-        if (LI->getType() == Size->getType()) {
-          LI->replaceAllUsesWith(Size);
-          Changed = true;
-        } else {
-          continue;
-        }
-      }
-    }
-    return Changed;
-  }
-
   bool optArraySizeConst() {
+    const DataLayout &DL = F.getParent()->getDataLayout();
     bool Changed = false;
-
-    DenseSet<StringRef> ArrayFuncs = {
-        "CJ_MCC_NewArray",   "CJ_MCC_NewArray8",  "CJ_MCC_NewArray16",
-        "CJ_MCC_NewArray32", "CJ_MCC_NewArray64", "CJ_MCC_NewObjArray"};
-
-    auto GetUses = [](Value *Val, SetVector<Value *> &Uses) {
-      SmallVector<Value *> Worklist = {Val};
-      while (!Worklist.empty()) {
-        Value *V = Worklist.pop_back_val();
-        for (auto *Use : V->users()) {
-          auto *U = dyn_cast<Value>(Use);
-          if (Uses.contains(U))
-            continue;
-          Uses.insert(U);
-          Worklist.push_back(U);
-        }
-      }
-    };
-
     for (auto &I : instructions(F)) {
-      if (auto *CB = dyn_cast<CallBase>(&I)) {
-        Function *Callee = CB->getCalledFunction();
-        if (Callee && ArrayFuncs.contains(Callee->getName())) {
-          if (auto *Size = dyn_cast<ConstantInt>(CB->getArgOperand(1))) {
-            SetVector<Value *> Uses;
-            GetUses(CB, Uses);
-            SetVector<GetElementPtrInst *> ArraySizeGEP;
-            getArraySizeGEP(CB, Uses, ArraySizeGEP);
-            Changed |= replaceSizeGEPtoConst(Uses, Size, ArraySizeGEP);
-          }
-        }
+      auto *LI = dyn_cast<LoadInst>(&I);
+      if (!LI || !LI->isSimple() || !LI->getType()->isIntegerTy(64) ||
+          LI->use_empty())
+        continue;
+
+      // The runtime length is at a byte offset from the allocation. A GEP
+      // into an array element can have the same final index as a header GEP.
+      Value *Ptr = LI->getPointerOperand();
+      APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+      auto *CB = dyn_cast<CallBase>(Ptr->stripAndAccumulateConstantOffsets(
+          DL, Offset, /*AllowNonInbounds=*/true));
+      if (!CB || Offset != CangjieRuntimeLayout::ArrayLengthOffset ||
+          !CB->getCalledFunction() || CB->arg_size() < 2)
+        continue;
+      StringRef Name = CB->getCalledFunction()->getName();
+      if (Name != "CJ_MCC_NewArray" && Name != "CJ_MCC_NewArray8" &&
+          Name != "CJ_MCC_NewArray16" && Name != "CJ_MCC_NewArray32" &&
+          Name != "CJ_MCC_NewArray64" && Name != "CJ_MCC_NewObjArray")
+        continue;
+      auto *Size = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+      if (Size && Size->getType() == LI->getType()) {
+        LI->replaceAllUsesWith(Size);
+        Changed = true;
       }
     }
 
