@@ -1,0 +1,53 @@
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -cangjie-pipeline \
+# RUN:   -start-before=cangjie-stack-pointer-inserter %s -o - | FileCheck %s
+#
+# Incoming argument seven lives at byte offset zero. Fixed objects can be
+# allocated in a different order, or overlap after lowering a tail call.
+
+--- |
+  declare void @callee()
+  define i64 @reordered(i64, i64, i64, i64, i64, i64, i64*) gc "cangjie" { ret i64 0 }
+  define i64 @ambiguous(i64, i64, i64, i64, i64, i64, i64*) gc "cangjie" { ret i64 0 }
+  define i64 @missing(i64, i64, i64, i64, i64, i64, i64*) gc "cangjie" { ret i64 0 }
+...
+---
+name: reordered
+tracksRegLiveness: true
+fixedStack:
+  - { id: 0, offset: 8, size: 8, alignment: 8, isImmutable: true }
+  - { id: 1, offset: 0, size: 8, alignment: 8, isImmutable: true }
+body: |
+  bb.0:
+    $rbx = MOV64rm %fixed-stack.1, 1, $noreg, 0, $noreg :: (load (s64) from %fixed-stack.1)
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64
+    $rax = COPY killed $rbx
+    RET 0, $rax
+...
+---
+name: ambiguous
+tracksRegLiveness: true
+fixedStack:
+  - { id: 0, offset: 0, size: 8, alignment: 8, isImmutable: true }
+  - { id: 1, offset: 0, size: 8, alignment: 8 }
+body: |
+  bb.0:
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64
+    $eax = MOV32ri 0
+    RET 0, $eax
+...
+---
+name: missing
+tracksRegLiveness: true
+body: |
+  bb.0:
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64
+    $eax = MOV32ri 0
+    RET 0, $eax
+...
+
+# CHECK: .org .Lmethod_desc.reordered+28, 0
+# CHECK-NEXT: .long 7
+# CHECK: .org .Lmethod_desc.ambiguous+28, 0
+# CHECK-NEXT: .long 1
+# CHECK: .org .Lmethod_desc.missing+28, 0
+# CHECK-NEXT: .long 1

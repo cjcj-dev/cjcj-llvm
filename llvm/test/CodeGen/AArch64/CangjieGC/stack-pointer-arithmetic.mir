@@ -1,0 +1,39 @@
+# RUN: llc -mtriple=aarch64-unknown-linux-gnu -cangjie-pipeline -verify-machineinstrs \
+# RUN:   -run-pass=cangjie-stack-pointer-inserter -o - %s | FileCheck %s
+
+--- |
+  declare void @callee()
+  define i64 @arithmetic(i8* %p) gc "cangjie" { ret i64 0 }
+  define i64 @indirect(i8** %p) gc "cangjie" { ret i64 0 }
+...
+---
+name: arithmetic
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0
+    ; CHECK-LABEL: name: arithmetic
+    $x19 = ADDXri killed $x0, 16, 0
+    $x19 = SUBXri killed $x19, 8, 0
+    $x19 = ADDXrr $xzr, killed $x19
+    $x19 = SUBXrr killed $x19, $xzr
+    $x19 = ADDXrs $xzr, killed $x19, 0
+    $x19 = SUBXrs killed $x19, $xzr, 0
+    ; CHECK: STATEPOINT 0,{{.*}} 2, 1, $x19, csr_aarch64_aapcs
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_aapcs
+    $x0 = COPY killed $x19
+    RET_ReallyLR implicit $x0
+...
+---
+name: indirect
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0
+    ; CHECK-LABEL: name: indirect
+    $x19 = LDRXui killed $x0, 1 :: (load (s64))
+    ; CHECK: STATEPOINT 0,{{.*}} 2, 1, $x19, csr_aarch64_aapcs
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_aapcs
+    $x0 = COPY killed $x19
+    RET_ReallyLR implicit $x0
+...

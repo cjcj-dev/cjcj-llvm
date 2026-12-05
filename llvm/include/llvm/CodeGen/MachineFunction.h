@@ -412,6 +412,7 @@ class LLVM_EXTERNAL_VISIBILITY MachineFunction {
   /// Whether the current cangjie function needs Reload RSP, used by
   /// append epilogue.
   bool NeedCangjieReloadSP = false;
+  uint32_t CJFuncMetaFlags = 0;
 
 public:
   struct VariableDbgInfo {
@@ -684,6 +685,9 @@ public:
   /// frame of the current function in an abstract way.
   MachineFrameInfo &getFrameInfo() { return *FrameInfo; }
   const MachineFrameInfo &getFrameInfo() const { return *FrameInfo; }
+
+  uint32_t getCJFuncMetaFlags() const { return CJFuncMetaFlags; }
+  void setCJFuncMetaFlags(uint32_t Flags) { CJFuncMetaFlags = Flags; }
 
   void addCJReturnRootReg(unsigned Reg) {
     for (unsigned Existing : CJReturnRootRegs)

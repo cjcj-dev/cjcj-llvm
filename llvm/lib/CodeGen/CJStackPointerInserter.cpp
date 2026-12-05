@@ -20,6 +20,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/CodeGen/CJMetadata.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -28,6 +29,7 @@
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Statepoint.h"
@@ -40,6 +42,10 @@
 #include <queue>
 
 using namespace llvm;
+
+namespace llvm {
+extern cl::opt<bool> EnableStackGrow;
+}
 
 char CJStackPointerInserter::ID = 0;
 char &llvm::CJStackPointerInserterID = CJStackPointerInserter::ID;
@@ -59,109 +65,110 @@ void Check(bool Condition, const Twine &Message) {
   }
 }
 
-// Return true if is x86, and return false if is aarch64.
-// Otherwise an error is reported.
-bool isX86Triple(MachineFunction &MF) {
-  if (MF.getTarget().getTargetTriple().isX86()) {
-    return true;
-  } else if (MF.getTarget().getTargetTriple().isAArch64()) {
-    return false;
-  } else {
-    report_fatal_error("Unsupported target type!");
+// Incoming stack arguments are identified by their ABI byte offset. Other
+// fixed objects (or an unused argument) can break allocation-order numbering.
+Optional<int> findPointerArgFI(const MachineFrameInfo &MFI, int64_t Offset) {
+  Optional<int> Result;
+  for (int FI = MFI.getObjectIndexBegin(); FI < 0; ++FI) {
+    if (MFI.isDeadObjectIndex(FI))
+      continue;
+    int64_t Start = MFI.getObjectOffset(FI), Size = MFI.getObjectSize(FI);
+    if (Start >= Offset + 8 || Start + Size <= Offset)
+      continue;
+    if (Result || Start != Offset || Size != 8 || MFI.isSpillSlotObjectIndex(FI))
+      return None;
+    Result = FI;
   }
+  return Result;
 }
 
-// Parse the pointer variable in the input parameter of the function.
-void parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &Data) {
-  Function &F = MF.getFunction();
-  if (F.arg_empty())
-    return;
-
-  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
-  const bool IsWindows = MF.getTarget().getMCAsmInfo()->usesWindowsCFI();
-  const std::vector<MCPhysReg> RegList = TRI->getArgRegs(MF);
-  const unsigned MaxRegNum = RegList.size();
-  unsigned RegIdx = 0;   // the index of RegList
-  unsigned FIIdx = 1;    // the Frame index number
-  unsigned FPNum = 0;    // floating point number
-  unsigned MaxFPArg = 8; // xmm0-xmm7 in x86 and v0-v7 in aarch64
-  if (IsWindows) {
-    MaxFPArg = 4; // xmm0-xmm3 in windows
+bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &Data) {
+  const Function &F = MF.getFunction();
+  const DataLayout &DL = MF.getDataLayout();
+  const Triple &TT = MF.getTarget().getTargetTriple();
+  const auto *TRI = MF.getSubtarget().getRegisterInfo();
+  // Only model conventional 64-bit CJ entry points.
+  if ((!TT.isAArch64() && TT.getArch() != Triple::x86_64) ||
+      DL.getPointerSize() != 8 || F.isVarArg() ||
+      (F.getCallingConv() != CallingConv::C &&
+       F.getCallingConv() != CallingConv::CangjieGC))
+    return false;
+  // A return value demoted by lowering adds an implicit sret argument that
+  // is absent from F.args().
+  if (!F.getReturnType()->isVoidTy()) {
+    const TargetLowering &TLI = *MF.getSubtarget().getTargetLowering();
+    SmallVector<ISD::OutputArg, 4> Outs;
+    GetReturnInfo(F.getCallingConv(), F.getReturnType(), F.getAttributes(),
+                  Outs, TLI, DL);
+    if (!TLI.CanLowerReturn(F.getCallingConv(), MF, F.isVarArg(), Outs,
+                            F.getContext()))
+      return false;
   }
-
-  // Record the index of the parameter and exclude floating-point types.
-  for (unsigned i = 0; i < F.arg_size(); ++i) {
-    Argument *Arg = F.getArg(i);
-    if (Arg->hasStructRetAttr()) {
-      Check(i == 0, "The sret arg position is not 0.");
-      if (isX86Triple(MF)) {
-        MCRegister MCReg(RegList[RegIdx]);
-        Data.Regs.push_back(MCReg);
-        ++RegIdx;
-        if (IsWindows) {
-          // Windows registers are used based on parameter locations, that is,
-          // location 0:rcx/xmm0, 1:rdx/xmm1, 2:r8/xmm2, 3:r9/xmm3
-          ++FPNum;
-        }
-      } else { // AArch64
-        MCRegister X8Reg(TRI->getX8Register());
-        Data.Regs.push_back(X8Reg);
-      }
+  const auto Regs = TRI->getArgRegs(MF);
+  const bool Win64 = TT.isX86() && TT.isOSWindows();
+  const bool DarwinPCS = TT.isAArch64() && TT.isOSDarwin();
+  unsigned GPR = 0, FPR = 0;
+  int64_t StackOffset = Win64 ? 32 : 0;
+  // Trailing scalar/vector values cannot change any pointer's location.
+  ArrayRef<Argument> Args(F.arg_begin(), F.arg_size());
+  while (!Args.empty() && !Args.back().getType()->isPtrOrPtrVectorTy() &&
+         !Args.back().getType()->isAggregateType())
+    Args = Args.drop_back();
+  bool Precise = true;
+  for (const Argument &Arg : Args) {
+    Type *Ty = Arg.getType();
+    if (!Ty->isSized() || Arg.hasPassPointeeByValueCopyAttr() || Arg.hasByRefAttr() ||
+        Arg.hasNestAttr() || Arg.hasSwiftSelfAttr() || Arg.hasSwiftErrorAttr() ||
+        Arg.hasAttribute(Attribute::SwiftAsync) || Arg.hasInRegAttr())
+      return false;
+    TypeSize Size = DL.getTypeAllocSize(Ty);
+    if (Size.isScalable())
+      return false;
+    if (!Size.getFixedSize())
+      continue;
+    if (Ty->isPointerTy() && Size.getFixedSize() != 8)
+      return false;
+    if (Arg.hasStructRetAttr() && TT.isAArch64()) {
+      Data.Regs.push_back(TRI->getX8Register());
       continue;
     }
 
-    Type *ArgTy = Arg->getType();
-    if (ArgTy->isVectorTy()) {
-      auto *VTy = llvm::dyn_cast<llvm::FixedVectorType>(ArgTy);
-      uint64_t NumElements = VTy->getNumElements();
-      uint64_t ElementBitSize = VTy->getElementType()->getPrimitiveSizeInBits();
-      if ((NumElements * ElementBitSize) <= 128) {
-        ++FPNum;
-        if (FPNum > MaxFPArg) {
-          ++FIIdx; // push to stack when more than max float registers.
-        } else {
-          if (IsWindows) {
-            Check(RegIdx < MaxRegNum, "Register Idx caculate error in windows");
-            ++RegIdx;
-          }
-        }
+    const bool FP = Ty->isHalfTy() || Ty->isFloatTy() || Ty->isDoubleTy();
+    if (!FP && !Ty->isPointerTy() && !Ty->isIntegerTy(128) &&
+        !(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64)) {
+      // Aggregate classification and exotic legalized types may consume
+      // multiple register banks. Never guess a following pointer's location.
+      return false;
+    }
+    unsigned Slots = divideCeil(DL.getTypeSizeInBits(Ty).getFixedSize(), 64);
+    uint64_t Bytes = DarwinPCS ? Size.getFixedSize() : 8;
+    if (Slots == 2 && TT.isAArch64() && !DarwinPCS)
+      GPR = alignTo(GPR, 2);
+    if (FP && !Win64) {
+      if (FPR++ < 8)
         continue;
-      }
-    }
-
-    if (ArgTy->isHalfTy() || ArgTy->isFloatTy() || ArgTy->isDoubleTy()) {
-      ++FPNum;
-      if (FPNum > MaxFPArg) {
-        ++FIIdx; // push to stack when more than max float registers.
-      } else {
-        if (IsWindows) {
-          Check(RegIdx < MaxRegNum, "Register Idx caculate error in windows");
-          ++RegIdx;
-        }
-      }
+    } else if (GPR + Slots <= Regs.size()) {
+      if (Ty->isPointerTy())
+        Data.Regs.push_back(Regs[GPR]);
+      GPR += Slots;
       continue;
+    } else if (Slots == 2) {
+      // X86 assigns the legalized halves separately. AArch64 puts both
+      // halves on a 16-byte boundary when the pair cannot fit in registers.
+      Bytes = TT.isX86() ? 8 * (Slots - (Regs.size() - GPR)) : 16;
+      GPR = Regs.size();
     }
 
-    if (ArgTy->isPointerTy()) {
-      if (RegIdx < MaxRegNum) {
-        MCRegister MCReg(RegList[RegIdx]);
-        Data.Regs.push_back(MCReg);
-      } else {
-        Data.FIs.push_back(-FIIdx);
-      }
+    StackOffset = alignTo(StackOffset, TT.isX86() ? 8 : Bytes);
+    if (Ty->isPointerTy()) {
+      if (auto FI = findPointerArgFI(MF.getFrameInfo(), StackOffset))
+        Data.FIs.push_back(*FI);
+      else
+        Precise = false;
     }
-
-    // Parameters beyond the register range are stored in stack frames.
-    if (RegIdx < MaxRegNum) {
-      ++RegIdx;
-      if (IsWindows) {
-        Check(FPNum < MaxFPArg, "Float Register Idx caculate error in windows");
-        ++FPNum;
-      }
-    } else {
-      ++FIIdx;
-    }
+    StackOffset += Bytes;
   }
+  return Precise;
 }
 
 class SPType {
@@ -495,11 +502,12 @@ class StackPointerAnalysis : public StackOperand {
 public:
   StackPointerAnalysis(MachineFunction &MF,
                        SetVector<MachineInstr *> &Statepoints,
-                       StatepointLives &Data, FuncArgPointers &ArgPtrs)
+                       StatepointLives &Data, FuncArgPointers &ArgPtrs,
+                       bool &Precise)
       : StackOperand(MF.getTarget().getTargetTriple()), MF(MF),
         TII(MF.getSubtarget().getInstrInfo()),
         TRI(MF.getSubtarget().getRegisterInfo()), Statepoints(Statepoints),
-        Data(Data), ArgPtrs(ArgPtrs) {}
+        Data(Data), ArgPtrs(ArgPtrs), Precise(Precise) {}
 
   ~StackPointerAnalysis() { clearSPData(); }
 
@@ -602,6 +610,9 @@ public:
       int FI = 0;
       unsigned MemBytes = 0;
       SmallSet<Register, 2> ProducedSPRegs;
+      if (MI.mayLoad() && !MI.isCall() &&
+          (!ArgPtrs.Regs.empty() || !ArgPtrs.FIs.empty()))
+        collectIndirectLoad(MI, Tmp, ProducedSPRegs);
       if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
         MemBytes = getCorrectedStackSlotBytes(TII, MI, MemBytes);
         int StoreByteOff = getStoreStackOffset(MI);
@@ -611,11 +622,8 @@ public:
         }
       } else if (MI.mayStore()) {
         handleGeneralStackStore(MI, Tmp);
-      } else if (isConditionalSelectSP(MI, Tmp, ProducedSPRegs)) {
-        for (Register DstReg : ProducedSPRegs) {
-          Tmp.insert(getSPData(DstReg));
-        }
       } else if (MI.mayLoad()) {
+        isConditionalSelectSP(MI, Tmp, ProducedSPRegs);
         SmallVector<StackSlotAccess, 2> Loads;
         SmallVector<int, 2> UnknownLoadFIs;
         decodeStackLoads(TII, MI, Loads, UnknownLoadFIs,
@@ -624,40 +632,23 @@ public:
           if (!L.IsDead && L.Reg != 0 &&
               Tmp.contains(getSPData(L.FI, L.ByteOffset, false))) {
             ProducedSPRegs.insert(L.Reg);
-            Tmp.insert(getSPData(L.Reg));
           }
         }
-      } else if (TII->isLEA64r(MI) || TII->isADDXri(MI) || TII->isADDXrr(MI) ||
-                 TII->isORRXri(MI)) {
-        MachineOperand &RegMO = MI.getOperand(0);
-        MachineOperand &SrcMO = MI.getOperand(1);
-        if (SrcMO.isFI()) {
-          if (!RegMO.isDead()) {
-            ProducedSPRegs.insert(RegMO.getReg());
-            Tmp.insert(getSPData(RegMO.getReg()));
-          }
-        } else {
-          assert(SrcMO.isReg() && "Incorrect MI operand!");
-          if (SrcMO.getReg() != 0 && Tmp.contains(getSPData(SrcMO.getReg()))) {
-            if (!RegMO.isDead()) {
-              ProducedSPRegs.insert(RegMO.getReg());
-              Tmp.insert(getSPData(RegMO.getReg()));
-            }
-          }
-        }
+      } else if (propagatesPointerArithmetic(MI, Tmp)) {
+        if (!MI.getOperand(0).isDead())
+          ProducedSPRegs.insert(MI.getOperand(0).getReg());
       } else if (Optional<DestSourcePair> Copy = TII->isCopyInstr(MI)) {
         // $r12 = COPY renamable $rbx (and MOV64rr / AArch64 ORRXrs alias)
         const MachineOperand &DstMO = *Copy->Destination;
         const MachineOperand &SrcMO = *Copy->Source;
-        if (DstMO.isReg() && SrcMO.isReg() && !SrcMO.isUndef() &&
-            SrcMO.getReg() != 0 && Tmp.contains(getSPData(SrcMO.getReg()))) {
-          if (!DstMO.isDead()) {
-            ProducedSPRegs.insert(DstMO.getReg());
-            Tmp.insert(getSPData(DstMO.getReg()));
-          }
-        }
+        if (DstMO.isReg() && !DstMO.isDead() && isTrackedReg(SrcMO, Tmp))
+          ProducedSPRegs.insert(DstMO.getReg());
+      } else {
+        isConditionalSelectSP(MI, Tmp, ProducedSPRegs);
       }
 
+      for (Register Reg : ProducedSPRegs)
+        Tmp.insert(getSPData(Reg));
       removeDeadReg(MI, Tmp, ProducedSPRegs);
     }
   }
@@ -669,6 +660,7 @@ private:
   SetVector<MachineInstr *> &Statepoints;
   StatepointLives &Data;
   FuncArgPointers &ArgPtrs;
+  bool &Precise;
   DenseMap<MachineBasicBlock *, SmallSet<SPType *, 16>> LiveinRegs;
 
   // Cache All stack pointer data and clear it later.
@@ -700,6 +692,65 @@ private:
       SPSlotsMap[SI] = SlotSP;
       return SlotSP;
     }
+  }
+
+  bool isTrackedReg(const MachineOperand &MO, const SetVector<SPType *> &Tmp) {
+    return MO.isReg() && MO.isUse() && !MO.isUndef() && MO.getReg() &&
+           Tmp.contains(getSPData(MO.getReg()));
+  }
+
+  bool propagatesPointerArithmetic(const MachineInstr &MI,
+                                   const SetVector<SPType *> &Tmp) {
+    StringRef Op = TII->getName(MI.getOpcode());
+    if (Op != "LEA64r" && Op != "ADD64ri8" && Op != "ADD64ri32" &&
+        Op != "ADD64rr" && Op != "SUB64ri8" && Op != "SUB64ri32" &&
+        Op != "ADDXri" && Op != "ADDXrr" && Op != "ADDXrs" &&
+        Op != "SUBXri" && Op != "SUBXrr" && Op != "SUBXrs" && Op != "ORRXri")
+      return false;
+    const MachineOperand &Base = MI.getOperand(1);
+    return Base.isFI() || isTrackedReg(Base, Tmp) ||
+           isTrackedReg(MI.getOperand(Op == "LEA64r" ? 3 : 2), Tmp);
+  }
+
+  void collectIndirectLoad(const MachineInstr &MI, const SetVector<SPType *> &Tmp,
+                           SmallSet<Register, 2> &Produced) {
+    if (any_of(MI.operands(), [](const MachineOperand &MO) { return MO.isFI(); }))
+      return;
+    Optional<ExtAddrMode> Addr = TII->getAddrModeFromMemoryOp(MI, TRI);
+    if (!Addr) {
+      // An undecoded address may use a tracked register. Guessing which
+      // input is the base could put an unrelated integer into the map.
+      if (any_of(MI.explicit_uses(),
+                 [&](const MachineOperand &MO) { return isTrackedReg(MO, Tmp); }))
+        Precise = false;
+      return;
+    }
+    if (!(Addr->BaseReg && Tmp.contains(getSPData(Addr->BaseReg))) &&
+        !(Addr->ScaledReg && Tmp.contains(getSPData(Addr->ScaledReg))))
+      return;
+    // An absent MMO is common after RA. Plain pointer-width loads have an
+    // unambiguous width even then. For unknown forms use the raw scan.
+    StringRef Op = TII->getName(MI.getOpcode());
+    bool Word = Op == "MOV64rm" || Op == "CMOV64rm" || Op == "LDRXui" ||
+                Op == "LDURXi";
+    if (MI.hasOneMemOperand()) {
+      LLT MemTy = (*MI.memoperands_begin())->getMemoryType();
+      if (MemTy.isVector() && MemTy.isScalable()) {
+        Precise = false;
+        return;
+      }
+      uint64_t Bytes = (*MI.memoperands_begin())->getSize();
+      if (Bytes < 8)
+        return;
+      Word = Bytes == 8;
+    }
+    if (!Word || MI.getNumExplicitDefs() != 1 ||
+        !TRI->getPointerRegClass(MF)->contains(MI.getOperand(0).getReg())) {
+      Precise = false;
+      return;
+    }
+    if (!MI.getOperand(0).isDead())
+      Produced.insert(MI.getOperand(0).getReg());
   }
 
   void clearSPData() {
@@ -1697,17 +1748,20 @@ bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
-  if (Statepoints.empty())
+  if (Statepoints.empty()) {
+    Changed = MF.getCJFuncMetaFlags() != CJFuncFlagPreciseStackPtrMap;
+    MF.setCJFuncMetaFlags(CJFuncFlagPreciseStackPtrMap);
     return Changed;
+  }
 
   // This variable may not be empty and needs to be cleaned.
   SmallVector<MachineInstr *, 64> RemoveMI;
   FuncArgPointers ArgPtrs;
-  parseFuncArgPointers(MF, ArgPtrs);
+  bool Precise = parseFuncArgPointers(MF, ArgPtrs);
 
   // Records the stack live variable set of each statepoint.
   StatepointLives LiveData;
-  StackPointerAnalysis SPA(MF, Statepoints, LiveData, ArgPtrs);
+  StackPointerAnalysis SPA(MF, Statepoints, LiveData, ArgPtrs, Precise);
   SPA.computeStackPointerMap();
 
   StackLives Live(MF, ArgPtrs);
@@ -1716,9 +1770,15 @@ bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
   // backwards walk per basic block, so that the rewrites below cannot affect
   // the analysis of the statepoints that are still to be rewritten.
   Live.analyzeAllStatepointLiveness(Statepoints, LiveData, StatepointsPerMBB);
+  bool HasLivePointers = false;
   for (auto *MI : Statepoints) {
     if (rewriteStatepoint(MF, *MI, LiveData[MI], ArgPtrs)) {
       RemoveMI.push_back(MI);
+      HasLivePointers = true;
+    } else if (!HasLivePointers) {
+      // record_mut base/derived pairs can live solely in the GC map.
+      StatepointOpers SO(MI);
+      HasLivePointers = MI->getOperand(SO.getNumGCPtrIdx()).getImm() != 0;
     }
   }
 
@@ -1729,5 +1789,13 @@ bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
     Changed = true;
   }
 
+  uint32_t Flags = 0;
+  if (Precise && EnableStackGrow) {
+    Flags = CJFuncFlagPreciseStackPtrMap;
+    if (HasLivePointers && (!ArgPtrs.Regs.empty() || !ArgPtrs.FIs.empty()))
+      Flags |= CJFuncFlagMayHoldStackOutPtr;
+  }
+  Changed |= Flags != MF.getCJFuncMetaFlags();
+  MF.setCJFuncMetaFlags(Flags);
   return Changed;
 }

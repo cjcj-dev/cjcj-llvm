@@ -1,0 +1,44 @@
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -cangjie-pipeline -verify-machineinstrs \
+# RUN:   -run-pass=cangjie-stack-pointer-inserter -o - %s | FileCheck %s
+
+--- |
+  declare void @callee()
+  define i64 @arithmetic(i8* %p) gc "cangjie" { ret i64 0 }
+  define i64 @indirect(i8** %p) gc "cangjie" { ret i64 0 }
+...
+---
+name: arithmetic
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $rdi
+    ; CHECK-LABEL: name: arithmetic
+    $rbx = COPY killed $rdi
+    $rbx = ADD64ri8 $rbx, 8, implicit-def dead $eflags
+    ; CHECK: STATEPOINT 0,{{.*}} 2, 1, $rbx, csr_64
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64
+    $rbx = SUB64ri8 $rbx, 4, implicit-def dead $eflags
+    $rbx = LEA64r $noreg, 1, killed $rbx, 32, $noreg
+    $rbx = ADD64ri32 $rbx, 512, implicit-def dead $eflags
+    $rbx = SUB64ri32 $rbx, 256, implicit-def dead $eflags
+    $rax = MOV64ri 8
+    $rax = ADD64rr $rax, killed $rbx, implicit-def dead $eflags
+    $rbx = COPY killed $rax
+    ; CHECK: STATEPOINT 0,{{.*}} 2, 1, $rbx, csr_64
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64
+    $rax = COPY killed $rbx
+    RET 0, $rax
+...
+---
+name: indirect
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $rdi
+    ; CHECK-LABEL: name: indirect
+    $rbx = MOV64rm killed $rdi, 1, $noreg, 8, $noreg :: (load (s64))
+    ; CHECK: STATEPOINT 0,{{.*}} 2, 1, $rbx, csr_64
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64
+    $rax = COPY killed $rbx
+    RET 0, $rax
+...

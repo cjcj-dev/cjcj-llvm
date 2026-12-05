@@ -280,6 +280,8 @@ void CJMetadataInfo::recordCurrentFunc() {
   if (!F.hasCangjieGC())
     return;
 
+  FuncFlags[AP.CurrentFnSym] = AP.MF->getCJFuncMetaFlags();
+
   // Match AsmPrinter::emitCJMetadataInfo: only the Cangjie format needs
   // function-only records. Even without callsites it needs the actual frame.
   // Record it while the MachineFunction is still available.
@@ -584,11 +586,12 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
                              MCConstantExpr::create(ReturnPollOffset, Context),
                              Context),
       0, SMLoc());
-  // Keep all existing funcdesc offsets intact. Bit 0 describes the same
-  // eligibility used at RET emission; all other bits are reserved and zero.
   const Function *F = M->getFunction(IsMachO ? FuncName->getName().substr(1)
                                            : FuncName->getName());
-  OS.emitIntValue(F && needsCJReturnPoll(*F, TT) ? 1 : 0, 4);
+  uint32_t Flags = FuncFlags.lookup(FuncName);
+  if (F && needsCJReturnPoll(*F, TT))
+    Flags |= CJFuncFlagReturnPoll;
+  OS.emitIntValue(Flags, 4);
   if (IsMachO)
     OS.emitIntValue(0, 4); // Keep the next descriptor's ehTable 8-byte aligned.
 }

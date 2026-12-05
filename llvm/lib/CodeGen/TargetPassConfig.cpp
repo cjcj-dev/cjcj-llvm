@@ -1231,13 +1231,13 @@ void TargetPassConfig::addMachinePasses() {
   // Run post-ra passes.
   addPostRegAlloc();
 
-  // Stack pointers are required for GC frame processing in both AOT and JIT.
-  if (CJPipeline)
-    addPass(&CJStackPointerInserterID);
-
   addPass(&RemoveRedundantDebugValuesID);
 
   addPass(&FixupStatepointCallerSavedID);
+
+  // Stack pointers are required for GC frame processing in both AOT and JIT.
+  if (CJPipeline)
+    addPass(&CJStackPointerInserterID);
 
   // Insert prolog/epilog code.  Eliminate abstract frame index references...
   if (getOptLevel() != CodeGenOpt::None) {

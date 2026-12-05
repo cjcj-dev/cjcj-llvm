@@ -14,6 +14,7 @@
 
 #ifndef LLVM_CODEGEN_CJMETADATA_H
 #define LLVM_CODEGEN_CJMETADATA_H
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/CodeGen/StackMapEncode.h"
@@ -35,6 +36,12 @@ class Module;
 
 /// Use the same eligibility decision for return instructions and funcdesc.
 bool needsCJReturnPoll(const Function &F, const Triple &TT);
+
+enum CJFuncDescFlags : uint32_t {
+  CJFuncFlagReturnPoll = 1u << 0,
+  CJFuncFlagPreciseStackPtrMap = 1u << 1,
+  CJFuncFlagMayHoldStackOutPtr = 1u << 2,
+};
 
 enum CJMetadataTable {
   // RW Section
@@ -156,6 +163,7 @@ private:
   MCSymbol *StrPoolDictOffsetsSym;
   uint64_t StrPoolIdx;
   uint32_t FuncPtrSize;
+  DenseMap<const MCSymbol *, uint32_t> FuncFlags;
 };
 } // namespace llvm
 #endif // LLVM_CODEGEN_CJMETADATA_H
