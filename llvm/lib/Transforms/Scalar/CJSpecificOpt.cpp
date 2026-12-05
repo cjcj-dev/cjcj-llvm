@@ -138,14 +138,14 @@ static bool deadAllocaElimination(Function &F) {
   return Changed;
 }
 
-static void lowerCJMemset(Function &F, CallInst *CI) {
+static void lowerCJMemset(CallInst *CI) {
   FunctionType *FT = CI->getFunctionType();
   Type *ParamTypes[] = {
       FT->getParamType(0), // dst
       FT->getParamType(2)  // len
   };
   Function *NewFn =
-      Intrinsic::getDeclaration(F.getParent(), Intrinsic::memset, ParamTypes);
+      Intrinsic::getDeclaration(CI->getModule(), Intrinsic::memset, ParamTypes);
   CI->setCalledFunction(NewFn);
 }
 
@@ -254,12 +254,16 @@ static void replaceAddrpaceCastUsed(AddrSpaceCastInst *ACI, IntrinsicInst *II) {
 static bool replaceInvalidAddrpaceCast(Function &F) {
   bool Changed = false;
   SmallVector<Instruction *, 8> WorkList;
+  // The optimization pipeline has consumed TBAA. Clear it before rewriting
+  // memory operands and inserting GC statepoints.
   for (auto &I : instructions(F)) {
     if (I.getMetadata(LLVMContext::MD_tbaa)) {
       I.setMetadata(LLVMContext::MD_tbaa, nullptr);
+      Changed = true;
     }
     if (I.getMetadata(LLVMContext::MD_tbaa_struct)) {
       I.setMetadata(LLVMContext::MD_tbaa_struct, nullptr);
+      Changed = true;
     }
     auto *ACI = dyn_cast<AddrSpaceCastInst>(&I);
     if (!ACI) {
@@ -365,10 +369,7 @@ static bool insertResetFPState(Function &F, unsigned OptLevel) {
   return Changed;
 }
 
-// Code generation only needs the mandatory cj.memset legalization. Keep its
-// dispatch and rewrite shared with the optimizer, without running the optional
-// Cangjie optimizations (or rewriting pow) on llc input.
-static bool lowerCJIntrinsics(Function &F, bool MemsetOnly) {
+static bool lowerCJIntrinsics(Function &F) {
   bool Changed = false;
   for (auto I = inst_begin(F); I != inst_end(F);) {
     IntrinsicInst *CI = dyn_cast<IntrinsicInst>(&*I++);
@@ -379,15 +380,13 @@ static bool lowerCJIntrinsics(Function &F, bool MemsetOnly) {
     default:
       break;
     case Intrinsic::cj_memset:
-      lowerCJMemset(F, CI);
+      lowerCJMemset(CI);
       Changed = true;
       break;
     case Intrinsic::pow:
     case Intrinsic::powi:
-      if (!MemsetOnly) {
-        lowerCJPow(F, CI);
-        Changed = true;
-      }
+      lowerCJPow(F, CI);
+      Changed = true;
       break;
     }
   }
@@ -604,7 +603,7 @@ static bool runOnFunction(Function &F, unsigned OptLevel) {
   if (F.isDeclaration() || F.empty() || !F.hasCangjieGC() || F.hasOptNone())
     return false;
 
-  bool Changed = lowerCJIntrinsics(F, false);
+  bool Changed = lowerCJIntrinsics(F);
   if (CangjieJIT)
     return Changed;
 
@@ -841,17 +840,31 @@ PreservedAnalyses CJSpecificOpt::run(Module &M, ModuleAnalysisManager &) const {
 }
 
 namespace {
-class CJMemsetLoweringLegacyPass : public FunctionPass {
+class CJMemsetLoweringLegacyPass : public ModulePass {
 public:
   static char ID;
 
-  CJMemsetLoweringLegacyPass() : FunctionPass(ID) {
+  CJMemsetLoweringLegacyPass() : ModulePass(ID) {
     initializeCJMemsetLoweringLegacyPassPass(*PassRegistry::getPassRegistry());
   }
 
-  bool runOnFunction(Function &F) override {
-    // Unlike an optimization, legalization is required even with optnone.
-    return lowerCJIntrinsics(F, true);
+  bool runOnModule(Module &M) override {
+    // cj.memset is overloaded on its destination pointer. Visit the users
+    // of its declarations so already-lowered modules incur no IR body scan.
+    // Legalization is also required for direct llc input with optnone.
+    bool Changed = false;
+    for (Function &F : M) {
+      if (F.getIntrinsicID() != Intrinsic::cj_memset)
+        continue;
+      for (Use &U : make_early_inc_range(F.uses())) {
+        auto *CI = dyn_cast<IntrinsicInst>(U.getUser());
+        if (!CI || !CI->isCallee(&U))
+          continue;
+        lowerCJMemset(CI);
+        Changed = true;
+      }
+    }
+    return Changed;
   }
 };
 
@@ -882,7 +895,7 @@ INITIALIZE_PASS(CangjieSpecificOptLegacyPass, "cj-specific-opt",
 
 char CJMemsetLoweringLegacyPass::ID = 0;
 
-FunctionPass *llvm::createCJMemsetLoweringLegacyPass() {
+ModulePass *llvm::createCJMemsetLoweringLegacyPass() {
   return new CJMemsetLoweringLegacyPass();
 }
 

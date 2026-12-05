@@ -44,5 +44,14 @@ define void @unmanaged_init(i8* %dst) {
   ret void
 }
 
+; CHECK-LABEL: define void @typed_destination(
+; CHECK: call void @llvm.memset.p0i32.i64(i32* %dst, i8 %byte, i64 4, i1 true)
+; CHECK: ret void
+define void @typed_destination(i32* %dst, i8 %byte) {
+  call void @llvm.cj.memset.p0i32(i32* %dst, i8 %byte, i64 4, i1 true)
+  ret void
+}
+
 declare void @llvm.cj.memset(i8*, i8, i64, i1)
+declare void @llvm.cj.memset.p0i32(i32*, i8, i64, i1)
 declare double @llvm.pow.f64(double, double)
