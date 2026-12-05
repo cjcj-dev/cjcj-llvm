@@ -35,9 +35,10 @@ FunctionPass *createWebAssemblyCJLowerLandingPads();
 FunctionPass *createWebAssemblyCJLowerForeignInvokes();
 namespace WebAssembly {
 /// Cangjie wasm EH (default -wasm-enable-eh, +exception-handling and the
-/// landingpad lowering) is only for wasm32 WASI, the triple CJWasmRoots uses.
-inline bool isCJWasiEHTriple(const Triple &TT) {
-  return TT.getArch() == Triple::wasm32 && TT.isOSWASI();
+/// landingpad lowering) is for wasm32 WASI and wasm32 unknown-OS triples.
+inline bool isCJWasmEHTriple(const Triple &TT) {
+  return TT.getArch() == Triple::wasm32 &&
+         (TT.isOSWASI() || TT.getOS() == Triple::UnknownOS);
 }
 } // namespace WebAssembly
 

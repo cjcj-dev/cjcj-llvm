@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 ///
 /// \file
-/// Cangjie wasm32-wasi exception handling (M1). Cangjie emits Itanium-style
+/// Cangjie wasm32 exception handling. Cangjie emits Itanium-style
 /// invoke/landingpad/resume IR with a `token` landingpad and fetches the
 /// in-flight exception through CJ_MCC_GetExceptionWrapper /
 /// CJ_MCC_PostThrowException. The wasm EH backend only understands funclet
@@ -128,10 +128,8 @@ bool WebAssemblyCJLowerLandingPads::runOnFunction(Function &F) {
 }
 
 namespace {
-/// Wasm EH is on for the whole module on wasm32-wasi, but only Cangjie pads are
-/// turned into funclets. A non-Cangjie invoke becomes a plain call, which is
-/// what LowerInvoke did for every function before wasm EH, so its landingpad is
-/// unreachable and never reaches WasmEHPrepare as a catch_all pad.
+/// Lower foreign Itanium-style invokes to calls as in the non-EH pipeline.
+/// Invokes with native wasm EH funclets already have the required form.
 class WebAssemblyCJLowerForeignInvokes final : public FunctionPass {
 public:
   static char ID;
@@ -145,7 +143,8 @@ public:
     SmallVector<InvokeInst *, 8> Invokes;
     for (BasicBlock &BB : F)
       if (auto *II = dyn_cast<InvokeInst>(BB.getTerminator()))
-        Invokes.push_back(II);
+        if (II->getUnwindDest()->isLandingPad())
+          Invokes.push_back(II);
     for (InvokeInst *II : Invokes)
       changeToCall(II);
     return !Invokes.empty();

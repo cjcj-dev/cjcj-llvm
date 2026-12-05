@@ -90,24 +90,26 @@ GlobalVariable *getNewKlass(CallBase *I) {
   return nullptr;
 }
 
-// Only the Wasm runtime uses the compact object header: the payload follows
-// the 4-byte TypeInfo pointer directly (CJW_OBJECT_HEADER_SIZE), and an array
-// payload starts with the 64-bit length. Every native runtime, including
-// ARM32 (sizeof(TypeInfo *) + 4), keeps the 8-byte header and the 16-byte
-// array header.
 static bool isWasmModule(const Module &M) {
   return Triple(M.getTargetTriple()).isWasm();
 }
 
+static bool isWasm32Module(const Module &M) {
+  return Triple(M.getTargetTriple()).getArch() == Triple::wasm32;
+}
+
 static uint32_t getObjectHeadSize(const Module &M) {
-  if (!isWasmModule(M))
-    return ObjectHeadSize;
-  return M.getDataLayout().getPointerSize(0);
+  // On wasm32 the four-byte TypeInfo pointer is followed by a header word.
+  if (isWasm32Module(M))
+    return 8;
+  if (isWasmModule(M))
+    return M.getDataLayout().getPointerSize(0);
+  return ObjectHeadSize;
 }
 
 // The stack object itself is at least 8-byte aligned, so the payload (and the
 // array length) right after the header is only guaranteed to be aligned to the
-// header size: 4 on wasm32, 8 elsewhere.
+// header size.
 static Align getPayloadAlign(const Module &M) {
   return commonAlignment(Align(alignEight), getObjectHeadSize(M));
 }
@@ -500,14 +502,17 @@ private:
   // 8-byte object granule. Native targets keep the natural {TypeInfo*, Layout}
   // struct; getAllocaType keeps an object on the heap when that struct puts
   // the payload before the 8-byte native header end or is smaller than
-  // AllocaSize (ARM32 layouts without 8-byte aligned members). With the
-  // compact Wasm header the natural struct would move the payload to offset 8,
-  // so use a packed struct padded to the granule instead.
+  // AllocaSize (ARM32 layouts without 8-byte aligned members). On Wasm,
+  // pack and tail-pad layouts that would otherwise violate the heap layout.
   Type *getObjAllocaType(Type *LayoutType) {
     LLVMContext &C = M->getContext();
     const DataLayout &DL = M->getDataLayout();
     auto *KlassType = StructType::getTypeByName(C, "TypeInfo");
-    SmallVector<Type *, 3> Elems{KlassType->getPointerTo(), LayoutType};
+    SmallVector<Type *, 3> Elems{KlassType->getPointerTo()};
+    if (isWasm32Module(*M))
+      Elems.push_back(Type::getInt32Ty(C));
+    unsigned LayoutIndex = Elems.size();
+    Elems.push_back(LayoutType);
     StructType *Natural = StructType::get(C, Elems);
     if (!isWasmModule(*M)) {
       return Natural;
@@ -516,7 +521,8 @@ private:
     const uint64_t Size =
         alignTo(Head + DL.getTypeAllocSize(LayoutType).getFixedSize(), 8);
     const StructLayout *SL = DL.getStructLayout(Natural);
-    if (SL->getElementOffset(1) == Head && SL->getSizeInBytes() == Size) {
+    if (SL->getElementOffset(LayoutIndex) == Head &&
+        SL->getSizeInBytes() == Size) {
       return Natural;
     }
     const uint64_t Unpadded =
@@ -539,7 +545,7 @@ private:
     if (IsArray) {
       SmallVector<Value *, 2> GEPIndices;
       GEPIndices.push_back(IRB.getInt32(0));
-      GEPIndices.push_back(IRB.getInt32(1));
+      GEPIndices.push_back(IRB.getInt32(isWasm32Module(*M) ? 2 : 1));
       auto SizeP = IRB.CreateInBoundsGEP(
           NewInst->getType()->getNonOpaquePointerElementType(), NewInst,
           GEPIndices);
@@ -550,7 +556,7 @@ private:
       auto SizeP64 = IRB.CreateInBoundsGEP(
           SizeP->getType()->getNonOpaquePointerElementType(), SizeP,
           GEPSizeIndices);
-      // The length follows the TypeInfo pointer: +4 on wasm32 (align 4).
+      // The length follows the 8-byte wasm32 object header.
       IRB.CreateAlignedStore(I->getOperand(1), SizeP64,
                              getPayloadAlign(*M)); // store array size
       MemSetSize = AllocaSize - getArrayHeadSize(*M);
@@ -560,6 +566,10 @@ private:
     Type *PI8Ty = Type::getInt8PtrTy(I->getContext());
     Value *PI = IRB.CreateBitCast(NewInst, PI8Ty->getPointerTo(0));
     IRB.CreateStore(I->getOperand(0), PI);
+    if (isWasm32Module(*M))
+      IRB.CreateStore(IRB.getInt32(0),
+                      IRB.CreateStructGEP(NewInst->getAllocatedType(), NewInst,
+                                          1));
     if (MemSetSize == 0) {
       return;
     }

@@ -41,7 +41,7 @@ public:
 
 private:
   void enqueue(Symbol *sym);
-  void enqueueInitFunctions(const ObjFile *sym);
+  void enqueueFileRoots(const ObjFile *obj);
   void mark();
   bool isCallCtorsLive();
 
@@ -57,25 +57,33 @@ void MarkLive::enqueue(Symbol *sym) {
   LLVM_DEBUG(dbgs() << "markLive: " << sym->getName() << "\n");
 
   InputFile *file = sym->getFile();
-  bool needInitFunctions = file && !file->isLive() && sym->isDefined();
+  bool newLiveFile = file && !file->isLive() && sym->isDefined();
 
   sym->markLive();
 
-  // Mark ctor functions in the object that defines this symbol live.
-  // The ctor functions are all referenced by the synthetic callCtors
-  // function. However, this function does not contain relocations so we
-  // have to manually mark the ctors as live.
-  if (needInitFunctions)
-    enqueueInitFunctions(cast<ObjFile>(file));
+  if (newLiveFile)
+    enqueueFileRoots(cast<ObjFile>(file));
 
   if (InputChunk *chunk = sym->getChunk())
     queue.push_back(chunk);
 }
 
-// The ctor functions are all referenced by the synthetic callCtors
-// function.  However, this function does not contain relocations so we
-// have to manually mark the ctors as live.
-void MarkLive::enqueueInitFunctions(const ObjFile *obj) {
+void MarkLive::enqueueFileRoots(const ObjFile *obj) {
+  // The runtime scans these segments through linker-generated boundaries.
+  // Follow their relocations just as we would for a referenced data symbol.
+  for (InputChunk *seg : obj->segments) {
+    if (seg->discarded || !seg->name.startswith("cjmetadata_"))
+      continue;
+    if (auto *merged = dyn_cast<MergeInputChunk>(seg))
+      for (SectionPiece &piece : merged->pieces)
+        piece.live = true;
+    if (!seg->live) {
+      seg->live = true;
+      queue.push_back(seg);
+    }
+  }
+
+  // The synthetic callCtors function has no relocations to its callees.
   const WasmLinkingData &l = obj->getWasmObj()->linkingData();
   for (const WasmInitFunc &f : l.InitFunctions) {
     auto *initSym = obj->getFunctionSymbol(f.Symbol);
@@ -97,10 +105,10 @@ void MarkLive::run() {
   if (WasmSym::callDtors)
     enqueue(WasmSym::callDtors);
 
-  // Enqueue constructors in objects explicitly live from the command-line.
+  // Enqueue roots in objects explicitly live from the command line.
   for (const ObjFile *obj : symtab->objectFiles)
     if (obj->isLive())
-      enqueueInitFunctions(obj);
+      enqueueFileRoots(obj);
 
   mark();
 

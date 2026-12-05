@@ -1,30 +1,28 @@
 ; RUN: opt < %s '-passes=cj-pea' -S | FileCheck %s
-; RUN: opt < %s '-passes=cj-pea' -S | FileCheck %s --check-prefix=ALIGN
+; RUN: opt < %s '-passes=cj-pea' -S | FileCheck %s --check-prefix=ALIGN --implicit-check-not="store i8 addrspace(1)* {{.*}}, align 8"
 ; REQUIRES: webassembly-registered-target
-; On wasm32 the TypeInfo pointer is 4 bytes: a stack-allocated object must keep
-; the heap layout (payload at offset 4, array data at offset 12) and span the
-; 8-byte object granule, so the alloca type is packed and tail-padded.
+; On wasm32 the object header is 8 bytes and the array header is 16 bytes.
 
 target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
 target triple = "wasm32-unknown-wasi"
 
 ; CHECK-LABEL: @foo(
-; CHECK: %0 = alloca <{ %TypeInfo*, { %ArrayBase, [33 x i64] }, [4 x i8] }>, align 8
-; CHECK: %1 = alloca <{ %TypeInfo*, { %ArrayBase, [50 x i64] }, [4 x i8] }>, align 8
-; CHECK: %3 = alloca <{ %TypeInfo*, %ObjLayout._ZN7default8CrcCheck, [4 x i8] }>, align 8
-; CHECK: [[OBJ:%[0-9]+]] = getelementptr inbounds i8, i8* %{{[0-9]+}}, i32 4
-; CHECK-NEXT: call void @llvm.cj.memset.p0i8(i8* [[OBJ]], i8 0, i64 100, i1 false)
-; CHECK: getelementptr inbounds <{ %TypeInfo*, { %ArrayBase, [50 x i64] }, [4 x i8] }>, {{.*}}* %1, i32 0, i32 1
-; The length lives at +4 of the 8-byte aligned slot: only align 4 is guaranteed.
+; CHECK: %0 = alloca { %TypeInfo*, i32, { %ArrayBase, [33 x i64] } }, align 8
+; CHECK: %1 = alloca { %TypeInfo*, i32, { %ArrayBase, [50 x i64] } }, align 8
+; CHECK: %3 = alloca { %TypeInfo*, i32, %ObjLayout._ZN7default8CrcCheck }, align 8
+; CHECK: [[WORD:%.*]] = getelementptr inbounds { %TypeInfo*, i32, %ObjLayout._ZN7default8CrcCheck }, {{.*}}* %3, i32 0, i32 1
+; CHECK-NEXT: store i32 0, i32* [[WORD]]
+; CHECK: [[OBJ:%[0-9]+]] = getelementptr inbounds i8, i8* %{{[0-9]+}}, i32 8
+; CHECK-NEXT: call void @llvm.cj.memset.p0i8(i8* [[OBJ]], i8 0, i64 96, i1 false)
+; CHECK: getelementptr inbounds { %TypeInfo*, i32, { %ArrayBase, [50 x i64] } }, {{.*}}* %1, i32 0, i32 2
+; The length lives at +8 and is 8-byte aligned.
 ; CHECK-NEXT: [[LEN:%[0-9]+]] = getelementptr inbounds { %ArrayBase, [50 x i64] }, { %ArrayBase, [50 x i64] }* %{{[0-9]+}}, i32 0, i32 0, i32 0
-; CHECK-NEXT: store i64 50, i64* [[LEN]], align 4
-; CHECK: [[DATA:%[0-9]+]] = getelementptr inbounds i8, i8* %{{[0-9]+}}, i32 12
+; CHECK-NEXT: store i64 50, i64* [[LEN]], align 8
+; CHECK: [[DATA:%[0-9]+]] = getelementptr inbounds i8, i8* %{{[0-9]+}}, i32 16
 ; CHECK-NEXT: call void @llvm.memset.p0i8.i64(i8* [[DATA]], i8 0, i64 400, i1 false)
 
-; No access PEA creates inside a wasm32 stack object may claim 8-byte alignment:
-; neither the array lengths (+4) nor the rewritten reference field stores.
-; ALIGN-NOT: store i64 {{[0-9]+}}, i64* %{{[0-9]+}}, align 8
-; ALIGN-NOT: store i8 addrspace(1)* {{.*}}, align 8
+; Reference fields are still only pointer-aligned on wasm32.
+; ALIGN: store i8 addrspace(1)* {{.*}}, align 4
 
 %BitMap = type { i32, [0 x i8] }
 %_ZN7default8CrcCheck.ti.reflectType = type { i32, i32, i32, i32, i32, i8* }

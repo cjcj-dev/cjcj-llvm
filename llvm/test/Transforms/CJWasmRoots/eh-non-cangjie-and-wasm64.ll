@@ -1,7 +1,4 @@
-; Cangjie wasm EH must only touch Cangjie functions on wasm32-wasi. A foreign
-; C++ landingpad (__gxx_personality_v0, {i8*, i32}) keeps its selector, and no
-; triple other than wasm32-wasi gets default wasm EH: no catch_all, no
-; CJ_MCC_WasmRethrow on any of the five triples.
+; The Cangjie lowering leaves foreign C++ landingpads and selectors alone.
 ; RUN: llc -mtriple=wasm64-unknown-wasi -O2 %s -o - | FileCheck %s --check-prefix=NOCJ
 ; RUN: llc -mtriple=wasm32-unknown-wasi -O2 %s -o - | FileCheck %s --check-prefix=NOCJ
 ; RUN: llc -mtriple=wasm32-unknown-wasi -O0 %s -o - | FileCheck %s --check-prefix=NOCJ

@@ -106,6 +106,13 @@ static Reloc::Model getEffectiveRelocModel(Optional<Reloc::Model> RM,
   return *RM;
 }
 
+static bool useDefaultCangjieEH(const Triple &TT) {
+  return WebAssembly::isCJWasmEHTriple(TT) &&
+         WebAssembly::WasmEnableEH.getNumOccurrences() == 0 &&
+         !WebAssembly::WasmEnableEmEH && !WebAssembly::WasmEnableEmSjLj &&
+         !WebAssembly::WasmEnableSjLj;
+}
+
 /// Create an WebAssembly architecture model.
 ///
 WebAssemblyTargetMachine::WebAssemblyTargetMachine(
@@ -132,17 +139,11 @@ WebAssemblyTargetMachine::WebAssemblyTargetMachine(
   // 'unreachable' instructions which is meant for that case.
   this->Options.TrapUnreachable = true;
 
-  // Cangjie wasm32-wasi (M1): Cangjie exceptions use the wasm exception
-  // handling proposal, i.e. the defaults are -wasm-enable-eh
-  // -exception-model=wasm -mattr=+exception-handling. An explicit
-  // -wasm-enable-eh=<v> or an Emscripten EH/SjLj mode keeps its meaning.
-  if (WebAssembly::isCJWasiEHTriple(TT) &&
-      WebAssembly::WasmEnableEH.getNumOccurrences() == 0 &&
-      !WebAssembly::WasmEnableEmEH && !WebAssembly::WasmEnableEmSjLj &&
-      !WebAssembly::WasmEnableSjLj) {
-    WebAssembly::WasmEnableEH = true;
+  // Set the default on this target machine. A single process can compile
+  // modules for several triples with the same command-line options.
+  if (useDefaultCangjieEH(TT) &&
+      Options.ExceptionModel == ExceptionHandling::None)
     this->Options.ExceptionModel = ExceptionHandling::Wasm;
-  }
 
   // WebAssembly treats each function as an independent unit. Force
   // -ffunction-sections, effectively, so that we can emit them independently.
@@ -183,8 +184,12 @@ WebAssemblyTargetMachine::getSubtargetImpl(const Function &F) const {
       CPUAttr.isValid() ? CPUAttr.getValueAsString().str() : TargetCPU;
   std::string FS =
       FSAttr.isValid() ? FSAttr.getValueAsString().str() : TargetFS;
-  if (WebAssembly::WasmEnableEH &&
-      WebAssembly::isCJWasiEHTriple(getTargetTriple()) &&
+  // Keep the WASI default. On the freestanding target only Cangjie code
+  // contributes the implicit feature when module features are coalesced.
+  const Triple &TT = getTargetTriple();
+  if (WebAssembly::isCJWasmEHTriple(TT) &&
+      (TT.isOSWASI() || (F.hasGC() && F.getGC() == "cangjie")) &&
+      (WebAssembly::WasmEnableEH || useDefaultCangjieEH(TT)) &&
       FS.find("exception-handling") == std::string::npos)
     FS += FS.empty() ? "+exception-handling" : ",+exception-handling";
 
@@ -373,7 +378,7 @@ using WebAssembly::WasmEnableEmEH;
 using WebAssembly::WasmEnableEmSjLj;
 using WebAssembly::WasmEnableSjLj;
 
-static void basicCheckForEHAndSjLj(TargetMachine *TM) {
+static void basicCheckForEHAndSjLj(TargetMachine *TM, bool EnableEH) {
   // Before checking, we make sure TargetOptions.ExceptionModel is the same as
   // MCAsmInfo.ExceptionsType. Normally these have to be the same, because clang
   // stores the exception model info in LangOptions, which is later transferred
@@ -392,20 +397,20 @@ static void basicCheckForEHAndSjLj(TargetMachine *TM) {
   if (WasmEnableEmEH && TM->Options.ExceptionModel == ExceptionHandling::Wasm)
     report_fatal_error("-exception-model=wasm not allowed with "
                        "-enable-emscripten-cxx-exceptions");
-  if (WasmEnableEH && TM->Options.ExceptionModel != ExceptionHandling::Wasm)
+  if (EnableEH && TM->Options.ExceptionModel != ExceptionHandling::Wasm)
     report_fatal_error(
         "-wasm-enable-eh only allowed with -exception-model=wasm");
   if (WasmEnableSjLj && TM->Options.ExceptionModel != ExceptionHandling::Wasm)
     report_fatal_error(
         "-wasm-enable-sjlj only allowed with -exception-model=wasm");
-  if ((!WasmEnableEH && !WasmEnableSjLj) &&
+  if ((!EnableEH && !WasmEnableSjLj) &&
       TM->Options.ExceptionModel == ExceptionHandling::Wasm)
     report_fatal_error(
         "-exception-model=wasm only allowed with at least one of "
         "-wasm-enable-eh or -wasm-enable-sjj");
 
   // You can't enable two modes of EH at the same time
-  if (WasmEnableEmEH && WasmEnableEH)
+  if (WasmEnableEmEH && EnableEH)
     report_fatal_error(
         "-enable-emscripten-cxx-exceptions not allowed with -wasm-enable-eh");
   // You can't enable two modes of SjLj at the same time
@@ -441,7 +446,8 @@ void WebAssemblyPassConfig::addIRPasses() {
   if (getOptLevel() != CodeGenOpt::None)
     addPass(createWebAssemblyOptimizeReturned());
 
-  basicCheckForEHAndSjLj(TM);
+  bool EnableEH = WasmEnableEH || useDefaultCangjieEH(TM->getTargetTriple());
+  basicCheckForEHAndSjLj(TM, EnableEH);
 
   // If exception handling is not enabled and setjmp/longjmp handling is
   // enabled, we lower invokes into calls and delete unreachable landingpad
@@ -449,16 +455,16 @@ void WebAssemblyPassConfig::addIRPasses() {
   // TargetPassConfig::addPassesToHandleExceptions, but that runs after these IR
   // passes and Emscripten SjLj handling expects all invokes to be lowered
   // before.
-  // Cangjie wasm32-wasi (M1): turn landingpads into catch_all funclets before
+  // Cangjie wasm32 (M1): turn landingpads into catch_all funclets before
   // WasmEHPrepare, instead of lowering the invokes away.
-  // Only Cangjie functions (gc "cangjie") get funclets; invokes of any other
-  // function are lowered to calls exactly as without wasm EH.
-  if (WasmEnableEH && WebAssembly::isCJWasiEHTriple(TM->getTargetTriple())) {
+  // Only Cangjie landingpads become funclets. Lower foreign landingpad
+  // invokes to calls and preserve existing native wasm funclets.
+  if (EnableEH && WebAssembly::isCJWasmEHTriple(TM->getTargetTriple())) {
     addPass(createWebAssemblyCJLowerLandingPads());
     addPass(createWebAssemblyCJLowerForeignInvokes());
     addPass(createUnreachableBlockEliminationPass());
   }
-  if (!WasmEnableEmEH && !WasmEnableEH) {
+  if (!WasmEnableEmEH && !EnableEH) {
     addPass(createLowerInvokePass());
     // The lower invoke pass may create unreachable code. Remove it in order not
     // to process dead blocks in setjmp/longjmp handling.

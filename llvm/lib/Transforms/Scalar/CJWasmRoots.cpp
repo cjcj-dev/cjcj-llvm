@@ -1,4 +1,4 @@
-//===- CJWasmRoots.cpp - WASI shadow root frames, last Cangjie IR pass ----===//
+//===- CJWasmRoots.cpp - Wasm shadow root frames, last Cangjie IR pass ----===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// wasm32-wasi managed ABI, compiler half (runtime half: CjWasmHeap.h).
+// wasm32 managed ABI, compiler half (runtime half: CjWasmHeap.h).
 //
 // The collector is non-moving, single-threaded and stop-the-world. Wasm code
 // cannot inspect its own value stack, so instead of ZGC's per-PC OopMaps
@@ -647,7 +647,8 @@ static bool restoreRootTopAtLandingPads(Function &F, Constant *RootTop) {
 
 PreservedAnalyses CJWasmRootsPass::run(Module &M, ModuleAnalysisManager &) {
   const Triple T(M.getTargetTriple());
-  if (T.getArch() != Triple::wasm32 || !T.isOSWASI())
+  if (T.getArch() != Triple::wasm32 ||
+      (!T.isOSWASI() && T.getOS() != Triple::UnknownOS))
     return PreservedAnalyses::all();
   Constant *RootTop = nullptr;
   bool Changed = registerExtensionDefs(M);
@@ -655,10 +656,20 @@ PreservedAnalyses CJWasmRootsPass::run(Module &M, ModuleAnalysisManager &) {
     if (F.isDeclaration() || F.hasFnAttribute(DoneAttr))
       continue;
     if (!RootTop)
-      RootTop = M.getOrInsertGlobal("__cj_root_top", Type::getInt8PtrTy(M.getContext()));
-    Changed |= emitFrame(F, RootTop);
-    Changed |= restoreRootTopAtLandingPads(F, RootTop);
+      RootTop = M.getOrInsertGlobal(
+          "__cj_root_top", Type::getInt8PtrTy(M.getContext()));
+    emitFrame(F, RootTop);
+    restoreRootTopAtLandingPads(F, RootTop);
     F.addFnAttr(DoneAttr);
+    Changed = true;
+  }
+  // A linked runtime may already define a typed root top, and its users may
+  // already have frames. The backend strips TLS for single-threaded modules.
+  if (auto *GV = M.getNamedGlobal("__cj_root_top")) {
+    if (GV->getThreadLocalMode() != GlobalValue::LocalExecTLSModel) {
+      GV->setThreadLocalMode(GlobalValue::LocalExecTLSModel);
+      Changed = true;
+    }
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
