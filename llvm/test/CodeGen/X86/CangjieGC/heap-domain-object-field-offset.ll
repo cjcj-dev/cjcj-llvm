@@ -9,10 +9,10 @@
 target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 
 ; CHECK-LABEL: define void @fresh_write(
-; CHECK-NOT: g_cjHeapRangeCount
+; CHECK-NOT: call i1 @__cj_heap_range_scan_slow
 ; CHECK-NOT: cj.storebadmask
 ; CHECK: store atomic i64 %cj.store.colored
-; CHECK-NOT: g_cjHeapRangeCount
+; CHECK-NOT: call i1 @__cj_heap_range_scan_slow
 ; CHECK: ret void
 define void @fresh_write(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
@@ -25,9 +25,9 @@ entry:
 }
 
 ; CHECK-LABEL: define void @fresh_write_after_safepoint(
-; CHECK-NOT: g_cjHeapRangeCount
+; CHECK-NOT: call i1 @__cj_heap_range_scan_slow
 ; CHECK: cj.storebadmask
-; CHECK-NOT: g_cjHeapRangeCount
+; CHECK-NOT: call i1 @__cj_heap_range_scan_slow
 ; CHECK: ret void
 define void @fresh_write_after_safepoint(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
@@ -42,9 +42,9 @@ entry:
 
 ; Relocated copies merged by a phi, and a chained field offset 8 + 16 < 32.
 ; CHECK-LABEL: define i8 addrspace(1)* @relocated_phi_read(
-; CHECK-NOT: g_cjHeapRangeCount
+; CHECK-NOT: call i1 @__cj_heap_range_scan_slow
 ; CHECK: cj.loadbadmask
-; CHECK-NOT: g_cjHeapRangeCount
+; CHECK-NOT: call i1 @__cj_heap_range_scan_slow
 ; CHECK: ret i8 addrspace(1)*
 define i8 addrspace(1)* @relocated_phi_read(i8* %type, i1 %cond) gc "cangjie" {
 entry:

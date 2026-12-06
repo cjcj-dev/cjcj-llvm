@@ -7,7 +7,7 @@
 ; The preloaded value, both path results, and the returned phi stay observable.
 define i8 addrspace(1)* @proven(i8* %type) gc "cangjie" {
 ; CHECK-LABEL: define i8 addrspace(1)* @proven(
-; CHECK-NOT: g_cjHeapRangeCount
+; CHECK-NOT: call i1 @__cj_heap_range_scan_slow
 ; CHECK: [[O:%[^ ]+]] = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %slot
 ; CHECK: [[BITS:%[^ ]+]] = ptrtoint i8 addrspace(1)* [[O]] to i64
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 8

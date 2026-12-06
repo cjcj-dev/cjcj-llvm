@@ -4,7 +4,7 @@
 ; Storage domain must be proved from the final slot, after escape analysis.
 target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; CHECK-LABEL: define i8 addrspace(1)* @probe(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 ; CHECK: cj.loadbadmask
 ; CHECK: ret i8 addrspace(1)*
 define i8 addrspace(1)* @probe(i8* %type, i8 addrspace(1)* %arg, i1 %cond, i64 %index) gc "cangjie" {

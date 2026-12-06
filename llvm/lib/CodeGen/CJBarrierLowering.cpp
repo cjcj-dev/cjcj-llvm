@@ -243,6 +243,90 @@ static unsigned storeStrength(const CallInst *CI) {
 // This relies on the completed startup publication: RegionManager constructs
 // the reservation table before mutators start, with no later production
 // republication. It is not a predicate for concurrent table replacement.
+// Cold miss path shared by every slot-domain site in the module: load the live
+// count, trap unless count <= kCjHeapRangeCap, then scan entries 1..count-1.
+// It is a native helper with no GC strategy: it never allocates, polls or
+// unwinds, so its call is a gc-leaf-function call. PlaceSafepoints and
+// RewriteStatepoints have already run (TargetPassConfig::addISelPasses), the
+// call is not an epoch boundary (isEpochBoundary) and modelGCStateAtCalls
+// skips it. The C calling convention preserves the thread registers (r15 on
+// x86-64, x28 on AArch64), which are callee-saved there.
+constexpr StringRef HeapRangeScanSlowName = "__cj_heap_range_scan_slow";
+
+static Function *getHeapRangeScanSlow(Module *M, const Function &Caller) {
+  LLVMContext &C = M->getContext();
+  Type *I64 = Type::getInt64Ty(C);
+  auto *FTy = FunctionType::get(Type::getInt1Ty(C), {I64}, false);
+  if (Function *F = M->getFunction(HeapRangeScanSlowName))
+    if (F->hasLocalLinkage() && !F->isDeclaration() &&
+        F->getFunctionType() == FTy)
+      return F;
+  Function *F = Function::Create(FTy, GlobalValue::InternalLinkage,
+                                 HeapRangeScanSlowName, M);
+  F->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+  F->addFnAttr(Attribute::NoInline);
+  F->addFnAttr(Attribute::Cold);
+  F->addFnAttr(Attribute::NoUnwind);
+  F->addFnAttr(Attribute::OptimizeForSize);
+  F->addFnAttr("gc-leaf-function");
+  for (StringRef Key : {"target-cpu", "target-features", "frame-pointer"})
+    if (Caller.hasFnAttribute(Key))
+      F->addFnAttr(Caller.getFnAttribute(Key));
+  if (Caller.hasFnAttribute(Attribute::UWTable))
+    F->addFnAttr(Caller.getFnAttribute(Attribute::UWTable));
+
+  ArrayType *ArrTy = ArrayType::get(I64, kCjHeapRangeCap);
+  Constant *Starts = M->getOrInsertGlobal("g_cjHeapRangeStart", ArrTy);
+  Constant *Ends = M->getOrInsertGlobal("g_cjHeapRangeEnd", ArrTy);
+  Argument *Place = F->getArg(0);
+  Place->setName("place");
+  BasicBlock *Entry = BasicBlock::Create(C, "entry", F);
+  BasicBlock *Invalid = BasicBlock::Create(C, "invalid", F);
+  BasicBlock *Check = BasicBlock::Create(C, "check", F);
+  BasicBlock *Loop = BasicBlock::Create(C, "loop", F);
+  BasicBlock *Next = BasicBlock::Create(C, "next", F);
+  BasicBlock *Hit = BasicBlock::Create(C, "hit", F);
+  BasicBlock *Miss = BasicBlock::Create(C, "miss", F);
+  IRBuilder<> B(Entry);
+  Value *Count =
+      B.CreateLoad(I64, M->getOrInsertGlobal("g_cjHeapRangeCount", I64), "n");
+  B.CreateCondBr(B.CreateICmpULE(Count, B.getInt64(kCjHeapRangeCap),
+                                 "count.valid"),
+                 Check, Invalid);
+
+  B.SetInsertPoint(Invalid);
+  B.CreateCall(Intrinsic::getDeclaration(M, Intrinsic::trap));
+  B.CreateUnreachable();
+
+  // Entry 0 has been tested inline; the remaining live entries are 1..count-1.
+  B.SetInsertPoint(Check);
+  B.CreateCondBr(B.CreateICmpUGT(Count, B.getInt64(1)), Loop, Miss);
+
+  B.SetInsertPoint(Loop);
+  PHINode *Index = B.CreatePHI(I64, 2, "index");
+  Index->addIncoming(B.getInt64(1), Check);
+  Value *Start = B.CreateLoad(
+      I64, B.CreateInBoundsGEP(ArrTy, Starts, {B.getInt64(0), Index}, "sp"),
+      "start");
+  Value *End = B.CreateLoad(
+      I64, B.CreateInBoundsGEP(ArrTy, Ends, {B.getInt64(0), Index}, "ep"),
+      "end");
+  B.CreateCondBr(B.CreateAnd(B.CreateICmpUGE(Place, Start),
+                             B.CreateICmpULT(Place, End), "in.range"),
+                 Hit, Next);
+
+  B.SetInsertPoint(Next);
+  Value *NextIndex = B.CreateAdd(Index, B.getInt64(1), "next.index");
+  Index->addIncoming(NextIndex, Next);
+  B.CreateCondBr(B.CreateICmpULT(NextIndex, Count), Loop, Miss);
+
+  B.SetInsertPoint(Hit);
+  B.CreateRet(B.getTrue());
+  B.SetInsertPoint(Miss);
+  B.CreateRet(B.getFalse());
+  return F;
+}
+
 static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *PlaceI,
                                    const Twine &Name) {
   LLVMContext &C = M->getContext();
@@ -257,10 +341,6 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
   Function *F = Entry->getParent();
   BasicBlock *Done = Entry->splitBasicBlock(ResumeAt, Name + ".done");
   BasicBlock *Scan = BasicBlock::Create(C, Name + ".scan", F, Done);
-  BasicBlock *Check = BasicBlock::Create(C, Name + ".check", F, Done);
-  BasicBlock *Loop = BasicBlock::Create(C, Name + ".loop", F, Done);
-  BasicBlock *Next = BasicBlock::Create(C, Name + ".next", F, Done);
-  BasicBlock *Invalid = BasicBlock::Create(C, Name + ".invalid", F, Done);
   Entry->getTerminator()->eraseFromParent();
   Builder.SetInsertPoint(Entry);
   Value *Zero = Builder.getInt64(0);
@@ -276,50 +356,24 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
   Builder.CreateCondBr(FirstHit, Done, Scan,
                        MDBuilder(C).createBranchWeights(2000, 1));
 
+  // A miss on entry 0 calls the one module-local cold scan.
   Builder.SetInsertPoint(Scan);
-  Value *Count = Builder.CreateLoad(
-      I64, M->getOrInsertGlobal("g_cjHeapRangeCount", I64), Name + ".n");
-  Value *Valid = Builder.CreateICmpULE(Count, Builder.getInt64(kCjHeapRangeCap),
-                                      Name + ".count.valid");
-  Builder.CreateCondBr(Valid, Check, Invalid);
-
-  Builder.SetInsertPoint(Invalid);
-  Builder.CreateCall(Intrinsic::getDeclaration(M, Intrinsic::trap));
-  Builder.CreateUnreachable();
-
-  // Entry 0 has been tested; the remaining live entries are 1..count-1.
-  Builder.SetInsertPoint(Check);
-  Builder.CreateCondBr(Builder.CreateICmpUGT(Count, Builder.getInt64(1)), Loop, Done);
-
-  Builder.SetInsertPoint(Loop);
-  PHINode *Index = Builder.CreatePHI(I64, 2, Name + ".index");
-  Index->addIncoming(Builder.getInt64(1), Check);
-  Value *SPtr = Builder.CreateInBoundsGEP(
-      ArrTy, Starts, {Builder.getInt64(0), Index}, Name + ".sp");
-  Value *EPtr = Builder.CreateInBoundsGEP(
-      ArrTy, Ends, {Builder.getInt64(0), Index}, Name + ".ep");
-  Value *Start = Builder.CreateLoad(I64, SPtr, Name + ".start");
-  Value *End = Builder.CreateLoad(I64, EPtr, Name + ".end");
-  Value *Hit = Builder.CreateAnd(Builder.CreateICmpUGE(PlaceI, Start),
-                                  Builder.CreateICmpULT(PlaceI, End), Name + ".hit");
-  Builder.CreateCondBr(Hit, Done, Next);
-
-  Builder.SetInsertPoint(Next);
-  Value *NextIndex = Builder.CreateAdd(Index, Builder.getInt64(1), Name + ".next.index");
-  Index->addIncoming(NextIndex, Next);
-  Builder.CreateCondBr(Builder.CreateICmpULT(NextIndex, Count), Loop, Done);
+  CallInst *Slow = Builder.CreateCall(getHeapRangeScanSlow(M, *F), {PlaceI},
+                                      Name + ".scan.hit");
+  Slow->addFnAttr(Attribute::get(C, "gc-leaf-function"));
+  Slow->addFnAttr(Attribute::Cold);
+  Slow->setDoesNotThrow();
+  Builder.CreateBr(Done);
 
   Builder.SetInsertPoint(ResumeAt);
-  PHINode *In = Builder.CreatePHI(Builder.getInt1Ty(), 4, Name + ".result");
+  PHINode *In = Builder.CreatePHI(Builder.getInt1Ty(), 2, Name + ".result");
   In->addIncoming(Builder.getTrue(), Entry);
-  In->addIncoming(Builder.getFalse(), Check);
-  In->addIncoming(Builder.getTrue(), Loop);
-  In->addIncoming(Builder.getFalse(), Next);
+  In->addIncoming(Slow, Scan);
   return In;
 }
 
-// The slot-domain result is a phi of constants whose only use is the domain
-// branch of its own block. Branch from each decision point straight to the
+// The slot-domain result is a phi of constants and the cold scan's i1 result
+// whose only use is the domain branch of its own block. Branch from each decision point straight to the
 // heap or accessor block, so no boolean is materialized and retested.
 static void threadReservedHeapSlot(Value *InHeap) {
   auto *In = dyn_cast<PHINode>(InHeap);
@@ -339,8 +393,19 @@ static void threadReservedHeapSlot(Value *InHeap) {
       (!PlainBB->empty() && isa<PHINode>(PlainBB->front())))
     return;
   for (unsigned I = In->getNumIncomingValues(); I-- > 0;) {
-    auto *Known = dyn_cast<ConstantInt>(In->getIncomingValue(I));
+    Value *V = In->getIncomingValue(I);
+    auto *Known = dyn_cast<ConstantInt>(V);
     BasicBlock *Pred = In->getIncomingBlock(I);
+    // The cold scan's i1 result reaches Done over an unconditional edge;
+    // branch on it in place instead of merging it into the phi.
+    auto *PredBr = dyn_cast<BranchInst>(Pred->getTerminator());
+    if (!Known && PredBr && PredBr->isUnconditional() &&
+        V->getType()->isIntegerTy(1)) {
+      BranchInst::Create(HeapBB, PlainBB, V, PredBr);
+      PredBr->eraseFromParent();
+      In->removeIncomingValue(I, /*DeletePHIIfEmpty=*/false);
+      continue;
+    }
     if (!Known || Pred->getTerminator()->getNumSuccessors() == 0)
       continue;
     unsigned Edges = 0;

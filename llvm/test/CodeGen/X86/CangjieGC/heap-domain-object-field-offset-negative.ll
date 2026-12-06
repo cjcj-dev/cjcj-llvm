@@ -7,7 +7,7 @@
 target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 
 ; CHECK-LABEL: define i8 addrspace(1)* @object_end(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 ; CHECK: CJ_MCC_ReadRefField
 define i8 addrspace(1)* @object_end(i8* %type) gc "cangjie" {
 entry:
@@ -20,7 +20,7 @@ entry:
 }
 
 ; CHECK-LABEL: define i8 addrspace(1)* @negative_offset(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 define i8 addrspace(1)* @negative_offset(i8* %type) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i32)* @CJ_MCC_NewObject, i32 2, i32 0, i8* %type, i32 32)
@@ -32,7 +32,7 @@ entry:
 }
 
 ; CHECK-LABEL: define i8 addrspace(1)* @variable_offset(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 define i8 addrspace(1)* @variable_offset(i8* %type, i64 %index) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i32)* @CJ_MCC_NewObject, i32 2, i32 0, i8* %type, i32 32)
@@ -44,7 +44,7 @@ entry:
 }
 
 ; CHECK-LABEL: define i8 addrspace(1)* @dynamic_size(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 define i8 addrspace(1)* @dynamic_size(i8* %type, i32 %size) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i32)* @CJ_MCC_NewObject, i32 2, i32 0, i8* %type, i32 %size)
@@ -57,7 +57,7 @@ entry:
 
 ; Arrays have no object size operand here; only inbounds GEPs prove them.
 ; CHECK-LABEL: define i8 addrspace(1)* @array_field(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 define i8 addrspace(1)* @array_field(i8* %type) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64, i64)* @CJ_MCC_NewArray, i32 3, i32 0, i8* %type, i64 8, i64 64)
@@ -71,7 +71,7 @@ entry:
 ; A receiver or other unknown AS1 argument may be a stack object or value
 ; storage (interprocedural escape analysis). It is not proven.
 ; CHECK-LABEL: define i8 addrspace(1)* @receiver_field(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 ; CHECK: CJ_MCC_ReadRefField
 define i8 addrspace(1)* @receiver_field(i8 addrspace(1)* %this) gc "cangjie" {
 entry:
@@ -82,7 +82,7 @@ entry:
 }
 
 ; CHECK-LABEL: define void @stack_field_write(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 define void @stack_field_write(i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %storage = alloca [32 x i8], align 8
@@ -95,7 +95,7 @@ entry:
 }
 
 ; CHECK-LABEL: define i8 addrspace(1)* @mixed_phi(
-; CHECK: load i64, i64* @g_cjHeapRangeCount
+; CHECK: call i1 @__cj_heap_range_scan_slow(
 define i8 addrspace(1)* @mixed_phi(i8* %type, i8 addrspace(1)* %arg, i1 %cond) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i32)* @CJ_MCC_NewObject, i32 2, i32 0, i8* %type, i32 32)
