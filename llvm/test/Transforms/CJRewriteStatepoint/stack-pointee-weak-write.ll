@@ -54,3 +54,70 @@ entry:
   call void @observe(%Holder* %dst)
   ret void
 }
+
+declare i8 addrspace(1)* @CJ_MCC_NewObjectStub(i8*, i32)
+declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1 immarg)
+declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1 immarg)
+
+; A copy of unknown size through a phi that merges a stack object with a heap
+; object has no known range, so it is treated as a possible copy between the
+; whole objects.  findAllocaInsts reports such a phi as a GC pointer, but the
+; stack side must still be collected: the source's pointee %new reaches %dst
+; and stays live while %dst is.
+; CHECK-LABEL: define void @merged_source_unknown_copy(
+; CHECK: join:
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@safepoint{{.*}}[ "struct-live"(%Holder* %dst, %Cell* %new) ]
+define void @merged_source_unknown_copy(i1 %c, i8* %klass, i64 %n) gc "cangjie" {
+entry:
+  %dst = alloca %Holder, align 8
+  %src = alloca %Cell, align 8
+  %new = alloca %Cell, align 8
+  %dst.bytes = bitcast %Holder* %dst to i8*
+  %src.field = getelementptr inbounds %Cell, %Cell* %src, i64 0, i32 0
+  %new.addr = addrspacecast %Cell* %new to i8 addrspace(1)*
+  call void @llvm.memset.p0i8.i64(i8* %dst.bytes, i8 0, i64 16, i1 false)
+  store i8 addrspace(1)* %new.addr, i8 addrspace(1)** %src.field, align 8
+  %src.stack = addrspacecast %Cell* %src to i8 addrspace(1)*
+  br i1 %c, label %heap, label %join
+
+heap:
+  %obj = call i8 addrspace(1)* @CJ_MCC_NewObjectStub(i8* %klass, i32 8)
+  br label %join
+
+join:
+  %src.phi = phi i8 addrspace(1)* [ %src.stack, %entry ], [ %obj, %heap ]
+  call void @llvm.memcpy.p0i8.p1i8.i64(i8* %dst.bytes, i8 addrspace(1)* %src.phi, i64 %n, i1 false)
+  call void @safepoint()
+  call void @observe(%Holder* %dst)
+  ret void
+}
+
+; The same holds when the merged phi is the destination of the copy.
+; CHECK-LABEL: define void @merged_dest_unknown_copy(
+; CHECK: join:
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@safepoint{{.*}}[ "struct-live"(%Holder* %dst, %Cell* %new) ]
+define void @merged_dest_unknown_copy(i1 %c, i8* %klass, i64 %n) gc "cangjie" {
+entry:
+  %dst = alloca %Holder, align 8
+  %src = alloca %Cell, align 8
+  %new = alloca %Cell, align 8
+  %dst.bytes = bitcast %Holder* %dst to i8*
+  %src.bytes = bitcast %Cell* %src to i8*
+  %src.field = getelementptr inbounds %Cell, %Cell* %src, i64 0, i32 0
+  %new.addr = addrspacecast %Cell* %new to i8 addrspace(1)*
+  call void @llvm.memset.p0i8.i64(i8* %dst.bytes, i8 0, i64 16, i1 false)
+  store i8 addrspace(1)* %new.addr, i8 addrspace(1)** %src.field, align 8
+  %dst.stack = addrspacecast %Holder* %dst to i8 addrspace(1)*
+  br i1 %c, label %heap, label %join
+
+heap:
+  %obj = call i8 addrspace(1)* @CJ_MCC_NewObjectStub(i8* %klass, i32 16)
+  br label %join
+
+join:
+  %dst.phi = phi i8 addrspace(1)* [ %dst.stack, %entry ], [ %obj, %heap ]
+  call void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)* %dst.phi, i8* %src.bytes, i64 %n, i1 false)
+  call void @safepoint()
+  call void @observe(%Holder* %dst)
+  ret void
+}

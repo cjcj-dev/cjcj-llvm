@@ -102,45 +102,29 @@ cold:
 declare void @consume_pair(%Pair*)
 declare void @consume_box(%Box*)
 
-; A vector zero fills both slots but defines neither field for liveness.
-; CHECK-LABEL: define void @vector_pair(
-; CHECK: allocas:
-; CHECK: store <2 x i64> zeroinitializer
-; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
-define void @vector_pair(i1 %c) gc "cangjie" {
-allocas:
-  %s = alloca %Pair, align 8
-  %raw = bitcast %Pair* %s to i8*
-  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 16, i1 false)
-  %v = bitcast %Pair* %s to <2 x i64>*
-  store <2 x i64> zeroinitializer, <2 x i64>* %v, align 8
-  br i1 %c, label %cold, label %hot
+; In the cases below the entry writes leave some byte of a GC slot undefined
+; or write it with a non-zero value, so they do not define every GC field and
+; the initializer must stay in the entry block ahead of the entry poll, which
+; still reports the slot.
 
-hot:
-  call void @work()
-  ret void
-
-cold:
-  call void @consume_pair(%Pair* %s)
-  ret void
-}
-
-; One recognized definition cannot justify moving either store.
-; CHECK-LABEL: define void @mixed_pair(
+; Negative: the memset covers only the first slot and the float zero covers
+; just 4 of the 8 bytes of the second slot.
+; CHECK-LABEL: define void @partial_pair(
 ; CHECK: allocas:
 ; CHECK: store i8 addrspace(1)* null
-; CHECK: store double 0.000000e+00
-; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
-define void @mixed_pair(i1 %c) gc "cangjie" {
+; CHECK: store float 0.000000e+00
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint{{.*}}"struct-live"(%Pair* %s)
+; CHECK: hot:
+define void @partial_pair(i1 %c) gc "cangjie" {
 allocas:
   %s = alloca %Pair, align 8
   %raw = bitcast %Pair* %s to i8*
-  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 16, i1 false)
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 8, i1 false)
   %first = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 0
   store i8 addrspace(1)* null, i8 addrspace(1)** %first, align 8
   %second = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 1
-  %d = bitcast i8 addrspace(1)** %second to double*
-  store double 0.0, double* %d, align 8
+  %f = bitcast i8 addrspace(1)** %second to float*
+  store float 0.0, float* %f, align 8
   br i1 %c, label %cold, label %hot
 
 hot:
@@ -152,20 +136,20 @@ cold:
   ret void
 }
 
-; SLP combines the two scalar zeros; the resulting vector is not a field def.
-; CHECK-LABEL: define void @slp_box(
+; Negative: a single i32 zero with nothing to pair with covers only half of
+; the GC slot.
+; CHECK-LABEL: define void @partial_box(
 ; CHECK: allocas:
-; CHECK: store <2 x i32> zeroinitializer
-; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
-define void @slp_box(i1 %c) gc "cangjie" {
+; CHECK: store i32 0
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint{{.*}}"struct-live"(%Box* %s)
+; CHECK: hot:
+define void @partial_box(i1 %c) gc "cangjie" {
 allocas:
   %s = alloca %Box, align 8
   %raw = bitcast %Box* %s to i8*
-  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 8, i1 false)
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 4, i1 false)
   %low = bitcast %Box* %s to i32*
-  %high = getelementptr inbounds i32, i32* %low, i64 1
   store i32 0, i32* %low, align 8
-  store i32 0, i32* %high, align 4
   br i1 %c, label %cold, label %hot
 
 hot:
@@ -174,5 +158,60 @@ hot:
 
 cold:
   call void @consume_box(%Box* %s)
+  ret void
+}
+
+; Negative: the second slot is written with a non-zero double, which is not
+; a zero initializer.
+; CHECK-LABEL: define void @nonzero_pair(
+; CHECK: allocas:
+; CHECK: store i8 addrspace(1)* null
+; CHECK: store double 1.000000e+00
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint{{.*}}"struct-live"(%Pair* %s)
+; CHECK: hot:
+define void @nonzero_pair(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Pair, align 8
+  %raw = bitcast %Pair* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 16, i1 false)
+  %first = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 0
+  store i8 addrspace(1)* null, i8 addrspace(1)** %first, align 8
+  %second = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 1
+  %d = bitcast i8 addrspace(1)** %second to double*
+  store double 1.0, double* %d, align 8
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_pair(%Pair* %s)
+  ret void
+}
+
+; Negative: a padded { i8, i64 } zero store writes only the first byte of the
+; first slot; its padding bytes are undefined.
+; CHECK-LABEL: define void @padded_pair(
+; CHECK: allocas:
+; CHECK: store i8 0
+; CHECK: store i64 0
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint{{.*}}"struct-live"(%Pair* %s)
+; CHECK: hot:
+define void @padded_pair(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Pair, align 8
+  %raw = bitcast %Pair* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 1, i1 false)
+  %agg = bitcast %Pair* %s to { i8, i64 }*
+  store { i8, i64 } zeroinitializer, { i8, i64 }* %agg, align 8
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_pair(%Pair* %s)
   ret void
 }

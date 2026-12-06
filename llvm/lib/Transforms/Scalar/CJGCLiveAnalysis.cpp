@@ -137,9 +137,12 @@ bool findAllocaInsts(Value *V, SetVector<Value *> &BaseSet, bool HasArg) {
       // place, hiding the alloca behind it.
       WorkList.insert(GEP->getPointerOperand());
     } else if (auto *CI = dyn_cast<CastInst>(Ptr)) {
-      // An inttoptr operand is not a pointer and cannot reach an alloca.
+      // An inttoptr operand is not a pointer and cannot reach an alloca, but
+      // an inttoptr to addrspace(1) still produces a GC pointer.
       if (CI->getOperand(0)->getType()->isPointerTy())
         WorkList.insert(CI->getOperand(0));
+      else if (isGCPointerType(CI->getType()))
+        IsGCPtr = true;
     } else if (isa<AllocaInst>(Ptr)) {
       if (memoryContainsGCPtr(Ptr)) {
         BaseSet.insert(Ptr);
@@ -1512,16 +1515,22 @@ void StructLiveAnalysis::copyStackPointees(StackPointeeState &State, Value *Dst,
   auto SrcRange = getGCWriteRange(Src, Size, DL);
   if (!DstRange || !SrcRange) {
     // Keep the existing pointees and record the copy as a possible write to
-    // any GC field of each destination alloca.
+    // any GC field of each destination alloca.  A phi/select may merge a
+    // stack object with a heap pointer; findAllocaInsts then returns false
+    // but still collects the stack side, which must not be dropped.
     auto GetBases = [&](Value *Ptr, SetVector<Value *> &Bases) {
       Value *Base = findMemoryBasePointer(Ptr);
       if (isa<AllocaInst>(Base))
         Bases.insert(Base);
-      else
-        collectStackObjectPointees(Base, Bases);
+      else if (Base->getType()->isPointerTy())
+        (void)findAllocaInsts(Base, Bases);
     };
     SetVector<Value *> SrcBases;
     GetBases(Src, SrcBases);
+    // Pointees stored through a phi/select pointer are keyed by that value.
+    Value *SrcBase = findMemoryBasePointer(Src);
+    if (isa<PHINode>(SrcBase) || isa<SelectInst>(SrcBase))
+      SrcBases.insert(SrcBase);
     SetVector<Value *> Pointees;
     for (const auto &Entry : State)
       if (SrcBases.contains(Entry.first->V))
@@ -1610,6 +1619,7 @@ void StructLiveAnalysis::addConditionalPublishUses(
   default:
     return;
   case Intrinsic::cj_gcwrite_ref:
+  case Intrinsic::cj_gcwrite_static_ref:
     AddForField(getPointerArg(II), getValueArg(II));
     return;
   case Intrinsic::memcpy:
@@ -1724,7 +1734,8 @@ void StructLiveAnalysis::applyStackPointeeTransfer(Instruction *I,
   switch (II->getIntrinsicID()) {
   default:
     return;
-  case Intrinsic::cj_gcwrite_ref: {
+  case Intrinsic::cj_gcwrite_ref:
+  case Intrinsic::cj_gcwrite_static_ref: {
     Value *Ptr = getPointerArg(II);
     FieldInfo *Field = getBarrierFieldInfo(Ptr);
     if (!Field)

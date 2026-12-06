@@ -45,3 +45,111 @@ cold:
   call void @throw_it(%String* %s)
   unreachable
 }
+
+%Pair = type { i8 addrspace(1)*, i8 addrspace(1)* }
+%Box = type { i8 addrspace(1)* }
+
+declare void @consume_pair(%Pair*)
+declare void @consume_box(%Box*)
+
+; Positive: a <2 x i64> zero store fully covers both 8-byte GC slots, so it
+; defines both fields and the entry initializer sinks to the cold path.
+; CHECK-LABEL: define void @vector_pair(
+; CHECK: allocas:
+; CHECK-NOT: store
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
+; CHECK-NOT: "struct-live"
+; CHECK: hot:
+; CHECK-NOT: "struct-live"
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@work
+; CHECK-NOT: "struct-live"
+; CHECK: cold:
+; CHECK-NEXT: store <2 x i64> zeroinitializer
+; CHECK-NEXT: @llvm.cj.gc.statepoint{{.*}}@consume_pair{{.*}}"struct-live"(%Pair* %s)
+define void @vector_pair(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Pair, align 8
+  %raw = bitcast %Pair* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 16, i1 false)
+  %v = bitcast %Pair* %s to <2 x i64>*
+  store <2 x i64> zeroinitializer, <2 x i64>* %v, align 8
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_pair(%Pair* %s)
+  ret void
+}
+
+; Positive: a null pointer store and a full-width double zero store together
+; cover both GC slots, so both stores sink together into the cold path.
+; CHECK-LABEL: define void @mixed_pair(
+; CHECK: allocas:
+; CHECK-NOT: store
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
+; CHECK-NOT: "struct-live"
+; CHECK: hot:
+; CHECK-NOT: "struct-live"
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@work
+; CHECK-NOT: "struct-live"
+; CHECK: cold:
+; CHECK-NEXT: store i8 addrspace(1)* null
+; CHECK-NEXT: store double 0.000000e+00
+; CHECK-NEXT: @llvm.cj.gc.statepoint{{.*}}@consume_pair{{.*}}"struct-live"(%Pair* %s)
+define void @mixed_pair(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Pair, align 8
+  %raw = bitcast %Pair* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 16, i1 false)
+  %first = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 0
+  store i8 addrspace(1)* null, i8 addrspace(1)** %first, align 8
+  %second = getelementptr inbounds %Pair, %Pair* %s, i64 0, i32 1
+  %d = bitcast i8 addrspace(1)** %second to double*
+  store double 0.0, double* %d, align 8
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_pair(%Pair* %s)
+  ret void
+}
+
+; Positive: SLP combines the two i32 zeros into one <2 x i32> zero store that
+; covers the whole GC slot, so it still sinks into the cold path.
+; CHECK-LABEL: define void @slp_box(
+; CHECK: allocas:
+; CHECK-NOT: store
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@CJ_MCC_HandleSafepoint
+; CHECK-NOT: "struct-live"
+; CHECK: hot:
+; CHECK-NOT: "struct-live"
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@work
+; CHECK-NOT: "struct-live"
+; CHECK: cold:
+; CHECK-NEXT: store <2 x i32> zeroinitializer
+; CHECK-NEXT: @llvm.cj.gc.statepoint{{.*}}@consume_box{{.*}}"struct-live"(%Box* %s)
+define void @slp_box(i1 %c) gc "cangjie" {
+allocas:
+  %s = alloca %Box, align 8
+  %raw = bitcast %Box* %s to i8*
+  call void @llvm.cj.memset.p0i8(i8* align 8 %raw, i8 0, i64 8, i1 false)
+  %low = bitcast %Box* %s to i32*
+  %high = getelementptr inbounds i32, i32* %low, i64 1
+  store i32 0, i32* %low, align 8
+  store i32 0, i32* %high, align 4
+  br i1 %c, label %cold, label %hot
+
+hot:
+  call void @work()
+  ret void
+
+cold:
+  call void @consume_box(%Box* %s)
+  ret void
+}
