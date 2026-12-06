@@ -15,6 +15,7 @@
 
 #include "llvm/Transforms/Scalar/CJIRVerifier.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -37,6 +38,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
@@ -386,6 +388,7 @@ public:
     TLI = &FunctionTLI;
     CurrentFunction = &F;
     CurrentGlobal = nullptr;
+    TypeGuardDT.reset();
     visit(F);
     if (Broken && !ReportMode && !PrintedFunctionLocator) {
       errs() << "in function " << F.getName() << '\n';
@@ -596,10 +599,143 @@ public:
     return false;
   }
 
+  uint64_t getObjectHeaderSize() const {
+    // Wasm reserves eight bytes even with a four-byte TypeInfo pointer
+    // (CJW_OBJECT_HEADER_SIZE).
+    return Triple(M.getTargetTriple()).isWasm() ? ObjectHeadSize
+                                                : DL.getPointerSize();
+  }
+
+  bool isObjectTypeInfoLoad(const Value *V, const IntrinsicInst *Allocation) {
+    if (!V || !V->getType()->isPointerTy())
+      return false;
+    auto *Load = dyn_cast<LoadInst>(V->stripPointerCasts());
+    if (!Load || !Load->getType()->isPointerTy() ||
+        Load->getType()->getPointerAddressSpace() != 0)
+      return false;
+    const Value *Ptr = Load->getPointerOperand();
+    APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    return Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true) ==
+               Allocation &&
+           Offset.isZero();
+  }
+
+  GlobalVariable *getTypeGuardTarget(Value *Condition,
+                                     const IntrinsicInst *Allocation) {
+    Value *Target = nullptr;
+    if (auto *Call = dyn_cast<CallBase>(Condition)) {
+      const Function *Callee = Call->getCalledFunction();
+      if (!Callee)
+        return nullptr;
+      if (Call->getIntrinsicID() == Intrinsic::cj_is_subtype ||
+          Callee->getName() == "CJ_MCC_IsSubType") {
+        if (Call->arg_size() == 2 &&
+            isObjectTypeInfoLoad(Call->getArgOperand(0), Allocation))
+          Target = Call->getArgOperand(1);
+      } else if (Call->getIntrinsicID() == Intrinsic::cj_is_tupletype_of ||
+                 Callee->getName() == "CJ_MCC_IsTupleTypeOf") {
+        // Only a null explicit TypeInfo inspects the boxed object header.
+        if (Call->arg_size() == 3 &&
+            Call->getArgOperand(0)->stripPointerCasts() == Allocation &&
+            isa<ConstantPointerNull>(
+                Call->getArgOperand(1)->stripPointerCasts()))
+          Target = Call->getArgOperand(2);
+      }
+    } else if (auto *Cmp = dyn_cast<ICmpInst>(Condition)) {
+      if (Cmp->getPredicate() == ICmpInst::ICMP_EQ) {
+        if (isObjectTypeInfoLoad(Cmp->getOperand(0), Allocation))
+          Target = Cmp->getOperand(1);
+        else if (isObjectTypeInfoLoad(Cmp->getOperand(1), Allocation))
+          Target = Cmp->getOperand(0);
+      }
+    }
+    return Target ? dyn_cast<GlobalVariable>(Target->stripPointerCasts())
+                  : nullptr;
+  }
+
+  using GuardTargets = SmallSetVector<GlobalVariable *, 2>;
+  using GuardCache = DenseMap<std::pair<Value *, unsigned>, GuardTargets>;
+
+  GuardTargets collectTypeGuardTargets(Value *Condition, bool IsTrue,
+                                       const IntrinsicInst *Allocation,
+                                       GuardCache &Cache) {
+    using namespace PatternMatch;
+    // Insert an empty result up front so cyclic PHIs cannot prove themselves.
+    auto Key = std::make_pair(Condition, unsigned(IsTrue));
+    auto Entry = Cache.try_emplace(Key);
+    if (!Entry.second)
+      return Entry.first->second;
+
+    auto Collect = [&](Value *V, bool Polarity) {
+      return collectTypeGuardTargets(V, Polarity, Allocation, Cache);
+    };
+    GuardTargets Targets;
+    Value *LHS;
+    Value *RHS;
+    if (match(Condition, m_Not(m_Value(LHS)))) {
+      Targets = Collect(LHS, !IsTrue);
+    } else if ((IsTrue && match(Condition, m_And(m_Value(LHS), m_Value(RHS)))) ||
+               (!IsTrue && match(Condition, m_Or(m_Value(LHS), m_Value(RHS))))) {
+      Targets = Collect(LHS, IsTrue);
+      GuardTargets Other = Collect(RHS, IsTrue);
+      Targets.insert(Other.begin(), Other.end());
+    } else if (auto *Phi = dyn_cast<PHINode>(Condition)) {
+      if (Phi->getNumIncomingValues()) {
+        Targets = Collect(Phi->getIncomingValue(0), IsTrue);
+        for (unsigned I = 1; I < Phi->getNumIncomingValues() && !Targets.empty();
+             ++I) {
+          GuardTargets Incoming = Collect(Phi->getIncomingValue(I), IsTrue);
+          Targets.remove_if(
+              [&](GlobalVariable *TI) { return !Incoming.contains(TI); });
+        }
+      }
+    } else if (IsTrue) {
+      if (GlobalVariable *TI = getTypeGuardTarget(Condition, Allocation))
+        Targets.insert(TI);
+    }
+    Cache.find(Key)->second = Targets;
+    return Targets;
+  }
+
+  bool anyDominatingTypeGuard(const IntrinsicInst *Allocation,
+                              const Instruction *Context,
+                              function_ref<bool(StructType *)> Matches) {
+    if (!Context || Allocation->getIntrinsicID() != Intrinsic::cj_malloc_object)
+      return false;
+    if (!TypeGuardDT)
+      TypeGuardDT = std::make_unique<DominatorTree>(*CurrentFunction);
+    const BasicBlock *UseBB = Context->getParent();
+    GuardCache Cache;
+    // The successor of any dominating edge is on the dominator chain.
+    for (auto *Node = TypeGuardDT->getNode(UseBB); Node; Node = Node->getIDom()) {
+      const BasicBlock *Succ = Node->getBlock();
+      for (const BasicBlock *Pred : predecessors(Succ)) {
+        auto *Branch = dyn_cast<BranchInst>(Pred->getTerminator());
+        if (!Branch || !Branch->isConditional() ||
+            Branch->getSuccessor(0) == Branch->getSuccessor(1) ||
+            !TypeGuardDT->dominates(BasicBlockEdge(Pred, Succ), UseBB))
+          continue;
+        bool IsTrue = Branch->getSuccessor(0) == Succ;
+        for (GlobalVariable *TI : collectTypeGuardTargets(
+                 Branch->getCondition(), IsTrue, Allocation, Cache)) {
+          const MDNode *Related = TI->getMetadata("RelatedType");
+          if (!Related || Related->getNumOperands() != 1 ||
+              !isa_and_nonnull<MDString>(Related->getOperand(0).get()))
+            continue;
+          if (StructType *Layout = getTypeLayoutType(TI))
+            if (Matches(Layout))
+              return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // Cross-check the payload view and its underlying storage independently.
   // A byte GEP may select a nested record without naming that record, and
   // the pointer-sized GEP over a heap header describes only the stride.
-  bool matchesBarrierLayout(Value *Ptr, StructType *Payload, uint64_t Length) {
+  bool matchesBarrierLayout(Value *Ptr, StructType *Payload, uint64_t Length,
+                            const Instruction *Context) {
     if (!Ptr->getType()->isOpaquePointerTy())
       return true;
     Ptr = stripOuterBitCasts(Ptr);
@@ -625,20 +761,21 @@ public:
     }
     Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
     Type *Storage = nullptr;
+    auto *Allocation = dyn_cast<IntrinsicInst>(Base);
     if (isTrustedDeclarationRoot(Base)) {
       Storage = getAccessType(Base);
-    } else if (auto *Allocation = dyn_cast<IntrinsicInst>(Base)) {
-      if (Allocation->getIntrinsicID() == Intrinsic::cj_malloc_object) {
-        Storage = getCJPointeeType(Allocation);
-        // Wasm objects reserve eight bytes even with a four-byte TypeInfo
-        // pointer (CJW_OBJECT_HEADER_SIZE).
-        Offset -= Triple(Allocation->getModule()->getTargetTriple()).isWasm()
-                      ? ObjectHeadSize
-                      : DL.getPointerSize();
-      }
+    } else if (Allocation &&
+               Allocation->getIntrinsicID() == Intrinsic::cj_malloc_object) {
+      Storage = getCJPointeeType(Allocation);
+      Offset -= getObjectHeaderSize();
     }
-    return !Storage ||
-           matchesStorageRange(Base, Storage, Offset, Payload, Length);
+    if (!Storage || matchesStorageRange(Base, Storage, Offset, Payload, Length))
+      return true;
+    return Allocation && !Offset.isNegative() &&
+           anyDominatingTypeGuard(Allocation, Context, [&](StructType *Layout) {
+             return matchesStorageRange(Allocation, Layout, Offset, Payload,
+                                        Length);
+           });
   }
 
   // Compare GC slots only in the accessed byte range. This also covers
@@ -818,8 +955,8 @@ public:
                  "Struct barrier size disagrees with AggType layout.", &Call);
           Length = Size->getZExtValue();
         }
-        Assert(Length && matchesBarrierLayout(Src, ST, Length) &&
-                   matchesBarrierLayout(Dst, ST, Length),
+        Assert(Length && matchesBarrierLayout(Src, ST, Length, &Call) &&
+                   matchesBarrierLayout(Dst, ST, Length, &Call),
                "Struct barrier AggType disagrees with operand layout.", &Call);
       }
       break;
@@ -855,9 +992,9 @@ public:
              &Call);
       Assert(
           matchesBarrierLayout(Call.getArgOperand(0), ST,
-                               SizeArg->getZExtValue()) &&
+                               SizeArg->getZExtValue(), &Call) &&
               matchesBarrierLayout(Call.getArgOperand(1), ST,
-                                   SizeArg->getZExtValue()),
+                                   SizeArg->getZExtValue(), &Call),
           "llvm.cj.copy.no.ref.struct AggType disagrees with operand layout.",
           &Call);
       break;
@@ -918,6 +1055,8 @@ public:
       Assert(!ConstantSize || ConstantSize->getValue().getActiveBits() <= 64,
              "Memory transfer size exceeds the supported address range.",
              &Call);
+      bool DstGuardedNoReference = false;
+      bool SrcGuardedNoReference = false;
       if (Dst->getType()->isOpaquePointerTy()) {
         Assert(Dst->getType()->getPointerAddressSpace() <= 1 &&
                    Src->getType()->getPointerAddressSpace() <= 1,
@@ -939,7 +1078,7 @@ public:
                  "cj_array_copy_ref or another typed GC barrier.",
                  &Call);
           KnownCarrierRange Range =
-              classifyKnownFieldCarrierRange(Ptr, ConstantSize);
+              classifyKnownFieldCarrierRange(Ptr, ConstantSize, &Call);
           Assert(Range != KnownCarrierRange::ContainsReference,
                  "Bare memcpy/memmove of reference payload must use "
                  "cj_array_copy_ref or another typed GC barrier.",
@@ -948,6 +1087,12 @@ public:
                  "Bare memcpy/memmove has an invalid known allocation "
                  "payload range or size.",
                  &Call);
+          if (Range == KnownCarrierRange::GuardedNoReference) {
+            if (Ptr == Dst)
+              DstGuardedNoReference = true;
+            if (Ptr == Src)
+              SrcGuardedNoReference = true;
+          }
         }
       }
       // Primitive ArrayLayout payloads have no managed-reference slots, so
@@ -991,7 +1136,7 @@ public:
           // The cast's Plain pointee cannot overrule an independently known
           // allocation layout. Keep this check local to this admission family.
           KnownCarrierRange Range = classifyKnownFieldCarrierRange(
-              Src, cast<ConstantInt>(Copy->getLength()));
+              Src, cast<ConstantInt>(Copy->getLength()), &Call);
           if (Range == KnownCarrierRange::ContainsReference) {
             checkFailed("Bare memcpy/memmove of reference payload must use "
                         "cj_array_copy_ref or another typed GC barrier.",
@@ -1094,6 +1239,10 @@ public:
       // must pass one of the stronger TypeInfo-based classifiers above.
       if (SrcPayload == ReferencePayloadKind::Unknown)
         SrcPayload = classifyTypedHeapPayload(Src, SizeArg);
+      if (SrcGuardedNoReference && SrcPayload == ReferencePayloadKind::Unknown)
+        SrcPayload = ReferencePayloadKind::NoReference;
+      if (DstGuardedNoReference && DstPayload == ReferencePayloadKind::Unknown)
+        DstPayload = ReferencePayloadKind::NoReference;
       // The source must always independently prove NoReference.  The
       // destination must additionally be a complete, zero-offset typed
       // non-heap object whose recovered layout contains no managed pointer.
@@ -1432,8 +1581,9 @@ private:
   bool EnableReflection = true;
   bool ReportMode = false;
   VerifierReportWriter *Report = nullptr;
-  const Function *CurrentFunction = nullptr;
+  Function *CurrentFunction = nullptr;
   const GlobalVariable *CurrentGlobal = nullptr;
+  std::unique_ptr<DominatorTree> TypeGuardDT;
   // Trace Check for Errors
   bool Broken = false;
   bool PrintedFunctionLocator = false;
@@ -2673,7 +2823,7 @@ private:
   }
 
   enum class KnownCarrierRange {
-    Unknown, NoReference, ContainsReference, Invalid
+    Unknown, NoReference, GuardedNoReference, ContainsReference, Invalid
   };
 
   // Begin/End are payload-relative and already bounded by Ty's allocsize.
@@ -2731,7 +2881,8 @@ private:
   }
 
   KnownCarrierRange classifyKnownFieldCarrierRange(Value *Root,
-                                                 ConstantInt *CopySize) {
+                                                    ConstantInt *CopySize,
+                                                    const Instruction *Context) {
     unsigned Bits = DL.getIndexTypeSizeInBits(Root->getType());
     APInt Offset(Bits, 0);
     bool Invalid = false;
@@ -2802,7 +2953,7 @@ private:
     if (LayoutSize.isScalable())
       return KnownCarrierRange::Unknown;
     uint64_t PayloadSize = LayoutSize.getFixedSize();
-    uint64_t HeaderSize = DL.getPointerSize(0);
+    uint64_t HeaderSize = getObjectHeaderSize();
     // malloc.object's i32 size is a byte count, consumed unsigned by
     // CJRuntimeLowering. Its high bit alone does not invalidate the layout.
     if (Invalid || Offset.isNegative() || Offset.getActiveBits() > 64 ||
@@ -2813,9 +2964,33 @@ private:
     uint64_t Begin = Offset.getZExtValue() - HeaderSize;
 
     uint64_t Size = CopySize->getZExtValue();
-    if (Begin > PayloadSize || Size > PayloadSize - Begin)
-      return KnownCarrierRange::Invalid;
-    return classifyKnownLayoutRange(Layout, Begin, Begin + Size);
+    KnownCarrierRange Direct =
+        (Begin <= PayloadSize && Size <= PayloadSize - Begin)
+            ? classifyKnownLayoutRange(Layout, Begin, Begin + Size)
+            : KnownCarrierRange::Invalid;
+    if (Direct == KnownCarrierRange::NoReference ||
+        Direct == KnownCarrierRange::Unknown)
+      return Direct;
+    KnownCarrierRange GuardedResult = Direct;
+    anyDominatingTypeGuard(Allocation, Context, [&](StructType *Guarded) {
+      if (!Guarded->isSized())
+        return false;
+      TypeSize GuardedSize = DL.getTypeAllocSize(Guarded);
+      if (GuardedSize.isScalable() || Begin > GuardedSize.getFixedSize() ||
+          Size > GuardedSize.getFixedSize() - Begin)
+        return false;
+      KnownCarrierRange Candidate =
+          classifyKnownLayoutRange(Guarded, Begin, Begin + Size);
+      if (Candidate == KnownCarrierRange::NoReference) {
+        GuardedResult = KnownCarrierRange::GuardedNoReference;
+        return true;
+      }
+      if (GuardedResult == KnownCarrierRange::Invalid ||
+          Candidate == KnownCarrierRange::ContainsReference)
+        GuardedResult = Candidate;
+      return false;
+    });
+    return GuardedResult;
   }
 
   // True only for an AS0 typed region whose declaration root is an alloca,
