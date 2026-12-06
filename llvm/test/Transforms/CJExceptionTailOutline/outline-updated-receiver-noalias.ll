@@ -50,12 +50,12 @@ define void @declaration_only() gc "cangjie" {
   unreachable
 }
 
-; Other allocation return and parameter attributes remain ineligible. A generic
-; relaxation of hasOrdinaryCallABI would move these calls and lose promises.
+; Other non-ABI allocation return and parameter attributes (noundef, nonnull)
+; are only dropped by the helper, which keeps the noalias promise, so these
+; tails are outlined as well.
 ; CHECK-LABEL: define void @allocation_extra_return(
-; CHECK-NEXT: %obj = call noalias noundef i8 addrspace(1)* @CJ_MCC_NewObject
-; CHECK-NEXT: %updated = call i8 addrspace(1)* @ctor
-; CHECK-NEXT: call void @CJ_MCC_ThrowException(i8 addrspace(1)* %updated)
+; CHECK-NEXT: call void @"__cj$exception_tail_helper0_ref_alloc_noalias"(
+; CHECK-NEXT: unreachable
 define void @allocation_extra_return() gc "cangjie" {
   %obj = call noalias noundef i8 addrspace(1)* @CJ_MCC_NewObject(i8* bitcast (%TypeInfo* @allocation to i8*), i32 73)
   %updated = call i8 addrspace(1)* @ctor(i8 addrspace(1)* %obj, %TypeInfo* @constructor)
@@ -63,9 +63,8 @@ define void @allocation_extra_return() gc "cangjie" {
   unreachable
 }
 ; CHECK-LABEL: define void @allocation_parameter(
-; CHECK-NEXT: %obj = call noalias i8 addrspace(1)* @CJ_MCC_NewObject(i8* nonnull
-; CHECK-NEXT: %updated = call i8 addrspace(1)* @ctor
-; CHECK-NEXT: call void @CJ_MCC_ThrowException(i8 addrspace(1)* %updated)
+; CHECK-NEXT: call void @"__cj$exception_tail_helper0_ref_alloc_noalias"(
+; CHECK-NEXT: unreachable
 define void @allocation_parameter() gc "cangjie" {
   %obj = call noalias i8 addrspace(1)* @CJ_MCC_NewObject(i8* nonnull bitcast (%TypeInfo* @allocation to i8*), i32 73)
   %updated = call i8 addrspace(1)* @ctor(i8 addrspace(1)* %obj, %TypeInfo* @constructor)

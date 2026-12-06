@@ -124,10 +124,10 @@ define void @calling_convention() gc "cangjie" {
   unreachable
 }
 
+; A non-ABI return attribute such as noundef only describes the original call;
+; dropping it in the shared helper is sound, so the tail is outlined.
 ; CHECK-LABEL: define void @return_attribute(
-; CHECK: %obj = call i8 addrspace(1)* @CJ_MCC_NewObject(i8* bitcast (%TypeInfo* @allocation to i8*), i32 73)
-; CHECK-NEXT: %updated = call noundef i8 addrspace(1)* @attr_ctor(i8 addrspace(1)* %obj, %TypeInfo* @constructor)
-; CHECK-NEXT: call void @CJ_MCC_ThrowException(i8 addrspace(1)* %updated)
+; CHECK-NEXT: call void @"__cj$exception_tail_helper0_ref"(i8* bitcast (%TypeInfo* @allocation to i8*), i32 73, i8 addrspace(1)* (i8 addrspace(1)*, %TypeInfo*)* @attr_ctor, %TypeInfo* @constructor)
 ; CHECK-NEXT: unreachable
 define void @return_attribute() gc "cangjie" {
   %obj = call i8 addrspace(1)* @CJ_MCC_NewObject(i8* bitcast (%TypeInfo* @allocation to i8*), i32 73)

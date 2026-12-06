@@ -79,6 +79,9 @@ const static StringRef ExceptionCtorStringMangleStr =
     "__cj$exception_tail_helper_string";
 const static StringRef ExceptionFactoryMangleStr =
     "__cj$exception_tail_helper_factory";
+const static StringRef ExceptionCtorArgsMangleStr =
+    "__cj$exception_tail_helper_args";
+const static StringRef ExceptionTailHelperPrefix = "__cj$exception_tail_helper";
 
 /// Rewrites the cold throw tails of one module to shared helpers.
 class CJExceptionTailOutliner {
@@ -88,9 +91,7 @@ public:
   bool extractExceptionTails(Function &F) {
     StringRef Name = F.getName();
     if (F.isDeclaration() || F.hasOptNone() || !F.hasCangjieGC() ||
-        Name.startswith(ExceptionCtor0MangleStr) ||
-        Name.startswith(ExceptionCtorStringMangleStr) ||
-        Name.startswith(ExceptionFactoryMangleStr))
+        Name.startswith(ExceptionTailHelperPrefix))
       return false;
 
     SmallVector<CallInst *, 8> ThrowCalls;
@@ -118,6 +119,7 @@ private:
   // example, can carry readonly and nocapture, which only describe the
   // original call. Keep rejecting attributes that affect value passing.
   static bool hasOrdinaryCallABI(const CallInst *CI, TailCallRole Role) {
+    (void)Role;
     const auto *Callee = dyn_cast<Function>(CI->getCalledOperand());
     if (!Callee || CI->getCallingConv() != CallingConv::C ||
         Callee->getCallingConv() != CallingConv::C ||
@@ -128,37 +130,41 @@ private:
         CI->hasFnAttr(Attribute::NoDuplicate) ||
         CI->hasFnAttr(Attribute::ReturnsTwice))
       return false;
-    auto HasArgumentABI = [CI, Role](AttributeList Attrs) {
-      AttributeSet RetAttrs = Attrs.getRetAttrs();
-      // Normal CJRuntimeLowering marks NewObject noalias on both call and
-      // declaration. It is not a changed return ABI. Preserve the call promise
-      // on the exact same direct allocation inside the helper; all other
-      // return/parameter attributes still require a separate ABI treatment.
-      if (Role == TailCallRole::Allocate)
-        RetAttrs = RetAttrs.removeAttribute(CI->getContext(), Attribute::NoAlias);
-      if (RetAttrs.hasAttributes())
+    // Only attributes that change how a value is passed or returned matter:
+    // the helper re-creates every call with the plain C ABI and drops the
+    // remaining (optimizer inferred) attributes such as noundef, nonnull,
+    // dereferenceable, align, nocapture or readonly. Dropping those only
+    // weakens the facts the backend may assume, so it is always sound.
+    auto IsABIAttr = [](Attribute Attr) {
+      // Unknown string attributes may carry frontend specific value-passing
+      // contracts; keep them out of the shared helper.
+      if (Attr.isStringAttribute())
         return true;
-      for (unsigned I = 0, E = CI->arg_size(); I < E; ++I) {
-        for (Attribute Attr : Attrs.getParamAttrs(I)) {
-          if (Role != TailCallRole::Construct || Attr.isStringAttribute())
-            return true;
-          switch (Attr.getKindAsEnum()) {
-          case Attribute::Alignment:
-          case Attribute::Dereferenceable:
-          case Attribute::DereferenceableOrNull:
-          case Attribute::NoAlias:
-          case Attribute::NoCapture:
-          case Attribute::NoFree:
-          case Attribute::NonNull:
-          case Attribute::ReadNone:
-          case Attribute::ReadOnly:
-          case Attribute::WriteOnly:
-            break;
-          default:
-            return true;
-          }
-        }
+      switch (Attr.getKindAsEnum()) {
+      case Attribute::ByVal:
+      case Attribute::ByRef:
+      case Attribute::StructRet:
+      case Attribute::InReg:
+      case Attribute::Nest:
+      case Attribute::SwiftSelf:
+      case Attribute::SwiftError:
+      case Attribute::SwiftAsync:
+      case Attribute::InAlloca:
+      case Attribute::Preallocated:
+      case Attribute::SExt:
+      case Attribute::ZExt:
+      case Attribute::ElementType:
+        return true;
+      default:
+        return false;
       }
+    };
+    auto HasArgumentABI = [CI, &IsABIAttr](AttributeList Attrs) {
+      if (llvm::any_of(Attrs.getRetAttrs(), IsABIAttr))
+        return true;
+      for (unsigned I = 0, E = CI->arg_size(); I < E; ++I)
+        if (llvm::any_of(Attrs.getParamAttrs(I), IsABIAttr))
+          return true;
       return false;
     };
     return !HasArgumentABI(CI->getAttributes()) &&
@@ -477,6 +483,60 @@ private:
     return Entry.first;
   }
 
+  /// Helper for constructors whose argument list is not the canonical
+  /// `(ref, [String*,] TypeInfo*)` one, e.g. `(ref)` or `(ref, String*)`:
+  ///   helper_argsN(i8* allocTI, i32 size, CtorTy* ctor, <ctor args 1..N>)
+  /// The constructor's own trailing parameter types are forwarded unchanged,
+  /// so the helper is shared by every site with the same constructor type.
+  Function *getOrInsertCtorArgsTailFunc(FunctionType *CtorTy,
+                                        bool AllocationNoAlias,
+                                        Function &Caller) {
+    SmallVector<Type *, 6> HelperArgTys{Type::getInt8PtrTy(C),
+                                       Type::getInt32Ty(C),
+                                       PointerType::getUnqual(CtorTy)};
+    HelperArgTys.append(std::next(CtorTy->param_begin()), CtorTy->param_end());
+    auto *FT = FunctionType::get(Type::getVoidTy(C), HelperArgTys, false);
+
+    std::string Name = (Twine(ExceptionCtorArgsMangleStr) +
+                        Twine(CtorTy->getNumParams() - 1))
+                           .str();
+    if (!CtorTy->getReturnType()->isVoidTy())
+      Name += "_ref";
+    if (AllocationNoAlias)
+      Name += "_alloc_noalias";
+    auto Entry = getOrCreateHelper(Name, FT, CtorTy, Caller);
+    if (!Entry.second)
+      return Entry.first;
+
+    Function &Func = *Entry.first;
+    Function *NewObjFunc = getOrInsertNewObjectFunc();
+    Function *ThrowFunc = getOrInsertThrowExceptionFunc();
+    auto ArgIt = Func.arg_begin();
+    Argument *AllocTypeInfo = &*ArgIt++;
+    AllocTypeInfo->setName("alloc_ti");
+    Argument *AllocSize = &*ArgIt++;
+    AllocSize->setName("alloc_size");
+    Argument *Ctor = &*ArgIt++;
+    Ctor->setName("ctor");
+
+    BasicBlock *EntryBB = BasicBlock::Create(C, "entry", &Func);
+    IRBuilder<> IRB(EntryBB);
+    auto *Obj = IRB.CreateCall(NewObjFunc, {AllocTypeInfo, AllocSize}, "obj");
+    if (AllocationNoAlias)
+      Obj->addRetAttr(Attribute::NoAlias);
+    SmallVector<Value *, 4> CtorArgs{Obj};
+    for (; ArgIt != Func.arg_end(); ++ArgIt)
+      CtorArgs.push_back(&*ArgIt);
+    CallInst *Initialized = IRB.CreateCall(CtorTy, Ctor, CtorArgs);
+    // As in the canonical helpers: a ref-returning constructor hands back the
+    // (possibly relocated) receiver, which is what must be thrown.
+    Value *Thrown =
+        CtorTy->getReturnType()->isVoidTy() ? (Value *)Obj : Initialized;
+    IRB.CreateCall(ThrowFunc, {Thrown});
+    IRB.CreateUnreachable();
+    return &Func;
+  }
+
   /// `rt$Create...Exception_msg` builds the exception object and returns it so
   /// that the caller can throw it. The pair is a cold tail of the same kind as
   /// the NewObject/ctor one, but the allocation lives inside the factory, so
@@ -587,32 +647,57 @@ private:
         CtorCall->getNextNonDebugInstruction() != ThrowCI)
       return false;
 
+    if (CtorCall->getFunctionType()->getParamType(0) != RefTy)
+      return false;
     unsigned Arity = CtorCall->arg_size();
-    if (Arity != 2 && Arity != 3)
-      return false;
-    Value *TypeInfo = CtorCall->getArgOperand(Arity - 1);
-    Value *Msg = Arity == 3 ? CtorCall->getArgOperand(1) : nullptr;
-    if (CtorCall->getFunctionType()->getParamType(0) != RefTy ||
-        !isConstructorPointer(TypeInfo, "TypeInfo") ||
-        (Msg && !isConstructorPointer(Msg, "record.std.core:String")))
-      return false;
+    bool AllocationNoAlias =
+        NewObjCall->getAttributes().hasRetAttr(Attribute::NoAlias);
+    SmallVector<Value *, 5> HelperArgs{NewObjCall->getArgOperand(0),
+                                       NewObjCall->getArgOperand(1),
+                                       CtorCall->getCalledOperand()};
+    Function *Helper = nullptr;
 
-    SmallVector<Value *, 5> HelperArgs{
-        NewObjCall->getArgOperand(0), NewObjCall->getArgOperand(1),
-        CtorCall->getCalledOperand(), TypeInfo};
-    if (Msg)
-      HelperArgs.push_back(Msg);
+    // Canonical `(ref, [String*,] TypeInfo*)` constructors keep their helpers.
+    Value *TypeInfo = nullptr;
+    Value *Msg = nullptr;
+    if (Arity == 2 || Arity == 3) {
+      TypeInfo = CtorCall->getArgOperand(Arity - 1);
+      Msg = Arity == 3 ? CtorCall->getArgOperand(1) : nullptr;
+      if (!isConstructorPointer(TypeInfo, "TypeInfo") ||
+          (Msg && !isConstructorPointer(Msg, "record.std.core:String")))
+        TypeInfo = Msg = nullptr;
+    }
+    if (TypeInfo) {
+      HelperArgs.push_back(TypeInfo);
+      if (Msg)
+        HelperArgs.push_back(Msg);
+    } else if (Arity == 1 ||
+               (Arity == 2 && isConstructorPointer(CtorCall->getArgOperand(1),
+                                                   "record.std.core:String"))) {
+      // `(ref)` and `(ref, String*)` constructors, e.g. `Exception()` or
+      // `IndexOutOfBoundsException(msg)`: forward the constructor's own
+      // trailing arguments unchanged.
+      for (unsigned I = 1; I < Arity; ++I)
+        HelperArgs.push_back(CtorCall->getArgOperand(I));
+    } else {
+      return false;
+    }
     if (!llvm::all_of(HelperArgs, [this](Value *Arg) {
           return getTransferableArgument(Arg) != nullptr;
         }))
       return false;
 
-    bool AllocationNoAlias =
-        NewObjCall->getAttributes().hasRetAttr(Attribute::NoAlias);
-    Function *Helper = getOrInsertExceptionTailFunc(
-        Msg ? ExceptionTailHelperKind::CtorString : ExceptionTailHelperKind::Ctor0,
-        cast<PointerType>(TypeInfo->getType()), Msg ? Msg->getType() : nullptr,
-        CtorCall->getType(), AllocationNoAlias, *ThrowCI->getFunction());
+    if (TypeInfo)
+      Helper = getOrInsertExceptionTailFunc(
+          Msg ? ExceptionTailHelperKind::CtorString
+              : ExceptionTailHelperKind::Ctor0,
+          cast<PointerType>(TypeInfo->getType()),
+          Msg ? Msg->getType() : nullptr, CtorCall->getType(),
+          AllocationNoAlias, *ThrowCI->getFunction());
+    else
+      Helper = getOrInsertCtorArgsTailFunc(CtorCall->getFunctionType(),
+                                           AllocationNoAlias,
+                                           *ThrowCI->getFunction());
     IRBuilder<> IRB(ThrowCI);
     auto *HelperCall = IRB.CreateCall(Helper, HelperArgs);
     HelperCall->setDebugLoc(ThrowCI->getDebugLoc());
