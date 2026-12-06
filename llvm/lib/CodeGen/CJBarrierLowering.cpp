@@ -123,12 +123,18 @@ static Value *threadGCField(IRBuilder<> &B, Value *Base, uint64_t Offset,
   return B.CreateBitCast(Address, FieldTy->getPointerTo());
 }
 
+static bool hasNativeStubTransition(const CallBase &CB) {
+  const Function *Callee = CB.getCalledFunction();
+  return CB.hasFnAttr("cj2c") ||
+         (Callee && Callee->isCangjieNativeStub(*CB.getFunction()));
+}
+
 static void modelGCStateAtCalls(Function &F) {
   for (BasicBlock &BB : F) {
     for (Instruction &I : make_early_inc_range(BB)) {
       auto *CB = dyn_cast<CallBase>(&I);
       if (!CB || CB->isInlineAsm() || CB->getIntrinsicID() ||
-          CB->hasFnAttr("gc-leaf-function") ||
+          (CB->hasFnAttr("gc-leaf-function") && !hasNativeStubTransition(*CB)) ||
           CB->getOperandBundle(CJGCStateBundle))
         continue;
       // The declaration describes ordinary program memory. Even a readnone
@@ -1514,6 +1520,9 @@ static bool isEpochBoundary(
   if (KnownGCDataLoads.contains(CB))
     return false;
   if (isa<GCStatepointInst>(CB))
+    return true;
+  // Direct codegen can see native calls that have yet to be wrapped.
+  if (hasNativeStubTransition(*CB))
     return true;
   if (CB->isInlineAsm()) {
     const auto *IA = cast<InlineAsm>(CB->getCalledOperand());

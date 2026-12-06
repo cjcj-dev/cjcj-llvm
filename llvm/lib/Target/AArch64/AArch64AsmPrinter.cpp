@@ -2022,7 +2022,9 @@ void AArch64AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   assert((Opcode == AArch64::TCRETURNdi || Opcode == AArch64::BL) &&
          "Opcode should be BL or TCRETURNdi for Cangjie Call Stub");
   emitCangjieRuntimeCall(getSymbol(F), Opcode == AArch64::TCRETURNdi);
-  SM.recordCJStackMap(*MI);
+  // LowerSTATEPOINT records the map for statepoint stub calls.
+  if (!isStatepointOpcode(MI->getOpcode()))
+    SM.recordCJStackMap(*MI);
   return;
 }
 

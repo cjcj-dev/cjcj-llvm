@@ -2777,10 +2777,19 @@ unsigned llvm::replaceDominatedUsesWith(Value *From, Value *To,
 
 bool llvm::callsGCLeafFunction(const CallBase *Call,
                                const TargetLibraryInfo &TLI) {
+  // Native stubs can enter a saferegion even for known library functions.
+  const Function *F = Call->getCalledFunction();
+  const BasicBlock *BB = Call->getParent();
+  const Function *Caller = BB ? BB->getParent() : nullptr;
+  if (Call->hasFnAttr("cj2c") ||
+      (Caller && F && F->isCangjieNativeStub(*Caller)) ||
+      (Caller && Caller->hasFnAttribute("cjstub") && Call->hasFnAttr("c2cj")))
+    return false;
+
   // Check if the function is specifically marked as a gc leaf function.
   if (Call->hasFnAttr("gc-leaf-function"))
     return true;
-  if (const Function *F = Call->getCalledFunction()) {
+  if (F) {
     if (F->hasFnAttribute("gc-leaf-function"))
       return true;
 
@@ -2795,8 +2804,8 @@ bool llvm::callsGCLeafFunction(const CallBase *Call,
   }
 
   // Lib calls can be materialized by some passes, and won't be
-  // marked as 'gc-leaf-function.' All available Libcalls are
-  // GC-leaf.
+  // marked as 'gc-leaf-function.' Available libcalls without a native stub
+  // transition are GC-leaf.
   LibFunc LF;
   if (TLI.getLibFunc(*Call, LF)) {
     return TLI.has(LF);

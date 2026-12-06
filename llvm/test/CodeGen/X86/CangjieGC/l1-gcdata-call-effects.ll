@@ -12,6 +12,7 @@ declare i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)*, i8 addrspace(1)* 
 declare void @pure() readnone
 declare void @ro() readonly
 declare i1 @leaf(i8 addrspace(1)*) readonly "gc-leaf-function"
+declare i64 @strlen(i8*) readonly "cj2c" "gc-leaf-function"
 declare i32 @personality(...)
 declare void @observe(i8 addrspace(1)*, i8 addrspace(1)*) "gc-leaf-function"
 
@@ -58,6 +59,23 @@ define i1 @leaf_interval(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* 
   %b = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot), !cj.heap.slot !0
   %ok = icmp eq i8 addrspace(1)* %a, %b
   %r = xor i1 %ok, %v
+  ret i1 %r
+}
+
+; Raw codegen IR can still carry the native call before statepoint rewriting.
+; Its transition invalidates cached GC data even with an explicit leaf tag.
+; IR-LABEL: define {{.*}}@native_interval(
+; IR: call i8* asm
+; IR: call i64 @strlen({{.*}}[ "cj.gc-state"() ]
+; IR: call i8* asm
+; IR: ret i1
+define i1 @native_interval(i8* %str, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
+  %a = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot), !cj.heap.slot !0
+  %len = call i64 @strlen(i8* %str)
+  %b = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot), !cj.heap.slot !0
+  %same = icmp eq i8 addrspace(1)* %a, %b
+  %empty = icmp eq i64 %len, 0
+  %r = xor i1 %same, %empty
   ret i1 %r
 }
 
