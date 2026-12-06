@@ -29,9 +29,9 @@ public:
   static constexpr StringRef GC_WRITE_REF_IID = "GC_Write_Ref_IID";
 
 private:
-  bool runImpl(Function &F);
-  void collectGCInstr(Function &F);
-  void dispatchGCInstr(CallBase *CB);
+  bool runImpl(Function &F, FunctionAnalysisManager &FAM);
+  void collectGCInstr(Function &F, FunctionAnalysisManager &FAM);
+  void dispatchGCInstr(CallBase *CB, FunctionAnalysisManager &FAM);
   bool changeGCInstrToLSInstr();
   void initContainer();
   SmallVector<CallBase *, 4> GCReadRefs;

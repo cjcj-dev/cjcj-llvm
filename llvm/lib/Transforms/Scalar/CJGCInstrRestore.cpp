@@ -16,19 +16,25 @@
 
 #include "llvm/Transforms/Scalar/CJGCInstrRestore.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Triple.h"
+#include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Pass.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 using namespace llvm;
 
@@ -93,8 +99,49 @@ bool operandTypeCheck(Type *Ty) {
   return true;
 }
 
+const Value *stripToUnderlyingObject(const Value *V) {
+  SmallPtrSet<const Value *, 16> Visited;
+  while (V->getType()->isPointerTy() && Visited.insert(V).second) {
+    switch (Operator::getOpcode(V)) {
+    case Instruction::GetElementPtr:
+    case Instruction::BitCast:
+    case Instruction::AddrSpaceCast:
+      V = cast<Operator>(V)->getOperand(0);
+      continue;
+    }
+
+    if (auto *Alias = dyn_cast<GlobalAlias>(V)) {
+      if (!Alias->isInterposable()) {
+        V = Alias->getAliasee();
+        continue;
+      }
+    } else if (auto *Phi = dyn_cast<PHINode>(V)) {
+      if (Phi->getNumIncomingValues() != 0) {
+        const Value *Incoming = Phi->getIncomingValue(0);
+        if (llvm::all_of(Phi->incoming_values(),
+                         [Incoming](const Value *I) { return I == Incoming; })) {
+          V = Incoming;
+          continue;
+        }
+      }
+    } else if (auto *Call = dyn_cast<CallBase>(V)) {
+      if (auto *Returned = getArgumentAliasingToReturnedPointer(Call, false)) {
+        V = Returned;
+        continue;
+      }
+    }
+    break;
+  }
+  return V;
+}
+
+Value *stripToUnderlyingObject(Value *V) {
+  return const_cast<Value *>(
+      stripToUnderlyingObject(static_cast<const Value *>(V)));
+}
+
 bool isFromAlloc(Value *V, std::set<Value *> &Visited) {
-  auto *Source = getUnderlyingObject(V);
+  auto *Source = stripToUnderlyingObject(V);
   // A cycle adds no provenance. Continue checking the other incoming values.
   if (!Visited.insert(Source).second)
     return true;
@@ -156,21 +203,17 @@ inline Value *castToI8AddrSpace1PtrTypeAddrSpace1PtrType(Value *V, IRBuilder<> &
       V, IRB, PointerType::get(PointerType::get(Type::getInt8Ty(Ctx), 1), 1));
 }
 
-bool isMutThisArg(Argument *Arg) {
+bool isMutThisArg(const Argument *Arg) {
   const Function *F = Arg->getParent();
   unsigned ThisIndex = F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
   return F->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex &&
-         ThisIndex + 1 < F->arg_size();
+         ThisIndex + 1 < F->arg_size() && operandTypeCheck(Arg->getType()) &&
+         operandTypeCheck(F->getArg(ThisIndex + 1)->getType());
 }
 
 Value *getLeafBasePointer(Value *Source, const Module &M) {
-  if (auto *Arg = dyn_cast<Argument>(Source)) {
-    if (isMutThisArg(Arg)) {
-      auto *Base = Arg->getParent()->getArg(Arg->getArgNo() + 1);
-      if (Base->getType()->isPointerTy())
-        return Base;
-    }
-  }
+  if (auto *Arg = dyn_cast<Argument>(Source); Arg && isMutThisArg(Arg))
+    return Arg->getParent()->getArg(Arg->getArgNo() + 1);
 
   LLVMContext &Ctx = M.getContext();
   if (isa<AllocaInst>(Source))
@@ -178,9 +221,10 @@ Value *getLeafBasePointer(Value *Source, const Module &M) {
   if (isa<GlobalVariable>(Source)) {
     Triple TT(M.getTargetTriple());
     // Non-Android AArch64 uses the high bit of the field address instead.
-    if (!TT.isAArch64() || TT.isAndroid())
-      return ConstantExpr::getIntToPtr(ConstantInt::get(Type::getInt64Ty(Ctx), 1),
-                                       getBarrierBaseType(Ctx));
+    if (TT.isAArch64() && !TT.isAndroid())
+      return ConstantPointerNull::get(getBarrierBaseType(Ctx));
+    return ConstantExpr::getIntToPtr(ConstantInt::get(Type::getInt64Ty(Ctx), 1),
+                                     getBarrierBaseType(Ctx));
   }
   return Source;
 }
@@ -189,7 +233,7 @@ Value *getBasePointer(Value *Slot, Function *F,
                       SmallDenseMap<Value *, Value *> &ValueToBasePointer) {
   assert(Slot->getType()->isPointerTy() &&
          "Unexpected operand type in getBasePointer!");
-  auto *Source = getUnderlyingObject(Slot);
+  auto *Source = stripToUnderlyingObject(Slot);
   if (auto *Base = ValueToBasePointer.lookup(Source))
     return Base;
 
@@ -201,11 +245,11 @@ Value *getBasePointer(Value *Slot, Function *F,
     auto *BaseSelect = SelectInst::Create(Select->getCondition(), Placeholder,
                                          Placeholder, "", Select);
     ValueToBasePointer[Select] = BaseSelect;
-    IRBuilder<> Builder(BaseSelect);
     auto *TrueBase =
         getBasePointer(Select->getTrueValue(), F, ValueToBasePointer);
     auto *FalseBase =
         getBasePointer(Select->getFalseValue(), F, ValueToBasePointer);
+    IRBuilder<> Builder(BaseSelect);
     BaseSelect->setTrueValue(castToTargetType(TrueBase, Builder, TargetType));
     BaseSelect->setFalseValue(castToTargetType(FalseBase, Builder, TargetType));
     return BaseSelect;
@@ -218,22 +262,45 @@ Value *getBasePointer(Value *Slot, Function *F,
   auto *BasePhi =
       PHINode::Create(TargetType, Phi->getNumIncomingValues(), "", Phi);
   ValueToBasePointer[Phi] = BasePhi;
+  // Edge splitting updates all PHIs in the destination, including BasePhi.
+  auto *Placeholder = PoisonValue::get(TargetType);
+  for (BasicBlock *Incoming : Phi->blocks())
+    BasePhi->addIncoming(Placeholder, Incoming);
+  SmallDenseMap<BasicBlock *, Value *, 4> IncomingCasts;
   for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I) {
     auto *Base = getBasePointer(Phi->getIncomingValue(I), F, ValueToBasePointer);
     if (Base->getType() != TargetType) {
+      auto *Incoming = Phi->getIncomingBlock(I);
+      // Multiple edges from the same predecessor must use the same value.
+      if (auto *Cast = IncomingCasts.lookup(Incoming)) {
+        BasePhi->setIncomingValue(I, Cast);
+        continue;
+      }
       IRBuilder<> Builder(Ctx);
       if (auto *Def = dyn_cast<Instruction>(Base)) {
         BasicBlock *BB = Def->getParent();
-        auto It = isa<PHINode>(Def) ? BB->getFirstInsertionPt()
-                                   : std::next(Def->getIterator());
-        Builder.SetInsertPoint(BB, It);
+        if (Def->isTerminator()) {
+          // Invoke and callbr results are available on their normal edge.
+          if (Incoming == BB) {
+            // Unreachable predecessors can reference a result on other edges.
+            if (Def->getSuccessor(0) != Phi->getParent())
+              continue;
+            Incoming = SplitEdge(Incoming, Phi->getParent());
+          }
+          Builder.SetInsertPoint(Incoming->getTerminator());
+        } else {
+          auto It = isa<PHINode>(Def) ? BB->getFirstInsertionPt()
+                                     : std::next(Def->getIterator());
+          Builder.SetInsertPoint(BB, It);
+        }
       } else {
         BasicBlock &Entry = F->getEntryBlock();
         Builder.SetInsertPoint(&Entry, Entry.getFirstInsertionPt());
       }
       Base = castToTargetType(Base, Builder, TargetType);
+      IncomingCasts[Incoming] = Base;
     }
-    BasePhi->addIncoming(Base, Phi->getIncomingBlock(I));
+    BasePhi->setIncomingValue(I, Base);
   }
   return BasePhi;
 }
@@ -250,12 +317,13 @@ bool restoreGCReadRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Value
   for (auto *LI : *Instrs) {
     if (shouldRestore(LI, LI->getOperand(0))) {
       Changed = true;
+      auto *Base = getBasePointer(LI->getOperand(0), LI->getFunction(),
+                                  ValueToBasePointer);
       IRBuilder<> IRB(LI);
       Module *M = IRB.GetInsertBlock()->getModule();
       Function *IntrinsicFunc =
           Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_ref);
-      auto *BasePtr = castToI8AddrSpace1PtrType(
-          getBasePointer(LI->getOperand(0), LI->getFunction(), ValueToBasePointer), IRB);
+      auto *BasePtr = castToI8AddrSpace1PtrType(Base, IRB);
       auto *DerivedPtr =
           castToI8AddrSpace1PtrTypeAddrSpace1PtrType(LI->getOperand(0), IRB);
       auto *GCInstr = IRB.CreateCall(IntrinsicFunc, {BasePtr, DerivedPtr});
@@ -274,12 +342,13 @@ bool restoreGCWriteRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Valu
   for (auto *SI : *Instrs) {
     if (shouldRestore(SI->getOperand(0), SI->getOperand(1))) {
       Changed = true;
+      auto *Base = getBasePointer(SI->getOperand(1), SI->getFunction(),
+                                  ValueToBasePointer);
       IRBuilder<> IRB(SI);
       Module *M = IRB.GetInsertBlock()->getModule();
       Function *IntrinsicFunc =
           Intrinsic::getDeclaration(M, Intrinsic::cj_gcwrite_ref);
-      auto *BasePtr = castToI8AddrSpace1PtrType(
-          getBasePointer(SI->getOperand(1), SI->getFunction(), ValueToBasePointer), IRB);
+      auto *BasePtr = castToI8AddrSpace1PtrType(Base, IRB);
       auto *ValuePtr = castToI8AddrSpace1PtrType(SI->getOperand(0), IRB);
       auto *DerivedPtr =
           castToI8AddrSpace1PtrTypeAddrSpace1PtrType(SI->getOperand(1), IRB);
@@ -301,7 +370,8 @@ bool restoreGCWriteRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Valu
 
 namespace llvm {
 
-bool canRestoreCJGCInstrBase(Value *Base, Value *Slot, const Module &M) {
+bool canRestoreCJGCInstrBase(Value *Base, Value *Slot, Function &F,
+                             FunctionAnalysisManager &FAM) {
   // Match merges on the same incoming edges or select condition before
   // comparing leaf bases. In particular, a PHI may carry a previous
   // iteration's value of an incoming SSA definition.
@@ -310,27 +380,51 @@ bool canRestoreCJGCInstrBase(Value *Base, Value *Slot, const Module &M) {
   SmallDenseSet<BaseAndSlot, 8> Visited;
   while (!Worklist.empty()) {
     auto [Candidate, Field] = Worklist.pop_back_val();
+    // Strip representation casts, but retain any nonzero base offset.
     Candidate = Candidate->stripPointerCasts();
-    auto *Source = getUnderlyingObject(Field);
+    auto *Source = stripToUnderlyingObject(Field);
     if (!Visited.insert({Candidate, Source}).second)
       continue;
 
     if (auto *Phi = dyn_cast<PHINode>(Source)) {
       auto *BasePhi = dyn_cast<PHINode>(Candidate);
-      if (!BasePhi || BasePhi->getParent() != Phi->getParent())
-        return false;
-      for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I)
-        Worklist.emplace_back(
-            BasePhi->getIncomingValueForBlock(Phi->getIncomingBlock(I)),
-            Phi->getIncomingValue(I));
+      if (BasePhi && BasePhi->getParent() == Phi->getParent()) {
+        for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I)
+          Worklist.emplace_back(
+              BasePhi->getIncomingValueForBlock(Phi->getIncomingBlock(I)),
+              Phi->getIncomingValue(I));
+        continue;
+      }
+
+      if (auto *Def = dyn_cast<Instruction>(Candidate)) {
+        if (!FAM.getResult<DominatorTreeAnalysis>(F).dominates(Def, Phi))
+          return false;
+        // A backedge can carry an older value of a definition in the cycle.
+        const auto &Cycles = FAM.getResult<CycleAnalysis>(F);
+        for (const Cycle *C = Cycles.getCycle(Phi->getParent()); C;
+             C = C->getParentCycle())
+          if (C->contains(Def->getParent()))
+            return false;
+      }
+      for (Value *Incoming : Phi->incoming_values())
+        Worklist.emplace_back(Candidate, Incoming);
     } else if (auto *Select = dyn_cast<SelectInst>(Source)) {
       auto *BaseSelect = dyn_cast<SelectInst>(Candidate);
-      if (!BaseSelect || BaseSelect->getCondition() != Select->getCondition())
+      if (BaseSelect && BaseSelect->getCondition() == Select->getCondition()) {
+        Worklist.emplace_back(BaseSelect->getTrueValue(), Select->getTrueValue());
+        Worklist.emplace_back(BaseSelect->getFalseValue(),
+                              Select->getFalseValue());
+      } else {
+        Worklist.emplace_back(Candidate, Select->getTrueValue());
+        Worklist.emplace_back(Candidate, Select->getFalseValue());
+      }
+    } else {
+      // Inlining can substitute any caller-supplied base for the companion.
+      if (auto *Arg = dyn_cast<Argument>(Source); Arg && isMutThisArg(Arg))
         return false;
-      Worklist.emplace_back(BaseSelect->getTrueValue(), Select->getTrueValue());
-      Worklist.emplace_back(BaseSelect->getFalseValue(), Select->getFalseValue());
-    } else if (Candidate != getLeafBasePointer(Source, M)->stripPointerCasts()) {
-      return false;
+      if (Candidate !=
+          getLeafBasePointer(Source, *F.getParent())->stripPointerCasts())
+        return false;
     }
   }
   return true;

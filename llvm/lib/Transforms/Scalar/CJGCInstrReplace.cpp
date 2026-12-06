@@ -33,7 +33,8 @@ using namespace llvm;
 
 namespace llvm {
 // Defined with the base reconstruction rules in CJGCInstrRestore.cpp.
-bool canRestoreCJGCInstrBase(Value *Base, Value *Slot, const Module &M);
+bool canRestoreCJGCInstrBase(Value *Base, Value *Slot, Function &F,
+                             FunctionAnalysisManager &FAM);
 } // namespace llvm
 
 // Out-of-class definitions: C++14 requires them once these members are
@@ -43,17 +44,17 @@ constexpr StringRef llvm::CJGCInstrReplace::GC_WRITE_REF_IID;
 
 PreservedAnalyses CJGCInstrReplace::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
-  if (F.hasCangjieGC() && runImpl(F)) {
+  if (F.hasCangjieGC() && runImpl(F, FAM)) {
     return PreservedAnalyses::none();
   }
   return PreservedAnalyses::all();
 }
 
-bool CJGCInstrReplace::runImpl(Function &F) {
+bool CJGCInstrReplace::runImpl(Function &F, FunctionAnalysisManager &FAM) {
   LLVM_DEBUG(dbgs() << "CJGCInstrReplace: " << F.getName().str() << "start."
                     << "\n");
   initContainer();
-  collectGCInstr(F);
+  collectGCInstr(F, FAM);
   bool changed = changeGCInstrToLSInstr();
 
   LLVM_DEBUG({
@@ -77,7 +78,8 @@ void CJGCInstrReplace::initContainer() {
   GCInstrDispatchMap[Intrinsic::cj_gcwrite_ref] = &GCWriteRefs;
 }
 
-inline void CJGCInstrReplace::dispatchGCInstr(CallBase *CB) {
+inline void CJGCInstrReplace::dispatchGCInstr(CallBase *CB,
+                                             FunctionAnalysisManager &FAM) {
   auto IID = CB->getIntrinsicID();
   auto It = GCInstrDispatchMap.find(IID);
   if (It == GCInstrDispatchMap.end())
@@ -90,17 +92,17 @@ inline void CJGCInstrReplace::dispatchGCInstr(CallBase *CB) {
   unsigned BaseIndex = IsWrite ? 1 : 0;
   if (!canRestoreCJGCInstrBase(CB->getArgOperand(BaseIndex),
                               CB->getArgOperand(BaseIndex + 1),
-                              *CB->getModule()))
+                              *CB->getFunction(), FAM))
     return;
 
   It->second->push_back(CB);
   LLVM_DEBUG(dbgs() << "dispatchGCInstr: " << *CB << "\n");
 }
 
-void CJGCInstrReplace::collectGCInstr(Function &F) {
+void CJGCInstrReplace::collectGCInstr(Function &F, FunctionAnalysisManager &FAM) {
   for (auto &I : instructions(F)) {
     if (auto *CB = dyn_cast<CallInst>(&I)) {
-      dispatchGCInstr(CB);
+      dispatchGCInstr(CB, FAM);
     }
   }
 }
