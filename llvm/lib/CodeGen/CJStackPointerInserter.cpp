@@ -85,6 +85,21 @@ Optional<int> findPointerArgFI(const MachineFrameInfo &MFI, int64_t Offset) {
   return Result;
 }
 
+// StackMaps encodes stack-pointer slots as 8-byte steps from the frame base
+// and aborts on any other offset (see calculateStackSlots). Fixed objects
+// already have their final offsets. A non-fixed object can still be aligned by
+// prologue/epilogue insertion unless the local stack block has laid it out.
+bool canAlignStackPtrSlot(const MachineFrameInfo &MFI, int FI,
+                          int64_t ByteOffset) {
+  if (ByteOffset % 8 != 0)
+    return false;
+  if (MFI.isFixedObjectIndex(FI))
+    return (MFI.getObjectOffset(FI) + ByteOffset) % 8 == 0;
+  if (MFI.getUseLocalStackAllocationBlock() && MFI.isObjectPreAllocated(FI))
+    return MFI.getObjectAlign(FI) >= Align(8);
+  return true;
+}
+
 bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
                           FuncArgPointers &OutArgPtrs) {
   const Function &F = MF.getFunction();
@@ -174,7 +189,10 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
 
     StackOffset = alignTo(StackOffset, TT.isX86() ? 8 : Bytes);
     if (Ty->isPointerTy()) {
-      if (auto FI = findPointerArgFI(MF.getFrameInfo(), StackOffset)) {
+      auto FI = findPointerArgFI(MF.getFrameInfo(), StackOffset);
+      if (FI && !canAlignStackPtrSlot(MF.getFrameInfo(), *FI, 0)) {
+        Precise = false;
+      } else if (FI) {
         AllArgPtrs.FIs.push_back(*FI);
         if (StackArg)
           OutArgPtrs.FIs.push_back(*FI);
@@ -863,8 +881,14 @@ private:
     if (!Stores.empty()) {
       for (const auto &S : Stores) {
         eraseOverlappingSlots(S.FI, S.ByteOffset, 8, Tmp);
-        if (Tmp.contains(SPRegsMap.lookup(S.Reg)))
+        if (!Tmp.contains(SPRegsMap.lookup(S.Reg)))
+          continue;
+        // A word copied to an unencodable offset (e.g. a vectorized copy of a
+        // pointer-free field at byte 20) cannot be recorded in the stack map.
+        if (canAlignStackPtrSlot(MF.getFrameInfo(), S.FI, S.ByteOffset))
           Tmp.insert(getSPData(S.FI, S.ByteOffset, false));
+        else
+          Precise = false;
       }
       return;
     }
@@ -1615,6 +1639,15 @@ bool CJStackPointerInserter::rewriteStatepoint(MachineFunction &MF,
   assert(MI.getOperand(NumIdx).getImm() == 0 &&
          "The num of stack pointers should be 0!");
   MachineFrameInfo &MFI = MF.getFrameInfo();
+  // An under-aligned object (e.g. an align-4 alloca holding a pointer at byte
+  // zero) could otherwise be placed on a 4-byte frame offset.
+  for (const SlotInfo &S : SPSlots) {
+    assert(canAlignStackPtrSlot(MFI, S.first, S.second) &&
+           "Unencodable stack pointer slot reached the statepoint!");
+    if (!MFI.isFixedObjectIndex(S.first) &&
+        MFI.getObjectAlign(S.first) < Align(8))
+      MFI.setObjectAlignment(S.first, Align(8));
+  }
   MachineInstrBuilder MIB = BuildMI(MF, MI.getDebugLoc(), MI.getDesc());
 
   // Inherit previous memory operands.
@@ -1711,6 +1744,16 @@ bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
     // the analysis of the statepoints that are still to be rewritten.
     Live.analyzeAllStatepointLiveness(Statepoints, LiveData, StatepointsPerMBB);
   }
+  // Never hand StackMaps a slot it cannot encode; the runtime falls back to
+  // scanning the raw frame when the map is not precise.
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  for (auto &Entry : LiveData)
+    Entry.second.Slots.remove_if([&](const SlotInfo &S) {
+      if (canAlignStackPtrSlot(MFI, S.first, S.second))
+        return false;
+      Precise = false;
+      return true;
+    });
   const bool HasOutArgPtrs = !OutArgPtrs.Regs.empty() || !OutArgPtrs.FIs.empty();
   bool HasLivePointers = false;
   for (auto *MI : Statepoints) {
