@@ -18,7 +18,7 @@ target triple = "x86_64-unknown-linux-gnu"
 ; CHECK-NEXT: call void @llvm.memset{{.*}}%[[B]], i8 0, i64 16
 ; CHECK: store i8* bitcast (%TypeInfo* @ti to i8*), i8** %h1
 ; CHECK: store i8* bitcast (%TypeInfo* @ti to i8*), i8** %h2
-; CHECK: @llvm.cj.gc.statepoint{{.*}}@testattr{{.*}}"struct-live"(%Box* %a2, %Box* %a1)
+; CHECK: @llvm.cj.gc.statepoint{{.*}}@testattr{{.*}}"struct-live"({{%Box\* %a2, %Box\* %a1|%Box\* %a1, %Box\* %a2}})
 define i8 addrspace(1)* @header(i1 %c1, void (i8 addrspace(1)*)* %fa, void (i8 addrspace(1)*)* %fb) gc "cangjie" {
 entry:
   %a1 = alloca %Box

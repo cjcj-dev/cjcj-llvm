@@ -131,8 +131,15 @@ bool findAllocaInsts(Value *V, SetVector<Value *> &BaseSet, bool HasArg) {
     } else if (auto *SI = dyn_cast<SelectInst>(Ptr)) {
       WorkList.insert(SI->getTrueValue());
       WorkList.insert(SI->getFalseValue());
-    } else if (isa<GetElementPtrInst>(Ptr) || isa<CastInst>(Ptr)) {
-      WorkList.insert(Ptr->stripInBoundsOffsets());
+    } else if (auto *GEP = dyn_cast<GetElementPtrInst>(Ptr)) {
+      // Peel every GEP, inbounds or not: a non-inbounds GEP still derives from
+      // its pointer operand, and stripInBoundsOffsets() would leave it in
+      // place, hiding the alloca behind it.
+      WorkList.insert(GEP->getPointerOperand());
+    } else if (auto *CI = dyn_cast<CastInst>(Ptr)) {
+      // An inttoptr operand is not a pointer and cannot reach an alloca.
+      if (CI->getOperand(0)->getType()->isPointerTy())
+        WorkList.insert(CI->getOperand(0));
     } else if (isa<AllocaInst>(Ptr)) {
       if (memoryContainsGCPtr(Ptr)) {
         BaseSet.insert(Ptr);
@@ -1859,49 +1866,84 @@ void StructLiveAnalysis::visitMemoryStore(StoreInst *SI,
     addStoredPointeeFields(SI->getValueOperand(), AllocaUses);
 }
 
-void StructLiveAnalysis::visitMemoryIntrinsic(
+// Returns true when the intrinsic is fully modelled here. Returning false
+// lets visitMemoryCallBase treat it as an opaque call that may read any
+// pointer argument.
+bool StructLiveAnalysis::visitMemoryIntrinsic(
     IntrinsicInst *II, SetVector<FieldInfo *> &AllocaDefs,
     SetVector<FieldInfo *> &AllocaUses) {
+  if (isa<DbgInfoIntrinsic>(II))
+    return true;
+  const unsigned PtrSize = DL.getPointerSize(1);
   switch (II->getIntrinsicID()) {
   default:
-    // fall through to general call handling
-    break;
+    // Fall through to general call handling.
+    return false;
+  // Pure metadata / non-memory intrinsics read no stack GC field.
+  case Intrinsic::assume:
+  case Intrinsic::experimental_noalias_scope_decl:
+  case Intrinsic::invariant_start:
+  case Intrinsic::invariant_end:
+  case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+  case Intrinsic::annotation:
+  case Intrinsic::ptr_annotation:
+  case Intrinsic::var_annotation:
+    return true;
+  // cj.gcread.ref(AS(1) *base, AS(1) *fieldPtr) and
+  // cj.gcread.static.ref(AS(0) *fieldPtr) read one GC slot.
+  case Intrinsic::cj_gcread_ref:
+  case Intrinsic::cj_gcread_static_ref:
+    addGCFieldsByMemory(getPointerArg(II), AllocaUses, PtrSize);
+    return true;
+  // cj.gcwrite.ref(value, AS(1) *base, AS(1) *fieldPtr, ...) and
+  // cj.gcwrite.static.ref(value, AS(0) *fieldPtr) overwrite one GC slot.
+  case Intrinsic::cj_gcwrite_ref:
+  case Intrinsic::cj_gcwrite_static_ref: {
+    addGCFieldDefsByMemory(getPointerArg(II), AllocaDefs, PtrSize);
+    Value *Val = getValueArg(II);
+    if (Val->getType()->isPointerTy())
+      addStoredPointeeFields(Val, AllocaUses);
+    return true;
+  }
   // cj.gcwrite.static.struct(AS(0) *dstPtr, AS(0) *srcPtr, size)
   case Intrinsic::cj_gcwrite_static_struct: {
     uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
-    break;
+    return true;
   }
   // cj.gcwrite.struct(AS(1) *basePtr, AS(1) *dstPtr, anyAS *srcPtr, size)
   case Intrinsic::cj_gcwrite_struct: {
     uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
-    break;
+    return true;
   }
   // cj.gcread.static.struct(AS(0) *dstPtr, AS(0) *srcPtr, size)
   case Intrinsic::cj_gcread_static_struct: {
     uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldDefsByMemory(getDest(II), AllocaDefs, MemSize);
-    break;
+    return true;
   }
   // cj.gcread.struct(AS(0) *dstPtr, AS(1) *basePtr, AS(1) *srcPtr, size)
   case Intrinsic::cj_gcread_struct: {
     uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldDefsByMemory(getDest(II), AllocaDefs, MemSize);
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
-    break;
+    return true;
   }
   case Intrinsic::memcpy:
   case Intrinsic::memmove: {
     uint64_t MemSize = getConstantMemorySize(II->getArgOperand(2));
     addGCFieldDefsByMemory(II->getArgOperand(0), AllocaDefs, MemSize);
     addGCFieldsByMemory(II->getArgOperand(1), AllocaUses, MemSize);
-    break;
+    return true;
   }
-  case Intrinsic::memset: {
+  // cj.memset(anyptr dst, i8 val, i64 len, i1 volatile) behaves like memset.
+  case Intrinsic::memset:
+  case Intrinsic::cj_memset: {
     uint64_t MemSize = getConstantMemorySize(II->getArgOperand(2));
     addGCFieldDefsByMemory(II->getArgOperand(0), AllocaDefs, MemSize);
-    break;
+    return true;
   }
   case Intrinsic::cj_array_copy_ref:
   case Intrinsic::cj_array_copy_struct:
@@ -1909,26 +1951,25 @@ void StructLiveAnalysis::visitMemoryIntrinsic(
     uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldDefsByMemory(getDest(II), AllocaDefs, MemSize);
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
-    break;
+    return true;
   }
   case Intrinsic::lifetime_start: {
     Value *Base = II->getArgOperand(1)->stripPointerCasts();
     if (isa<AllocaInst>(Base))
       addGCFieldDefsByMemory(Base, AllocaDefs, getLifetimeStartSize(II));
-    break;
+    return true;
   }
   case Intrinsic::lifetime_end:
-    break;
+    return true;
   }
 }
 
 void StructLiveAnalysis::visitMemoryCallBase(
     CallBase *CB, SetVector<FieldInfo *> &AllocaDefs,
     SetVector<FieldInfo *> &AllocaUses) {
-  if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
-    visitMemoryIntrinsic(II, AllocaDefs, AllocaUses);
+  auto *II = dyn_cast<IntrinsicInst>(CB);
+  if (II && visitMemoryIntrinsic(II, AllocaDefs, AllocaUses))
     return;
-  }
 
   // CallInst and InvokeInst
   // In the call instruction, the parameter are considered as use point.
@@ -1940,7 +1981,11 @@ void StructLiveAnalysis::visitMemoryCallBase(
   for (unsigned ArgIdx = 0; ArgIdx < ArgNum; ++ArgIdx) {
     Function *Callee = CB->getCalledFunction();
     // If the SSA value is not used in the callee, no need to record it.
-    if (Callee &&
+    // Unmodelled intrinsics are handled conservatively: their attributes
+    // describe the lowered call, not every runtime access (e.g. atomic
+    // read-modify-write or generic barrier copies), so record every pointer
+    // argument as a use.
+    if (!II && Callee &&
         (Callee->hasParamAttribute(ArgIdx, Attribute::ReadNone) ||
          Callee->hasParamAttribute(ArgIdx, Attribute::WriteOnly)) &&
         Callee->hasParamAttribute(ArgIdx, Attribute::NoCapture))

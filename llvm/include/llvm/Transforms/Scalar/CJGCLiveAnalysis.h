@@ -285,7 +285,8 @@ public:
   void visitMemoryStore(StoreInst *SI, SetVector<FieldInfo *> &AllocaDefs,
                         SetVector<FieldInfo *> &AllocaUses);
 
-  void visitMemoryIntrinsic(IntrinsicInst *II,
+  // Returns false when the intrinsic needs the general call handling.
+  bool visitMemoryIntrinsic(IntrinsicInst *II,
                             SetVector<FieldInfo *> &AllocaDefs,
                             SetVector<FieldInfo *> &AllocaUses);
 
