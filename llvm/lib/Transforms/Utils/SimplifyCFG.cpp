@@ -1825,6 +1825,17 @@ static bool canSinkInstructions(
           !canReplaceOperandWithVariable(I0, OI))
         // We can't create a PHI from this GEP.
         return false;
+      // A PHI-based sret operand is never a registered GC root slot:
+      // CJRewriteStatepoint only registers entry allocas / sret arguments at
+      // offset 0, and struct liveness drops non-alloca bases. Do not sink a
+      // call whose ref-bearing sret operand differs between predecessors.
+      auto *CB = dyn_cast<CallBase>(I0);
+      if (CB && OI < CB->arg_size() && CB->getFunction()->hasCangjieGC() &&
+          CB->paramHasAttr(OI, Attribute::StructRet)) {
+        Type *SRetTy = CB->getParamStructRetType(OI);
+        if (!SRetTy || isGCPointerType(SRetTy) || containsGCPtrType(SRetTy))
+          return false;
+      }
       for (auto *I : Insts)
         PHIOperands[I].push_back(I->getOperand(OI));
     }

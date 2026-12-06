@@ -29,6 +29,7 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -36,6 +37,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
@@ -860,6 +862,39 @@ bool MemCpyOptPass::processMemSet(MemSetInst *MSI, BasicBlock::iterator &BBI) {
 /// Takes a memcpy and a call that it depends on,
 /// and checks for the possibility of a call slot optimization by having
 /// the call write its result directly into the destination of the memcpy.
+// Exact registration contract of isRegisteredSRetCallArgument in
+// CJRewriteStatepoint.cpp: offset 0 of either an entry-block static, non-array
+// alloca of SRetTy, or a noalias non-byval sret argument of SRetTy in a
+// non-wrapper Cangjie GC function. A ref-bearing sret operand outside this
+// contract is never registered as a GC root slot.
+static bool isRegisteredGCSRetSlot(Value *Ptr, Type *SRetTy,
+                                   const DataLayout &DL) {
+  auto *PtrTy = dyn_cast<PointerType>(Ptr->getType());
+  if (!PtrTy || PtrTy->getAddressSpace() != 0 || !SRetTy ||
+      (!isa<StructType>(SRetTy) && !isGCPointerType(SRetTy)))
+    return false;
+  APInt Offset(DL.getIndexSizeInBits(0), 0);
+  Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
+  if (!Offset.isZero())
+    return false;
+  if (auto *AI = dyn_cast<AllocaInst>(Base))
+    return AI->getParent() == &AI->getFunction()->getEntryBlock() &&
+           AI->isStaticAlloca() && !AI->isArrayAllocation() &&
+           AI->getAllocatedType() == SRetTy;
+  auto *Arg = dyn_cast<Argument>(Base);
+  if (!Arg || !Arg->hasNoAliasAttr() || Arg->hasByValAttr() ||
+      !Arg->hasStructRetAttr())
+    return false;
+  const Function *ArgF = Arg->getParent();
+  if (!ArgF || !ArgF->hasCangjieGC() || ArgF->hasFnAttribute("cfunc") ||
+      ArgF->hasFnAttribute("c2cj") || ArgF->hasFnAttribute("cj2c") ||
+      ArgF->hasFnAttribute("pkg_c_wrapper") ||
+      ArgF->hasFnAttribute("cjstub") ||
+      ArgF->getAttributes().hasParamAttr(Arg->getArgNo(), "cj-agg-type"))
+    return false;
+  return getCJPointeeType(Arg) == SRetTy;
+}
+
 bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
                                          Instruction *cpyStore, Value *cpyDest,
                                          Value *cpySrc, TypeSize cpySize,
@@ -1038,6 +1073,24 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
       // blocks.
       if (isModOrRefSet(AA->getModRefInfo(&I, SrcLoc)) || I.isTerminator())
         return false;
+    }
+  }
+
+  // In a Cangjie GC function a ref-bearing sret slot is a GC root only when it
+  // satisfies the CJRewriteStatepoint registration contract. Never retarget
+  // such a call onto a destination (sub-object GEP, non-entry alloca, escaped
+  // pointer, ...) that the statepoint rewriter would leave unregistered.
+  if (C->getFunction()->hasCangjieGC()) {
+    for (unsigned ArgI = 0; ArgI < C->arg_size(); ++ArgI) {
+      if (C->getArgOperand(ArgI)->stripPointerCasts() != cpySrc ||
+          !C->paramHasAttr(ArgI, Attribute::StructRet))
+        continue;
+      Type *SRetTy = C->getParamStructRetType(ArgI);
+      if (SRetTy && (isGCPointerType(SRetTy) || containsGCPtrType(SRetTy)) &&
+          !isRegisteredGCSRetSlot(cpyDest, SRetTy, DL)) {
+        LLVM_DEBUG(dbgs() << "Call Slot: unregistered ref-bearing sret dest\n");
+        return false;
+      }
     }
   }
 
