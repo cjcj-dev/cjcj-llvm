@@ -6227,10 +6227,11 @@ static void reuseTableCompare(
 static bool isPtrContainsGCPtr(Type *Ty) {
   if (!Ty->isPointerTy())
     return false;
-  // Even an AS0 pointer can address storage containing managed references.
-  // Opaque PHIs carry no pointee layout with which to exclude that case.
+  // A lookup table only stores the constant pointer values themselves, so
+  // only managed (addrspace(1)) pointers must stay out of it. AS0 constants
+  // (TypeInfo, strings, functions) are safe whatever they address.
   if (Ty->isOpaquePointerTy())
-    return true;
+    return isGCPointerType(Ty);
   return isGCPointerType(Ty->getNonOpaquePointerElementType()) ||
          isMemoryContainsGCPtrType(Ty);
 }

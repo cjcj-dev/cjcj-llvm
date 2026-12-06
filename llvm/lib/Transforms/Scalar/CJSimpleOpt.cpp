@@ -21,6 +21,7 @@
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/DataLayout.h"
@@ -122,6 +123,39 @@ struct CallRetState {
     }
   }
 
+  // Exact registration contract of isRegisteredSRetCallArgument in
+  // CJRewriteStatepoint.cpp: offset 0 of either an entry-block static,
+  // non-array alloca of SRetTy, or a noalias non-byval sret argument of SRetTy
+  // in a non-wrapper Cangjie GC function. Value parameters that carry a
+  // "cj-agg-type" layout are never treated as result slots.
+  static bool isRegisteredGCSRetSlot(Value *Ptr, Type *SRetTy,
+                                     const DataLayout &DL) {
+    auto *PtrTy = dyn_cast<PointerType>(Ptr->getType());
+    if (!PtrTy || PtrTy->getAddressSpace() != 0 || !SRetTy ||
+        (!isa<StructType>(SRetTy) && !isGCPointerType(SRetTy)))
+      return false;
+    APInt Offset(DL.getIndexSizeInBits(0), 0);
+    Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true);
+    if (!Offset.isZero())
+      return false;
+    if (auto *AI = dyn_cast<AllocaInst>(Base))
+      return AI->getParent() == &AI->getFunction()->getEntryBlock() &&
+             AI->isStaticAlloca() && !AI->isArrayAllocation() &&
+             AI->getAllocatedType() == SRetTy;
+    auto *Arg = dyn_cast<Argument>(Base);
+    if (!Arg || !Arg->hasNoAliasAttr() || Arg->hasByValAttr() ||
+        !Arg->hasStructRetAttr())
+      return false;
+    const Function *ArgF = Arg->getParent();
+    if (!ArgF || !ArgF->hasCangjieGC() || ArgF->hasFnAttribute("cfunc") ||
+        ArgF->hasFnAttribute("c2cj") || ArgF->hasFnAttribute("cj2c") ||
+        ArgF->hasFnAttribute("pkg_c_wrapper") ||
+        ArgF->hasFnAttribute("cjstub") ||
+        ArgF->getAttributes().hasParamAttr(Arg->getArgNo(), "cj-agg-type"))
+      return false;
+    return getCJPointeeType(Arg) == SRetTy;
+  }
+
   bool optCJCallRet() {
     if (!CJCallRetOpt) {
       return false;
@@ -158,6 +192,14 @@ struct CallRetState {
       TypeSize RetSize = F->getParent()->getDataLayout().getTypeAllocSize(RetTy);
       if (getCJPointeeType(CRU.DST) != RetTy || !Bytes || RetSize.isScalable() ||
           Bytes->getValue() != RetSize.getFixedValue())
+        continue;
+      // The forwarded pointer becomes the callee's sret argument. When the
+      // result holds managed references it must be a slot that
+      // CJRewriteStatepoint registers as a root, or they are left unrooted
+      // across the call (sret-arg-unregistered).
+      if (containsGCPtrType(RetTy) &&
+          !isRegisteredGCSRetSlot(CRU.DST, RetTy,
+                                  F->getParent()->getDataLayout()))
         continue;
       SetVector<Value *> DstUses;
       auto *GEP = dyn_cast<GetElementPtrInst>(CRU.DST);
@@ -577,7 +619,7 @@ struct ICmpOptimization {
   }
 
   bool provesBound(ICmpInst::Predicate Pred, Value *Limit, Value *Bound,
-                   BranchInst *BI, const DataLayout &DL) {
+                   BranchInst *BI, const DataLayout &DL, bool LimitNonNeg) {
     using namespace PatternMatch;
     // The check can reuse the guard's value of Limit, including when it is
     // an argument without noundef. Unsigned addition can only increase it on
@@ -588,6 +630,25 @@ struct ICmpOptimization {
     if (match(Bound, m_NUWAdd(m_Specific(Limit), m_APInt(Offset))) ||
         match(Bound, m_NUWAdd(m_APInt(Offset), m_Specific(Limit))))
       return Pred == ICmpInst::ICMP_ULE || !Offset->isZero();
+    // Bound = Limit +nsw C with Limit, C >= 0 cannot wrap past Limit.
+    if (LimitNonNeg &&
+        (match(Bound, m_NSWAdd(m_Specific(Limit), m_APInt(Offset))) ||
+         match(Bound, m_NSWAdd(m_APInt(Offset), m_Specific(Limit)))) &&
+        Offset->isNonNegative())
+      return Pred == ICmpInst::ICMP_ULE || !Offset->isZero();
+    // Limit = Bound - C (e.g. `0..arr.size-1`), as with Limit == Bound the
+    // check reuses the SSA value of Bound, but never an undef constant.
+    if (!isa<UndefValue>(Bound)) {
+      if (match(Limit, m_NUWSub(m_Specific(Bound), m_APInt(Offset))))
+        return Pred == ICmpInst::ICMP_ULE || !Offset->isZero();
+      // Signed: Limit <=s Bound, and Limit >= 0 makes it unsigned too.
+      if (LimitNonNeg &&
+          ((match(Limit, m_NSWSub(m_Specific(Bound), m_APInt(Offset))) &&
+            Offset->isNonNegative()) ||
+           (match(Limit, m_NSWAdd(m_Specific(Bound), m_APInt(Offset))) &&
+            Offset->isNonPositive())))
+        return Pred == ICmpInst::ICMP_ULE || !Offset->isZero();
+    }
 
     // simplifyICmpInst may choose a value for undef when comparing constants,
     // including in a select or phi arm. Only simplify well-defined operands.
@@ -633,17 +694,36 @@ struct ICmpOptimization {
 
       // On the guarded edge, a signed upper bound is also nonnegative
       // if the index is. Array length loads can establish this via !range.
+      bool LimitNonNeg = false;
       if (ICmpInst::isSigned(Pred)) {
-        if (!isKnownNonNegative(Index, DL))
-          continue;
+        // A dominating `Index >= 0` guard (or assume) also proves
+        // non-negativity, but only for a well-defined Index: each use of
+        // undef may pick a different value, so two guards on it do not
+        // combine (`i >=s 0` and `i <s 0` can both hold).
+        if (!isKnownNonNegative(Index, DL)) {
+          if (!isGuaranteedNotToBeUndefOrPoison(Index, nullptr, BI, &DT))
+            continue;
+          if (!isKnownNonNegative(Index, DL, 0, nullptr, BI, &DT)) {
+            Optional<bool> Implied = isImpliedByDomCondition(
+                ICmpInst::ICMP_SGE, Index,
+                ConstantInt::get(Index->getType(), 0), BI, DL);
+            if (!Implied || !*Implied)
+              continue;
+          }
+        }
         Pred = ICmpInst::getUnsignedPredicate(Pred);
+        // 0 <= Index <s (or <=s) Limit, so Limit is non-negative.
+        LimitNonNeg = Pred == ICmpInst::ICMP_ULT || Pred == ICmpInst::ICMP_ULE;
+      } else {
+        LimitNonNeg = isKnownNonNegative(Limit, DL, 0, nullptr, BI, &DT);
       }
       if (Pred != ICmpInst::ICMP_ULT && Pred != ICmpInst::ICMP_ULE)
         continue;
       // A non-strict guard needs a strictly larger final bound.
       auto BoundPred = Pred == ICmpInst::ICMP_ULT ? ICmpInst::ICMP_ULE
                                                   : ICmpInst::ICMP_ULT;
-      if (provesBound(BoundPred, Limit, Check->getOperand(1), BI, DL))
+      if (provesBound(BoundPred, Limit, Check->getOperand(1), BI, DL,
+                      LimitNonNeg))
         return true;
     }
     return false;

@@ -172,6 +172,68 @@ static Type *getMatchedType(Value *V, const DataLayout &DL, uint64_t Size) {
   return nullptr;
 }
 
+// Byte arrays have no static field types; Cangjie CodeGen uses them (and
+// lone i8 / { i8 } carriers) for erased generic payloads that may hold a
+// managed reference. Mirrors containsErasedI8Array in CJIRVerifier.cpp.
+static bool containsErasedI8Array(Type *T) {
+  if (!T)
+    return false;
+  if (auto *AT = dyn_cast<ArrayType>(T)) {
+    Type *Elt = AT->getElementType();
+    return Elt->isIntegerTy(8) || containsErasedI8Array(Elt);
+  }
+  if (auto *ST = dyn_cast<StructType>(T)) {
+    if (ST->isOpaque())
+      return false;
+    for (Type *Elt : ST->elements())
+      if (containsErasedI8Array(Elt))
+        return true;
+    return false;
+  }
+  if (auto *VT = dyn_cast<VectorType>(T))
+    return containsErasedI8Array(VT->getElementType());
+  return false;
+}
+
+// Opaque pointers give primitive copies no matched type. A copy of Size bytes
+// is still provably reference-free when its addrspace(0) underlying object is
+// a static alloca or a defined global whose layout holds no managed reference
+// and is not an erased byte carrier (unsized generic structs are emitted as
+// dynamic `alloca i8, %size` or byte arrays).
+static bool isRefFreeTransferOperand(Value *V, uint64_t Size) {
+  if (V->getType()->getPointerAddressSpace() != 0)
+    return false;
+  Value *Base = getUnderlyingObject(V);
+  Type *Ty = nullptr;
+  if (auto *AI = dyn_cast<AllocaInst>(Base)) {
+    if (AI->getMetadata(LLVMContext::MD_cj_agg) || !AI->isStaticAlloca() ||
+        AI->isArrayAllocation())
+      return false;
+    Ty = AI->getAllocatedType();
+  } else if (auto *GV = dyn_cast<GlobalVariable>(Base)) {
+    if (GV->isDeclaration())
+      return false;
+    Ty = GV->getValueType();
+  } else {
+    return false;
+  }
+  if (!Ty || !Ty->isSized() || Ty->isPointerTy() || containsGCPtrType(Ty) ||
+      containsErasedI8Array(Ty))
+    return false;
+  // A lone i8, possibly wrapped as { i8 } / { { i8 } }, is an erased carrier
+  // when the copy is wider than one byte.
+  Type *Peeled = Ty;
+  while (auto *ST = dyn_cast<StructType>(Peeled)) {
+    if (ST->isOpaque() || ST->getNumElements() != 1)
+      break;
+    Peeled = ST->getElementType(0);
+  }
+  if (Peeled->isIntegerTy(8) && Size > 1)
+    return false;
+  Type *CJTy = getCJPointeeType(Base);
+  return !CJTy || !containsGCPtrType(CJTy);
+}
+
 Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
   Align DstAlign = getKnownAlignment(MI->getRawDest(), DL, MI, &AC, &DT);
   MaybeAlign CopyDstAlign = MI->getDestAlign();
@@ -239,7 +301,9 @@ Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
     Type *Arg0T = getMatchedType(MI->getArgOperand(0), DL, Size);
     Type *Arg1T = getMatchedType(MI->getArgOperand(1), DL, Size);
     // An integer copy could hide a GC reference when neither layout is known.
-    if (!Arg0T && !Arg1T && MI->getRawDest()->getType()->isOpaquePointerTy())
+    if (!Arg0T && !Arg1T && MI->getRawDest()->getType()->isOpaquePointerTy() &&
+        !(isRefFreeTransferOperand(MI->getRawDest(), Size) &&
+          isRefFreeTransferOperand(MI->getRawSource(), Size)))
       return nullptr;
     if (Arg0T && Arg0T->isPointerTy() && Size == 8) { // 8: ptr size
       NewType = Arg0T;

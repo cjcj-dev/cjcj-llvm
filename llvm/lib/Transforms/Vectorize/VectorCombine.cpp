@@ -218,9 +218,18 @@ bool VectorCombine::vectorizeLoadInsert(Instruction &I) {
     Value *Base = getUnderlyingObject(SrcPtr, /*MaxLookup=*/0);
     Type *FieldTy = getCJPointeeType(SrcPtr);
     Type *BaseTy = getCJPointeeType(Base);
-    if (isGCPointerType(SrcPtr->getType()) || isGCPointerType(Base->getType()) ||
-        !FieldTy || !BaseTy || containsGCPtrType(FieldTy) ||
-        containsGCPtrType(BaseTy) || isMemoryContainsGCPtrType(SrcPtr->getType()))
+    // A primitive element load from a managed array (Array<Float64>, ...)
+    // only discards the extra lanes; it never materializes a reference.
+    Type *ScalarTy = Load->getType();
+    bool PrimitiveHeapLoad =
+        !ScalarTy->isPointerTy() && !containsGCPtrType(ScalarTy) &&
+        isGCPointerType(SrcPtr->getType()) && (!FieldTy || !containsGCPtrType(FieldTy)) &&
+        (!BaseTy || !containsGCPtrType(BaseTy));
+    if (!PrimitiveHeapLoad &&
+        (isGCPointerType(SrcPtr->getType()) || isGCPointerType(Base->getType()) ||
+         !FieldTy || !BaseTy || containsGCPtrType(FieldTy) ||
+         containsGCPtrType(BaseTy) ||
+         isMemoryContainsGCPtrType(SrcPtr->getType())))
       return false;
   }
 
