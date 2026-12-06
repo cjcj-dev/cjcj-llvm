@@ -14,7 +14,6 @@
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Optional.h"
-#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
@@ -39,6 +38,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar/InsertCJTBAA.h"
+#include <limits>
 
 #define DEBUG_TYPE "gc-live-analysis"
 
@@ -198,8 +198,45 @@ struct GCWrite {
 };
 } // end anonymous namespace
 
+static uint64_t getConstantMemorySize(Value *Size) {
+  auto *C = dyn_cast<ConstantInt>(Size);
+  return C && C->getValue().getActiveBits() <= 64 ? C->getZExtValue() : 0;
+}
+
+static uint64_t getLifetimeStartSize(const CallBase *II) {
+  auto *Size = cast<ConstantInt>(II->getArgOperand(0));
+  if (Size->isMinusOne())
+    return std::numeric_limits<uint64_t>::max();
+  return Size->isNegative() ? 0 : getConstantMemorySize(Size);
+}
+
+static Optional<GCWrite> getGCWriteRange(Value *Ptr, uint64_t Size,
+                                         const DataLayout &DL,
+                                         bool AllowNonInbounds = false) {
+  if (!Size || !Ptr->getType()->isPointerTy())
+    return None;
+  APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+  auto *AI = dyn_cast<AllocaInst>(
+      Ptr->stripAndAccumulateConstantOffsets(DL, Offset, AllowNonInbounds));
+  if (!AI || Offset.isNegative() || Offset.getActiveBits() > 63)
+    return None;
+  uint64_t Begin = Offset.getZExtValue();
+  if (Size > std::numeric_limits<uint64_t>::max() - Begin)
+    return None;
+  return GCWrite{AI, Begin, Size};
+}
+
+static bool coversAllGCFields(const GCWrite &Write,
+                              const MapVector<uint64_t, bool> &Layout,
+                              unsigned PtrSize) {
+  return llvm::all_of(Layout, [&](const auto &Field) {
+    return !Field.second || Write.covers(Field.first, PtrSize);
+  });
+}
+
 static Optional<GCWrite> getGCWrite(Instruction &I, const DataLayout &DL,
-                                    bool RequireZero) {
+                                    bool RequireZero,
+                                    bool AllowNonInbounds = true) {
   Value *Ptr;
   uint64_t Size;
   Type *StoreTy = nullptr;
@@ -221,25 +258,20 @@ static Optional<GCWrite> getGCWrite(Instruction &I, const DataLayout &DL,
           !cast<ConstantInt>(MS->getValue())->isZero())
         return None;
     }
-    auto *Len = dyn_cast<ConstantInt>(MI->getLength());
-    if (!Len || Len->getValue().getActiveBits() > 64)
-      return None;
     Ptr = MI->getRawDest();
-    Size = Len->getZExtValue();
+    Size = getConstantMemorySize(MI->getLength());
   } else {
     return None;
   }
 
-  APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
-  auto *AI = dyn_cast<AllocaInst>(
-      Ptr->stripAndAccumulateConstantOffsets(DL, Offset, true));
-  if (!AI || Offset.isNegative() || Offset.getActiveBits() > 63)
+  auto Write = getGCWriteRange(Ptr, Size, DL, AllowNonInbounds);
+  if (!Write)
     return None;
   // An aggregate store need not write padding in its own layout.
   if (StoreTy && StoreTy->isAggregateType() &&
-      (StoreTy != AI->getAllocatedType() || !Offset.isZero()))
+      (StoreTy != Write->AI->getAllocatedType() || Write->Offset != 0))
     return None;
-  return GCWrite{AI, Offset.getZExtValue(), Size};
+  return Write;
 }
 
 using StructDefineTy = MapVector<Value *, SetVector<Instruction *>>;
@@ -251,9 +283,7 @@ static void computeStructDefineSet(BasicBlock &BB, StructDefineTy &StructDefs,
     if (!Write || !AllocaData.Structs.count(Write->AI))
       continue;
     const auto &Layout = AllocaData.StructLayoutGCPtrMap[Write->AI];
-    if (llvm::all_of(Layout, [&](const auto &Field) {
-          return !Field.second || Write->covers(Field.first, DL.getPointerSize(1));
-        }))
+    if (coversAllGCFields(*Write, Layout, DL.getPointerSize(1)))
       StructDefs[Write->AI].insert(&I);
   }
 }
@@ -631,10 +661,9 @@ FieldInfo *StructLiveAnalysis::getStackFieldInfo(Value *Ptr) {
   // of its fields must not kill the pointees recorded for the other fields.
   if (AllocaData.LargeStructs.contains(Base))
     return getFieldInfo(Base, -1);
-  APInt Offsets(DL.getIndexSizeInBits(0), 0);
-  Value *PtrBase = Ptr->stripPointerCasts()->stripAndAccumulateConstantOffsets(
-      DL, Offsets, false);
-  if (PtrBase != Base)
+  APInt Offsets(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+  Value *PtrBase = Ptr->stripAndAccumulateConstantOffsets(DL, Offsets, false);
+  if (PtrBase != Base || Offsets.isNegative() || Offsets.getActiveBits() > 31)
     return getFieldInfo(Base, -1);
   return getFieldInfo(Base, static_cast<int>(Offsets.getZExtValue()));
 }
@@ -750,8 +779,9 @@ void StructLiveAnalysis::insertInitializerAfterLifetime(Value *V,
   AllocaInst *AI = cast<AllocaInst>(V);
   Type *AllocaType = AI->getAllocatedType();
   if (AllocaType->isStructTy()) {
+    uint64_t Size = DL.getTypeAllocSize(AllocaType).getFixedSize();
     CallInst *Call = IRB.CreateMemSet(CI->getArgOperand(1), IRB.getInt8(0),
-                                      CI->getArgOperand(0), Align(8), false);
+                                     Size, Align(8), false);
     Call->setDebugLoc(CI->getDebugLoc());
     InsertedMemset.insert(CI);
   } else if (AllocaType->isPointerTy()) {
@@ -767,7 +797,6 @@ void StructLiveAnalysis::moveInitializerAfterLifetime(Value *V, Instruction *I,
                                                       CallInst *CI) {
   if (CallInst *MI = dyn_cast<CallInst>(I)) {
     MI->setArgOperand(0, CI->getArgOperand(1));
-    MI->setArgOperand(2, CI->getArgOperand(0));
     MI->moveAfter(CI);
     MI->setDebugLoc(CI->getDebugLoc());
   } else if (StoreInst *SI = dyn_cast<StoreInst>(I)) {
@@ -791,7 +820,10 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
     if (CallInst *CI = dyn_cast<CallInst>(&I)) {
       if (CI->getIntrinsicID() == Intrinsic::lifetime_start) {
         Value *Base = CI->getArgOperand(1)->stripPointerCasts();
-        if (isa<AllocaInst>(Base) && memoryContainsGCPtr(Base)) {
+        auto *AI = dyn_cast<AllocaInst>(Base);
+        if (AI && memoryContainsGCPtr(Base) &&
+            getLifetimeStartSize(CI) >=
+                DL.getTypeAllocSize(AI->getAllocatedType()).getFixedSize()) {
           LifetimeStarts[Base].push_back(CI);
         }
       } else if (CI->getIntrinsicID() == Intrinsic::memset) {
@@ -1302,42 +1334,53 @@ void StructLiveAnalysis::addGCFieldsByMemory(Value *V,
   if (!isStackContainGCPtr(Ptr, Size))
     return;
 
-  if (Size > 0) {
-    APInt Offsets(DL.getIndexSizeInBits(0), 0);
-    Value *PtrBase = V->stripAndAccumulateConstantOffsets(DL, Offsets, false);
-    // If it is a alloca instruction, record the range of gc fields in the base.
-    if (isa<AllocaInst>(PtrBase)) {
-      uint64_t Begin = Offsets.getZExtValue();
-      uint64_t End = Begin + Size;
-      addGCFields(PtrBase, AllocaSet, Begin, End);
-      return;
-    }
+  if (auto Range = getGCWriteRange(V, Size, DL)) {
+    // A read can use a field even when it starts within the pointer.
+    uint64_t Prefix = DL.getPointerSize(1) - 1;
+    uint64_t Begin = Range->Offset - std::min(Range->Offset, Prefix);
+    addGCFields(Range->AI, AllocaSet, Begin, Range->Offset + Size);
+    return;
   }
 
   // Otherwise, record the all gc fields of the base.
   addGCFieldsByBase(Ptr, AllocaSet);
 }
 
-void StructLiveAnalysis::getGCFieldInfos(Value *Base,
-                                         SmallVectorImpl<FieldInfo *> &Fields) {
-  auto *AI = dyn_cast<AllocaInst>(Base);
-  if (!AI)
+void StructLiveAnalysis::addGCFieldDefsByMemory(
+    Value *V, SetVector<FieldInfo *> &AllocaDefs, uint64_t Size) {
+  // An unresolved destination or extent cannot prove any field is overwritten.
+  if (auto Write = getGCWriteRange(V, Size, DL))
+    addGCFieldDefs(Write->AI, Write->Offset, Write->Size, AllocaDefs);
+}
+
+void StructLiveAnalysis::addGCFieldDefs(
+    AllocaInst *AI, uint64_t Begin, uint64_t Size,
+    SetVector<FieldInfo *> &AllocaDefs) {
+  const unsigned PtrSize = DL.getPointerSize(1);
+  if (Size < PtrSize)
     return;
 
-  if (AI->getAllocatedType()->isPointerTy()) {
-    Fields.push_back(getFieldInfo(Base, 0));
+  if (isGCPointerType(AI->getAllocatedType())) {
+    if (Begin == 0)
+      AllocaDefs.insert(getFieldInfo(AI, 0));
     return;
   }
 
-  // Keep precise field keys even for large structs.  A copy only affects the
-  // copied range, and whole-object liveness is expanded later at the GC point.
-  auto It = AllocaData.StructLayoutGCPtrMap.find(Base);
+  auto It = AllocaData.StructLayoutGCPtrMap.find(AI);
   if (It == AllocaData.StructLayoutGCPtrMap.end())
     return;
-  for (auto &Pair : It->second) {
-    if (Pair.second)
-      Fields.push_back(getFieldInfo(Base, static_cast<int>(Pair.first)));
+
+  GCWrite Write{AI, Begin, Size};
+  if (AllocaData.LargeStructs.contains(AI)) {
+    if (coversAllGCFields(Write, It->second, PtrSize))
+      AllocaDefs.insert(getFieldInfo(AI, -1));
+    return;
   }
+
+  for (const auto &Field : It->second)
+    if (Field.second && Field.first <= std::numeric_limits<int>::max() &&
+        Write.covers(Field.first, PtrSize))
+      AllocaDefs.insert(getFieldInfo(AI, static_cast<int>(Field.first)));
 }
 
 void StructLiveAnalysis::getGCFieldInfosInRange(
@@ -1357,7 +1400,8 @@ void StructLiveAnalysis::getGCFieldInfosInRange(
   if (LayoutIt == AllocaData.StructLayoutGCPtrMap.end())
     return;
   for (auto &Pair : LayoutIt->second) {
-    if (!Pair.second || Pair.first < Begin || Pair.first >= End)
+    if (!Pair.second || Pair.first < Begin || Pair.first >= End ||
+        Pair.first > std::numeric_limits<int>::max())
       continue;
     Fields.push_back(getFieldInfo(Base, static_cast<int>(Pair.first)));
   }
@@ -1383,12 +1427,10 @@ void StructLiveAnalysis::collectStackFieldPointees(
 
   Value *Base = findMemoryBasePointer(V);
   SmallVector<FieldInfo *, 16> Fields;
-  if (isa<AllocaInst>(Base) && Size > 0) {
-    APInt Offsets(DL.getIndexSizeInBits(0), 0);
-    if (V->stripAndAccumulateConstantOffsets(DL, Offsets, false) == Base) {
-      uint64_t Begin = Offsets.getZExtValue();
-      getGCFieldInfosInRange(Base, Begin, Begin + Size, Fields);
-    }
+  if (auto Range = getGCWriteRange(V, Size, DL)) {
+    uint64_t Prefix = DL.getPointerSize(1) - 1;
+    uint64_t Begin = Range->Offset - std::min(Range->Offset, Prefix);
+    getGCFieldInfosInRange(Range->AI, Begin, Range->Offset + Size, Fields);
   }
   if (Fields.empty()) {
     SmallVector<Value *, 4> Bases;
@@ -1417,74 +1459,38 @@ void StructLiveAnalysis::collectStackFieldPointees(
     Pointees.set_union(WholeIt->second);
 }
 
-void StructLiveAnalysis::setStackPointees(StackPointeeState &State,
+void StructLiveAnalysis::addStackPointees(StackPointeeState &State,
                                           FieldInfo *Field,
                                           const SetVector<Value *> &Pointees) {
-  if (Pointees.empty()) {
-    if (Field->Offset != -1)
-      State.erase(Field);
-    return;
-  }
-
-  if (Field->Offset == -1) {
-    // A large struct is represented by a single whole-object entry.  A store
-    // to one field cannot invalidate the other fields, so keep the old
-    // pointees and add the new ones.
-    SetVector<Value *> &Current = State[Field];
-    Current.set_union(Pointees);
-    return;
-  }
-  State[Field] = Pointees;
+  if (!Pointees.empty())
+    State[Field].set_union(Pointees);
 }
 
 void StructLiveAnalysis::clearStackPointees(StackPointeeState &State,
                                             Value *Ptr, uint64_t Size) {
-  if (!isa<PointerType>(Ptr->getType()))
+  if (State.empty())
+    return;
+  auto Write = getGCWriteRange(Ptr, Size, DL);
+  const unsigned PtrSize = DL.getPointerSize(1);
+  if (!Write || Write->Size < PtrSize)
     return;
 
-  Value *Base = findMemoryBasePointer(Ptr);
-  SmallVector<Value *, 4> Bases;
-  if (isa<AllocaInst>(Base)) {
-    Bases.push_back(Base);
-  } else {
-    SetVector<Value *> Allocas;
-    findAllocaInsts(Ptr, Allocas);
-    Bases.append(Allocas.begin(), Allocas.end());
-  }
-  if (Bases.empty())
-    return;
-
-  bool HasRange = Size > 0;
-  uint64_t Begin = 0;
-  uint64_t End = 0;
-  if (HasRange && isa<AllocaInst>(Base)) {
-    APInt Offsets(DL.getIndexSizeInBits(0), 0);
-    Value *PtrBase = Ptr->stripAndAccumulateConstantOffsets(DL, Offsets, false);
-    if (PtrBase == Base) {
-      Begin = Offsets.getZExtValue();
-      End = Begin + Size;
-    } else {
-      HasRange = false;
-    }
-  } else if (HasRange) {
-    HasRange = false;
-  }
+  auto CoversWhole = [&] {
+    if (isGCPointerType(Write->AI->getAllocatedType()))
+      return Write->covers(0, PtrSize);
+    auto It = AllocaData.StructLayoutGCPtrMap.find(Write->AI);
+    return It != AllocaData.StructLayoutGCPtrMap.end() &&
+           coversAllGCFields(*Write, It->second, PtrSize);
+  };
 
   SmallVector<FieldInfo *, 16> ToErase;
-  for (auto &Entry : State) {
+  for (const auto &Entry : State) {
     FieldInfo *Field = Entry.first;
-    if (!llvm::is_contained(Bases, Field->V))
+    if (Field->V != Write->AI)
       continue;
-    if (Field->Offset == -1) {
-      // A whole-object entry cannot represent a partial overwrite.  Keep it
-      // unless the entire object is being cleared.
-      if (HasRange)
-        continue;
-    } else if (HasRange && (Field->Offset < static_cast<int>(Begin) ||
-                            Field->Offset >= static_cast<int>(End))) {
-      continue;
-    }
-    ToErase.push_back(Field);
+    if (Field->Offset == -1 ? CoversWhole()
+                            : Write->covers(Field->Offset, PtrSize))
+      ToErase.push_back(Field);
   }
   for (FieldInfo *Field : ToErase)
     State.erase(Field);
@@ -1492,94 +1498,69 @@ void StructLiveAnalysis::clearStackPointees(StackPointeeState &State,
 
 void StructLiveAnalysis::copyStackPointees(StackPointeeState &State, Value *Dst,
                                            Value *Src, uint64_t Size) {
-  if (!isa<PointerType>(Dst->getType()))
+  if (State.empty())
     return;
 
-  Value *DstBase = findMemoryBasePointer(Dst);
-  Value *SrcBase = findMemoryBasePointer(Src);
-  if (!isa<AllocaInst>(DstBase)) {
-    clearStackPointees(State, Dst, Size);
-    return;
-  }
-
-  bool HasRange = Size > 0;
-  uint64_t DstBegin = 0;
-  uint64_t SrcBegin = 0;
-  if (HasRange) {
-    APInt DstOffsets(DL.getIndexSizeInBits(0), 0);
-    if (Dst->stripAndAccumulateConstantOffsets(DL, DstOffsets, false) !=
-        DstBase)
-      HasRange = false;
-    else
-      DstBegin = DstOffsets.getZExtValue();
-  }
-  if (HasRange) {
-    APInt SrcOffsets(DL.getIndexSizeInBits(0), 0);
-    if (!isa<AllocaInst>(SrcBase) || Src->stripAndAccumulateConstantOffsets(
-                                         DL, SrcOffsets, false) != SrcBase)
-      HasRange = false;
-    else
-      SrcBegin = SrcOffsets.getZExtValue();
-  }
-
-  if (!HasRange) {
-    // The copied range is unknown.  Conservatively attach every pointee that
-    // the source may hold to every destination GC field.
+  auto DstRange = getGCWriteRange(Dst, Size, DL);
+  auto SrcRange = getGCWriteRange(Src, Size, DL);
+  if (!DstRange || !SrcRange) {
+    // Keep the existing pointees and record the copy as a possible write to
+    // any GC field of each destination alloca.
+    auto GetBases = [&](Value *Ptr, SetVector<Value *> &Bases) {
+      Value *Base = findMemoryBasePointer(Ptr);
+      if (isa<AllocaInst>(Base))
+        Bases.insert(Base);
+      else
+        collectStackObjectPointees(Base, Bases);
+    };
+    SetVector<Value *> SrcBases;
+    GetBases(Src, SrcBases);
     SetVector<Value *> Pointees;
-    SmallVector<Value *, 4> SrcBases;
-    if (isa<AllocaInst>(SrcBase))
-      SrcBases.push_back(SrcBase);
-    else {
-      SetVector<Value *> Allocas;
-      findAllocaInsts(Src, Allocas);
-      SrcBases.append(Allocas.begin(), Allocas.end());
-    }
-    for (auto &Entry : State) {
-      if (!llvm::is_contained(SrcBases, Entry.first->V))
-        continue;
-      Pointees.set_union(Entry.second);
-    }
+    for (const auto &Entry : State)
+      if (SrcBases.contains(Entry.first->V))
+        Pointees.set_union(Entry.second);
 
-    clearStackPointees(State, Dst, 0);
-    SmallVector<FieldInfo *, 8> DstFields;
-    getGCFieldInfos(DstBase, DstFields);
-    for (FieldInfo *Field : DstFields)
-      setStackPointees(State, Field, Pointees);
+    SetVector<Value *> DstBases;
+    GetBases(Dst, DstBases);
+    for (Value *Base : DstBases)
+      addStackPointees(State, getFieldInfo(Base, -1), Pointees);
     return;
   }
 
+  uint64_t DstBegin = DstRange->Offset;
+  uint64_t SrcBegin = SrcRange->Offset;
+  uint64_t Prefix = DL.getPointerSize(1) - 1;
   SmallVector<FieldInfo *, 8> DstFields;
-  getGCFieldInfosInRange(DstBase, DstBegin, DstBegin + Size, DstFields);
+  getGCFieldInfosInRange(DstRange->AI, DstBegin - std::min(DstBegin, Prefix),
+                         DstBegin + Size, DstFields);
 
   SmallVector<std::pair<FieldInfo *, SetVector<Value *>>, 8> NewValues;
+  auto WholeIt = State.find(getFieldInfo(SrcRange->AI, -1));
   for (FieldInfo *DstField : DstFields) {
-    if (DstField->Offset == -1)
-      continue;
-    int64_t SrcOffset = static_cast<int64_t>(SrcBegin) +
-                        (static_cast<int64_t>(DstField->Offset) -
-                         static_cast<int64_t>(DstBegin));
-    if (SrcOffset < 0)
-      continue;
-    FieldInfo *SrcField = getFieldInfo(SrcBase, static_cast<int>(SrcOffset));
+    uint64_t DstOffset = DstField->Offset;
     SetVector<Value *> Pointees;
-    auto It = State.find(SrcField);
-    if (It != State.end())
-      Pointees = It->second;
-    // A variable-index store is recorded against the whole source object.  A
-    // later fixed-range copy may still copy that field, so include the
-    // unknown-offset pointees as well.
-    auto WholeIt = State.find(getFieldInfo(SrcBase, -1));
+    if (DstOffset >= DstBegin || DstBegin - DstOffset <= SrcBegin) {
+      uint64_t SrcOffset = DstOffset >= DstBegin
+                               ? SrcBegin + (DstOffset - DstBegin)
+                               : SrcBegin - (DstBegin - DstOffset);
+      if (SrcOffset <= std::numeric_limits<int>::max()) {
+        auto It =
+            State.find(getFieldInfo(SrcRange->AI, static_cast<int>(SrcOffset)));
+        if (It != State.end())
+          Pointees = It->second;
+      }
+    }
+    // An unknown-offset source write may overlap this fixed-range copy.
     if (WholeIt != State.end())
       Pointees.set_union(WholeIt->second);
-    NewValues.push_back({DstField, Pointees});
+    if (!Pointees.empty())
+      NewValues.emplace_back(DstField, std::move(Pointees));
   }
 
+  // Read all source entries before clearing any of the destination entries.
   clearStackPointees(State, Dst, Size);
-  for (auto &Entry : NewValues) {
-    if (Entry.second.empty())
-      continue;
-    setStackPointees(State, Entry.first, Entry.second);
-  }
+  for (const auto &Entry : NewValues)
+    addStackPointees(State, Entry.first, Entry.second);
 }
 
 bool StructLiveAnalysis::isFieldLive(FieldInfo *Field,
@@ -1626,9 +1607,7 @@ void StructLiveAnalysis::addConditionalPublishUses(
     return;
   case Intrinsic::memcpy:
   case Intrinsic::memmove: {
-    uint64_t Size = 0;
-    if (auto *C = dyn_cast<ConstantInt>(II->getArgOperand(2)))
-      Size = C->getZExtValue();
+    uint64_t Size = getConstantMemorySize(II->getArgOperand(2));
     FieldInfo *Dst = getStackFieldInfo(II->getArgOperand(0));
     if (!Dst || !isFieldLive(Dst, LiveAfter))
       return;
@@ -1712,20 +1691,17 @@ void StructLiveAnalysis::applyStackPointeeTransfer(Instruction *I,
     if (!isStackContainGCPtr(Ptr))
       return;
 
-    Type *ValType = SI->getValueOperand()->getType();
-    const Triple TT(SI->getModule()->getTargetTriple());
-    if (ValType->isPointerTy() || ValType->isIntegerTy(64) ||
-        (TT.isARM() && ValType->isIntegerTy(32))) {
-      FieldInfo *Field = getStackFieldInfo(Ptr);
-      if (!Field)
-        return;
-      State.erase(Field);
+    if (auto Write = getGCWrite(*SI, DL, /*RequireZero=*/false,
+                                /*AllowNonInbounds=*/false))
+      clearStackPointees(State, Ptr, Write->Size);
+
+    Value *Stored = SI->getValueOperand();
+    if (Stored->getType()->isPointerTy()) {
       SetVector<Value *> Pointees;
-      if (ValType->isPointerTy())
-        collectStackObjectPointees(SI->getValueOperand(), Pointees);
-      setStackPointees(State, Field, Pointees);
-    } else {
-      clearStackPointees(State, Ptr, 0);
+      if (FieldInfo *Field = getStackFieldInfo(Ptr)) {
+        collectStackObjectPointees(Stored, Pointees);
+        addStackPointees(State, Field, Pointees);
+      }
     }
     return;
   }
@@ -1746,31 +1722,33 @@ void StructLiveAnalysis::applyStackPointeeTransfer(Instruction *I,
     FieldInfo *Field = getBarrierFieldInfo(Ptr);
     if (!Field)
       return;
-    State.erase(Field);
+    clearStackPointees(State, Ptr, DL.getPointerSize(1));
     SetVector<Value *> Pointees;
     collectStackObjectPointees(getValueArg(II), Pointees);
-    setStackPointees(State, Field, Pointees);
+    addStackPointees(State, Field, Pointees);
     return;
   }
   case Intrinsic::memcpy:
   case Intrinsic::memmove: {
-    uint64_t Size = 0;
-    if (auto *C = dyn_cast<ConstantInt>(II->getArgOperand(2)))
-      Size = C->getZExtValue();
+    auto *Len = dyn_cast<ConstantInt>(II->getArgOperand(2));
+    if (Len && Len->isZero())
+      return;
+    uint64_t Size = getConstantMemorySize(II->getArgOperand(2));
     copyStackPointees(State, II->getArgOperand(0), II->getArgOperand(1), Size);
     return;
   }
   case Intrinsic::memset:
   case Intrinsic::cj_memset: {
-    uint64_t Size = 0;
-    if (auto *C = dyn_cast<ConstantInt>(II->getArgOperand(2)))
-      Size = C->getZExtValue();
-    clearStackPointees(State, II->getArgOperand(0), Size);
+    clearStackPointees(State, II->getArgOperand(0),
+                       getConstantMemorySize(II->getArgOperand(2)));
     return;
   }
-  case Intrinsic::lifetime_start:
-    clearStackPointees(State, II->getArgOperand(1), 0);
+  case Intrinsic::lifetime_start: {
+    Value *Base = II->getArgOperand(1)->stripPointerCasts();
+    if (isa<AllocaInst>(Base))
+      clearStackPointees(State, Base, getLifetimeStartSize(II));
     return;
+  }
   }
 }
 
@@ -1872,34 +1850,13 @@ void StructLiveAnalysis::visitMemoryStore(StoreInst *SI,
                                           SetVector<FieldInfo *> &AllocaDefs,
                                           SetVector<FieldInfo *> &AllocaUses) {
   Value *Ptr = SI->getPointerOperand();
-  if (!isStackContainGCPtr(Ptr)) {
-    return;
-  }
+  if (auto Write = getGCWrite(*SI, DL, /*RequireZero=*/false,
+                              /*AllowNonInbounds=*/false))
+    addGCFieldDefs(Write->AI, Write->Offset, Write->Size, AllocaDefs);
 
-  Type *ValType = SI->getValueOperand()->getType();
-  // On 32-bit ARM a pointer is 4 bytes, so a `store i32` (e.g. zeroing the
-  // payload field) can define a GC field. Route it through the pointer/i64
-  // branch so it is recorded as a def; otherwise the else branch skips it as
-  // a partial store and the GC scans stale data (SIGSEGV on a null gctib).
-  const Triple TT(SI->getModule()->getTargetTriple());
-  if (ValType->isPointerTy() || ValType->isIntegerTy(64) ||
-      (TT.isArch32Bit() && ValType->isIntegerTy(32))) {
-    FieldInfo *Field = getStackFieldInfo(Ptr);
-    if (!Field)
-      return;
-    Value *Base = Field->V;
-    if (isa<AllocaInst>(Base) || isa<Argument>(Base))
-      AllocaDefs.insert(Field);
-    if (ValType->isPointerTy())
-      addStoredPointeeFields(SI->getValueOperand(), AllocaUses);
-  } else {
-    Value *BasePtr = findMemoryBasePointer(Ptr);
-    // Only if the PointerType and ValueType of Store Inst are equal,
-    // we consider this store inst to be a define point.
-    // And do nothing for partial store.
-    if (ValType == getCJPointeeType(BasePtr))
-      addGCFieldsByMemory(BasePtr, AllocaDefs);
-  }
+  if (SI->getValueOperand()->getType()->isPointerTy() &&
+      isStackContainGCPtr(Ptr) && getStackFieldInfo(Ptr))
+    addStoredPointeeFields(SI->getValueOperand(), AllocaUses);
 }
 
 void StructLiveAnalysis::visitMemoryIntrinsic(
@@ -1911,78 +1868,56 @@ void StructLiveAnalysis::visitMemoryIntrinsic(
     break;
   // cj.gcwrite.static.struct(AS(0) *dstPtr, AS(0) *srcPtr, size)
   case Intrinsic::cj_gcwrite_static_struct: {
-    uint64_t MemSize = 0;
-    if (auto Size = dyn_cast<ConstantInt>(getSize(II))) {
-      MemSize = Size->getZExtValue();
-    }
+    uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
     break;
   }
   // cj.gcwrite.struct(AS(1) *basePtr, AS(1) *dstPtr, anyAS *srcPtr, size)
   case Intrinsic::cj_gcwrite_struct: {
-    uint64_t MemSize = 0;
-    if (auto Size = dyn_cast<ConstantInt>(getSize(II))) {
-      MemSize = Size->getZExtValue();
-    }
+    uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
     break;
   }
   // cj.gcread.static.struct(AS(0) *dstPtr, AS(0) *srcPtr, size)
   case Intrinsic::cj_gcread_static_struct: {
-    uint64_t MemSize = 0;
-    if (auto Size = dyn_cast<ConstantInt>(getSize(II))) {
-      MemSize = Size->getZExtValue();
-    }
-    addGCFieldsByMemory(getDest(II), AllocaDefs, MemSize);
+    uint64_t MemSize = getConstantMemorySize(getSize(II));
+    addGCFieldDefsByMemory(getDest(II), AllocaDefs, MemSize);
     break;
   }
   // cj.gcread.struct(AS(0) *dstPtr, AS(1) *basePtr, AS(1) *srcPtr, size)
   case Intrinsic::cj_gcread_struct: {
-    uint64_t MemSize = 0;
-    if (auto Size = dyn_cast<ConstantInt>(getSize(II))) {
-      MemSize = Size->getZExtValue();
-    }
-    addGCFieldsByMemory(getDest(II), AllocaDefs, MemSize);
+    uint64_t MemSize = getConstantMemorySize(getSize(II));
+    addGCFieldDefsByMemory(getDest(II), AllocaDefs, MemSize);
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
     break;
   }
   case Intrinsic::memcpy:
   case Intrinsic::memmove: {
-    uint64_t MemSize = 0;
-    if (auto Size = dyn_cast<ConstantInt>(II->getArgOperand(2))) {
-      MemSize = Size->getZExtValue();
-    }
-    addGCFieldsByMemory(II->getArgOperand(0), AllocaDefs, MemSize);
+    uint64_t MemSize = getConstantMemorySize(II->getArgOperand(2));
+    addGCFieldDefsByMemory(II->getArgOperand(0), AllocaDefs, MemSize);
     addGCFieldsByMemory(II->getArgOperand(1), AllocaUses, MemSize);
     break;
   }
   case Intrinsic::memset: {
-    uint64_t MemSize = 0;
-    if (auto Size = dyn_cast<ConstantInt>(II->getArgOperand(2))) {
-      MemSize = Size->getZExtValue();
-    }
-    addGCFieldsByMemory(II->getArgOperand(0), AllocaDefs, MemSize);
+    uint64_t MemSize = getConstantMemorySize(II->getArgOperand(2));
+    addGCFieldDefsByMemory(II->getArgOperand(0), AllocaDefs, MemSize);
     break;
   }
   case Intrinsic::cj_array_copy_ref:
   case Intrinsic::cj_array_copy_struct:
   case Intrinsic::cj_array_copy_generic: {
-    uint64_t MemSize = 0;
-    if (auto Size = dyn_cast<ConstantInt>(getSize(II))) {
-      MemSize = Size->getZExtValue();
-    }
-    addGCFieldsByMemory(getDest(II), AllocaDefs, MemSize);
+    uint64_t MemSize = getConstantMemorySize(getSize(II));
+    addGCFieldDefsByMemory(getDest(II), AllocaDefs, MemSize);
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
     break;
   }
-  case Intrinsic::lifetime_start:
-    // lifetime_start means the begin of using a stack ptr.
-    // we treat this ptr as a kill
-    addGCFieldsByMemory(II->getArgOperand(1), AllocaDefs);
+  case Intrinsic::lifetime_start: {
+    Value *Base = II->getArgOperand(1)->stripPointerCasts();
+    if (isa<AllocaInst>(Base))
+      addGCFieldDefsByMemory(Base, AllocaDefs, getLifetimeStartSize(II));
     break;
+  }
   case Intrinsic::lifetime_end:
-    // lifetime_start means the end of using a stack ptr.
-    // we do nothing here
     break;
   }
 }
@@ -2323,18 +2258,11 @@ static void sinkEntryStructInitializers(Function &F, DominatorTree &DT,
     SmallDenseSet<int64_t, 8> CoveredGCOffsets;
     const auto &GCPtrMap = AllocaData.StructLayoutGCPtrMap[AI];
     for (Instruction *Init : Inits) {
-      auto *SI = dyn_cast<StoreInst>(Init);
-      auto *MS = SI ? nullptr : cast<MemSetInst>(Init);
-      Value *Ptr = SI ? SI->getPointerOperand() : MS->getRawDest();
       auto Write = getGCWrite(*Init, DL, /*RequireZero=*/true);
       if (!Write || Write->AI != AI) {
         Bail = true;
         break;
       }
-      // A previous lookup may have cached the destination without a size.
-      if (MS && !DefAnalysis.isStackContainGCPtr(Ptr->stripPointerCasts()))
-        continue;
-
       SetVector<FieldInfo *> Defs, UsesIgnored;
       DefAnalysis.hasMemoryDefineOrUseValue(Init, Defs, UsesIgnored);
       for (FieldInfo *Field : Defs) {

@@ -277,6 +277,9 @@ public:
   void addGCFieldsByMemory(Value *V, SetVector<FieldInfo *> &AllocaSet,
                            uint64_t Size = 0);
 
+  void addGCFieldDefsByMemory(Value *V, SetVector<FieldInfo *> &AllocaDefs,
+                              uint64_t Size);
+
   void visitMemoryLoad(LoadInst *LI, SetVector<FieldInfo *> &AllocaUses);
 
   void visitMemoryStore(StoreInst *SI, SetVector<FieldInfo *> &AllocaDefs,
@@ -305,8 +308,6 @@ public:
   bool mergeStackPointeeState(StackPointeeState &Dst,
                               const StackPointeeState &Src);
 
-  void getGCFieldInfos(Value *Base, SmallVectorImpl<FieldInfo *> &Fields);
-
   void getGCFieldInfosInRange(Value *Base, uint64_t Begin, uint64_t End,
                               SmallVectorImpl<FieldInfo *> &Fields);
 
@@ -315,7 +316,7 @@ public:
   void collectStackFieldPointees(Instruction *I, Value *V, uint64_t Size,
                                  SetVector<Value *> &Pointees);
 
-  void setStackPointees(StackPointeeState &State, FieldInfo *Field,
+  void addStackPointees(StackPointeeState &State, FieldInfo *Field,
                         const SetVector<Value *> &Pointees);
 
   void clearStackPointees(StackPointeeState &State, Value *Ptr, uint64_t Size);
@@ -369,6 +370,9 @@ public:
   SmallSet<Value *, 8> StackPointeeObjects;
 
 private:
+  void addGCFieldDefs(AllocaInst *AI, uint64_t Begin, uint64_t Size,
+                      SetVector<FieldInfo *> &AllocaDefs);
+
   const DataLayout &DL;
   AllocaAnalysisData &AllocaData;
   // Cache All fieldinfo data and clear it after active variable analysis.
