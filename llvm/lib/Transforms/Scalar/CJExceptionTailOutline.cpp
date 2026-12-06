@@ -113,13 +113,9 @@ public:
   }
 
 private:
-  enum class TailCallRole { Allocate, Construct, Throw };
-
-  // Helpers use the ordinary C ABI. The constructor's String parameter, for
-  // example, can carry readonly and nocapture, which only describe the
-  // original call. Keep rejecting attributes that affect value passing.
-  static bool hasOrdinaryCallABI(const CallInst *CI, TailCallRole Role) {
-    (void)Role;
+  // Helpers recreate calls with the ordinary C ABI and drop call-site
+  // attributes. Allow only parameter and return attributes safe to drop.
+  static bool hasOrdinaryCallABI(const CallInst *CI) {
     const auto *Callee = dyn_cast<Function>(CI->getCalledOperand());
     if (!Callee || CI->getCallingConv() != CallingConv::C ||
         Callee->getCallingConv() != CallingConv::C ||
@@ -128,47 +124,44 @@ private:
         CI->getFunctionType()->isVarArg() || CI->hasOperandBundles() ||
         CI->isMustTailCall() || CI->isConvergent() ||
         CI->hasFnAttr(Attribute::NoDuplicate) ||
-        CI->hasFnAttr(Attribute::ReturnsTwice))
+        CI->hasFnAttr(Attribute::ReturnsTwice) ||
+        CI->hasFnAttr(Attribute::StrictFP) || CI->hasFnAttr(Attribute::NoMerge) ||
+        CI->hasFnAttr("no_callee_saved_registers") ||
+        CI->hasFnAttr("no_caller_saved_registers"))
       return false;
-    // Only attributes that change how a value is passed or returned matter:
-    // the helper re-creates every call with the plain C ABI and drops the
-    // remaining (optimizer inferred) attributes such as noundef, nonnull,
-    // dereferenceable, align, nocapture or readonly. Dropping those only
-    // weakens the facts the backend may assume, so it is always sound.
-    auto IsABIAttr = [](Attribute Attr) {
-      // Unknown string attributes may carry frontend specific value-passing
-      // contracts; keep them out of the shared helper.
+    auto IsDroppableAttr = [](Attribute Attr) {
       if (Attr.isStringAttribute())
-        return true;
+        return false;
       switch (Attr.getKindAsEnum()) {
-      case Attribute::ByVal:
-      case Attribute::ByRef:
-      case Attribute::StructRet:
-      case Attribute::InReg:
-      case Attribute::Nest:
-      case Attribute::SwiftSelf:
-      case Attribute::SwiftError:
-      case Attribute::SwiftAsync:
-      case Attribute::InAlloca:
-      case Attribute::Preallocated:
-      case Attribute::SExt:
-      case Attribute::ZExt:
-      case Attribute::ElementType:
+      case Attribute::NoUndef:
+      case Attribute::NonNull:
+      case Attribute::Alignment:
+      case Attribute::Dereferenceable:
+      case Attribute::DereferenceableOrNull:
+      case Attribute::NoAlias:
+      case Attribute::NoCapture:
+      case Attribute::NoFree:
+      case Attribute::ReadNone:
+      case Attribute::ReadOnly:
+      case Attribute::WriteOnly:
+      case Attribute::Returned:
+      case Attribute::AllocAlign:
+      case Attribute::AllocatedPointer:
         return true;
       default:
         return false;
       }
     };
-    auto HasArgumentABI = [CI, &IsABIAttr](AttributeList Attrs) {
-      if (llvm::any_of(Attrs.getRetAttrs(), IsABIAttr))
-        return true;
+    auto HasOnlyDroppableAttrs = [CI, &IsDroppableAttr](AttributeList Attrs) {
+      if (!llvm::all_of(Attrs.getRetAttrs(), IsDroppableAttr))
+        return false;
       for (unsigned I = 0, E = CI->arg_size(); I < E; ++I)
-        if (llvm::any_of(Attrs.getParamAttrs(I), IsABIAttr))
-          return true;
-      return false;
+        if (!llvm::all_of(Attrs.getParamAttrs(I), IsDroppableAttr))
+          return false;
+      return true;
     };
-    return !HasArgumentABI(CI->getAttributes()) &&
-           !HasArgumentABI(Callee->getAttributes());
+    return HasOnlyDroppableAttrs(CI->getAttributes()) &&
+           HasOnlyDroppableAttrs(Callee->getAttributes());
   }
 
   // Keep the canonical typed constructor shapes. When the IR uses opaque
@@ -544,8 +537,7 @@ private:
   bool tryExtractFactoryTail(CallInst *ThrowCI, CallInst *FactoryCall) {
     // The object must feed the throw and nothing else, otherwise erasing the
     // call would drop the value another instruction still needs.
-    if (FactoryCall->getNumUses() != 1 ||
-        !hasOrdinaryCallABI(FactoryCall, TailCallRole::Construct))
+    if (FactoryCall->getNumUses() != 1 || !hasOrdinaryCallABI(FactoryCall))
       return false;
     // The helper moves the factory call next to the throw, so the tail has to
     // be one self contained cold block.
@@ -600,7 +592,7 @@ private:
     // the backend see one shared cold sequence instead of N duplicated blocks.
     auto *RefTy = Type::getInt8PtrTy(C, 1);
     auto *ThrowTy = FunctionType::get(Type::getVoidTy(C), {RefTy}, false);
-    if (!hasOrdinaryCallABI(ThrowCI, TailCallRole::Throw) ||
+    if (!hasOrdinaryCallABI(ThrowCI) ||
         ThrowCI->getFunctionType() != ThrowTy)
       return false;
     // The factory shape has no NewObject/ctor pair to share, the throw of the
@@ -614,7 +606,7 @@ private:
     // Both forms must remain adjacent and entirely owned by this tail.
     auto *CtorCall = dyn_cast_or_null<CallInst>(
         ThrowCI->getPrevNonDebugInstruction());
-    if (!CtorCall || !hasOrdinaryCallABI(CtorCall, TailCallRole::Construct) ||
+    if (!CtorCall || !hasOrdinaryCallABI(CtorCall) ||
         CtorCall->arg_empty())
       return false;
     bool ReturnsRef = CtorCall->getType() == RefTy;
@@ -627,7 +619,7 @@ private:
             FunctionType::get(RefTy,
                               {Type::getInt8PtrTy(C), Type::getInt32Ty(C)},
                               false) ||
-        !hasOrdinaryCallABI(NewObjCall, TailCallRole::Allocate))
+        !hasOrdinaryCallABI(NewObjCall))
       return false;
     if (ReturnsRef) {
       if (ThrowCI->getArgOperand(0) != CtorCall || !CtorCall->hasOneUse() ||
