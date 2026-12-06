@@ -4835,16 +4835,24 @@ void SROAPass::clobberUse(Use &U) {
     }
 }
 
-static bool isStructContainArray(Type *Ty) {
-  if (auto AT = dyn_cast<ArrayType>(Ty)) {
-    return true;
+/// Cangjie: extractGCPtrOffsets does not look inside ArrayType, so a struct
+/// that holds an array which may carry GC pointers must not be sliced. Arrays
+/// whose element type is sized and (recursively) ref-free are safe, except
+/// [N x i8], which is the erased generic carrier that may hold references.
+static bool isStructContainRefArray(Type *Ty) {
+  if (auto *AT = dyn_cast<ArrayType>(Ty)) {
+    Type *ElemTy = AT->getElementType();
+    if (!ElemTy->isSized() || ElemTy->isIntegerTy(8) ||
+        containsGCPtrType(ElemTy))
+      return true;
+    return isStructContainRefArray(ElemTy);
   }
   auto ST = dyn_cast<StructType>(Ty);
   if (ST == nullptr) {
     return false;
   }
   for (unsigned Index = 0; Index < ST->getNumElements(); Index++) {
-    if (isStructContainArray(ST->getStructElementType(Index))) {
+    if (isStructContainRefArray(ST->getStructElementType(Index))) {
       return true;
     }
   }
@@ -4875,7 +4883,7 @@ bool SROAPass::runOnAlloca(AllocaInst &AI) {
       DL.getTypeAllocSize(AT).getFixedSize() == 0)
     return false;
 
-  if (CJPipeline && isa<StructType>(AT) && isStructContainArray(AT)) {
+  if (CJPipeline && isa<StructType>(AT) && isStructContainRefArray(AT)) {
     return false;
   }
 

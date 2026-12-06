@@ -42,6 +42,13 @@
 
 using namespace llvm;
 
+// Only for loads of immutable TypeInfo metadata fields: the runtime writes
+// them once before a TypeInfo is published and never mutates them.
+static void setCJTypeInfoInvariantLoad(LoadInst *LI) {
+  LI->setMetadata(LLVMContext::MD_invariant_load,
+                  MDNode::get(LI->getContext(), {}));
+}
+
 extern cl::opt<bool> CangjieLTOPreOpt;
 
 namespace llvm {
@@ -216,18 +223,23 @@ struct LowerGetFieldOffset {
     Idxs.push_back(IRB.getInt32(0));
     Idxs.push_back(IRB.getInt32(CIT_SUPER));
     Value *ElemPtr = IRB.CreateGEP(KlassType, TICast, {Idxs}, "", true);
-    Value *Elem = IRB.CreateLoad(KlassType->getPointerTo(), ElemPtr, "");
+    // TypeInfo fields (super/type/size/offsets) are written once by the
+    // runtime before the TypeInfo is published and never change afterwards.
+    LoadInst *Elem = IRB.CreateLoad(KlassType->getPointerTo(), ElemPtr, "");
+    setCJTypeInfoInvariantLoad(Elem);
     Idxs.clear();
     Idxs.push_back(IRB.getInt32(0));
     Idxs.push_back(IRB.getInt32(CIT_TYPE));
     Value *ElemKindPtr = IRB.CreateGEP(KlassType, Elem, {Idxs}, "", true);
-    Value *ElemKind = IRB.CreateLoad(IRB.getInt8Ty(), ElemKindPtr);
+    LoadInst *ElemKind = IRB.CreateLoad(IRB.getInt8Ty(), ElemKindPtr);
+    setCJTypeInfoInvariantLoad(ElemKind);
     Value *IsRef = IRB.CreateICmpSLT(ElemKind, IRB.getInt8(0));
     Idxs.clear();
     Idxs.push_back(IRB.getInt32(0));
     Idxs.push_back(IRB.getInt32(CIT_SIZE));
     Value *ElemSizePtr = IRB.CreateGEP(KlassType, Elem, {Idxs}, "", true);
-    Value *ElemSizeI32 = IRB.CreateLoad(IRB.getInt32Ty(), ElemSizePtr);
+    LoadInst *ElemSizeI32 = IRB.CreateLoad(IRB.getInt32Ty(), ElemSizePtr);
+    setCJTypeInfoInvariantLoad(ElemSizeI32);
     Value *ElemSizeI64 = IRB.CreateZExt(ElemSizeI32, IRB.getInt64Ty());
     const Triple TT(CI->getModule()->getTargetTriple());
     Value *ElemSize =
@@ -254,12 +266,14 @@ struct LowerGetFieldOffset {
     Idxs.push_back(IRB.getInt32(CIT_OFFSETS));
     Value *OffsetsPtr = IRB.CreateGEP(KlassType, TICast, {Idxs}, "", true);
     Type *Int32PtrTy = I32Ty->getPointerTo();
-    Value *Offsets = IRB.CreateLoad(Int32PtrTy, OffsetsPtr);
+    LoadInst *Offsets = IRB.CreateLoad(Int32PtrTy, OffsetsPtr);
+    setCJTypeInfoInvariantLoad(Offsets);
     Idxs.clear();
     Idxs.push_back(FieldIndex);
     Value *OffsetPtr = IRB.CreateGEP(I32Ty, Offsets, {Idxs}, "", true);
-    Offset = IRB.CreateLoad(I32Ty, OffsetPtr);
-    Offset = IRB.CreateZExt(Offset, IRB.getInt64Ty());
+    LoadInst *OffsetLoad = IRB.CreateLoad(I32Ty, OffsetPtr);
+    setCJTypeInfoInvariantLoad(OffsetLoad);
+    Offset = IRB.CreateZExt(OffsetLoad, IRB.getInt64Ty());
     return IRB.CreateAdd(Offset, IRB.getInt64(AttachedInt));
   }
 
@@ -486,6 +500,7 @@ public:
     Value *KindPtr = IRB.CreateGEP(ST, TypePtr, Idxs);
     LoadInst *Kind = IRB.CreateLoad(IRB.getInt8Ty(), KindPtr);
     setMetadata(Kind, "ti_load");
+    setCJTypeInfoInvariantLoad(Kind);
     Value *Ret = IRB.CreateICmpSLT(Kind, IRB.getInt8(0));
     cast<Instruction>(Ret)->setDebugLoc(CI->getDebugLoc());
     CI->replaceAllUsesWith(Ret);
@@ -643,9 +658,11 @@ public:
     Idxs.push_back(IRB.getInt32(0));
     Idxs.push_back(IRB.getInt32(CIT_UUID));
     Value *UUID0Ptr = IRB.CreateInBoundsGEP(ST, TypePtr0, Idxs);
-    Value *UUID0 = IRB.CreateLoad(IRB.getInt32Ty(), UUID0Ptr);
+    LoadInst *UUID0 = IRB.CreateLoad(IRB.getInt32Ty(), UUID0Ptr);
+    setCJTypeInfoInvariantLoad(UUID0);
     Value *UUID1Ptr = IRB.CreateInBoundsGEP(ST, TypePtr1, Idxs);
-    Value *UUID1 = IRB.CreateLoad(IRB.getInt32Ty(), UUID1Ptr);
+    LoadInst *UUID1 = IRB.CreateLoad(IRB.getInt32Ty(), UUID1Ptr);
+    setCJTypeInfoInvariantLoad(UUID1);
     Value *Ret = IRB.CreateICmpEQ(UUID0, UUID1);
     cast<Instruction>(Ret)->setDebugLoc(CI->getDebugLoc());
     CI->replaceAllUsesWith(Ret);

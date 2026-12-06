@@ -26,6 +26,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Transforms/Utils/SizeOpts.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 
@@ -643,6 +644,50 @@ static bool isTLIScalarize(const TargetLibraryInfo &TLI, const CallInst &CI) {
   return Scalarize;
 }
 
+/// Cangjie: returns true if \p I is a GEP or bitcast producing a GC pointer
+/// (addrspace(1)) whose only users, transitively through further in-loop
+/// GEPs/bitcasts, are simple (non-atomic, non-volatile) loads/stores inside
+/// \p L that use it as their address and whose loaded/stored type holds no GC
+/// pointer. No PHI, call, select, compare, stored-value or out-of-loop (LCSSA)
+/// user is allowed. The memory users are appended to \p MemUsers so the
+/// caller can additionally require a contiguous unit stride.
+static bool isCJPrimitiveAS1AddressOnly(Instruction *I, const Loop *L,
+                                        SmallVectorImpl<Instruction *> &MemUsers,
+                                        unsigned Depth = 0) {
+  if (Depth > 4 || (!isa<GetElementPtrInst>(I) && !isa<BitCastInst>(I)))
+    return false;
+  auto *PT = dyn_cast<PointerType>(I->getType());
+  if (!PT || PT->getAddressSpace() != 1)
+    return false;
+  for (User *U : I->users()) {
+    auto *UI = dyn_cast<Instruction>(U);
+    if (!UI || !L->contains(UI))
+      return false;
+    if (auto *LI = dyn_cast<LoadInst>(UI)) {
+      if (!LI->isSimple() || LI->getPointerOperand() != I ||
+          containsGCPtrType(LI->getType()))
+        return false;
+      MemUsers.push_back(UI);
+      continue;
+    }
+    if (auto *SI = dyn_cast<StoreInst>(UI)) {
+      if (!SI->isSimple() || SI->getPointerOperand() != I ||
+          SI->getValueOperand() == I ||
+          containsGCPtrType(SI->getValueOperand()->getType()))
+        return false;
+      MemUsers.push_back(UI);
+      continue;
+    }
+    if (isa<GetElementPtrInst>(UI) || isa<BitCastInst>(UI)) {
+      if (!isCJPrimitiveAS1AddressOnly(UI, L, MemUsers, Depth + 1))
+        return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 bool LoopVectorizationLegality::canVectorizeInstrs() {
   BasicBlock *Header = TheLoop->getHeader();
 
@@ -801,9 +846,26 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
           return PT->getAddressSpace() == 1;
         return false;
       };
+      // Cangjie: a scalar addrspace(1) element address (e.g. the GEP of a
+      // primitive Array<Int64>/Array<Float64> element) is allowed when it only
+      // feeds contiguous unit-stride primitive loads/stores. Such accesses are
+      // widened from a single scalar lane-0 address, so no vector of GC
+      // pointers is ever created and nothing derived is live across a
+      // safepoint. Gathers/scatters and strided/indexed accesses stay rejected.
+      bool IsCJPrimitiveAS1Address = false;
+      if (isGCPointerType(I.getType())) {
+        SmallVector<Instruction *, 4> MemUsers;
+        IsCJPrimitiveAS1Address =
+            isCJPrimitiveAS1AddressOnly(&I, TheLoop, MemUsers) &&
+            !MemUsers.empty() && all_of(MemUsers, [&](Instruction *MI) {
+              return isConsecutivePtr(getLoadStoreType(MI),
+                                      getLoadStorePointerOperand(MI)) != 0;
+            });
+      }
       if ((!VectorType::isValidElementType(I.getType()) &&
            !I.getType()->isVoidTy()) ||
-          isa<ExtractElementInst>(I) || isGCPointerType(I.getType())) {
+          isa<ExtractElementInst>(I) ||
+          (isGCPointerType(I.getType()) && !IsCJPrimitiveAS1Address)) {
         reportVectorizationFailure("Found unvectorizable type",
             "instruction return type cannot be vectorized",
             "CantVectorizeInstructionReturnType", ORE, TheLoop, &I);
