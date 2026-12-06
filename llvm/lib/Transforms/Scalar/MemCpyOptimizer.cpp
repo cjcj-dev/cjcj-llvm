@@ -892,7 +892,8 @@ static bool isRegisteredGCSRetSlot(Value *Ptr, Type *SRetTy,
       ArgF->hasFnAttribute("cjstub") ||
       ArgF->getAttributes().hasParamAttr(Arg->getArgNo(), "cj-agg-type"))
     return false;
-  return getCJPointeeType(Arg) == SRetTy;
+  return Arg->getType()->getPointerAddressSpace() == 0 &&
+         getCJPointeeType(Arg) == SRetTy;
 }
 
 bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
@@ -1086,7 +1087,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
           !C->paramHasAttr(ArgI, Attribute::StructRet))
         continue;
       Type *SRetTy = C->getParamStructRetType(ArgI);
-      if (SRetTy && (isGCPointerType(SRetTy) || containsGCPtrType(SRetTy)) &&
+      if ((!SRetTy || isGCPointerType(SRetTy) || containsGCPtrType(SRetTy)) &&
           !isRegisteredGCSRetSlot(cpyDest, SRetTy, DL)) {
         LLVM_DEBUG(dbgs() << "Call Slot: unregistered ref-bearing sret dest\n");
         return false;

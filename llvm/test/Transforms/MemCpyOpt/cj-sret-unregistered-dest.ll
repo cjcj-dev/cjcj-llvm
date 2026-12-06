@@ -12,14 +12,14 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16
 %Prim = type { i64, i64 }
 %PrimOuter = type { i64, %Prim }
 
-declare void @make.ref(ptr noalias sret(%Ref))
-declare void @make.prim(ptr noalias sret(%Prim))
+declare void @make.ref(ptr noalias nocapture sret(%Ref))
+declare void @make.prim(ptr noalias nocapture sret(%Prim))
 declare void @use(ptr nocapture)
 declare void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
 
 define void @ref_sret_not_forwarded() gc "cangjie" {
 ; CHECK-LABEL: @ref_sret_not_forwarded(
-; CHECK: [[TMP:%.*]] = alloca %Ref
+; CHECK: [[TMP:%.*]] = alloca %Ref, align 8
 ; CHECK: call void @make.ref(ptr noalias sret(%Ref) [[TMP]])
 ; CHECK: call void @llvm.memcpy.p0.p0.i64(ptr align 8 {{%.*}}, ptr align 8 [[TMP]], i64 16, i1 false)
 entry:
