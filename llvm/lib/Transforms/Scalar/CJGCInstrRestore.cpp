@@ -15,6 +15,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Scalar/CJGCInstrRestore.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -92,23 +94,18 @@ bool operandTypeCheck(Type *Ty) {
 }
 
 bool isFromAlloc(Value *V, std::set<Value *> &Visited) {
-  // indicate the cyclic tracking chain gains nothing info,
-  // return true to continue other incoming values anlysis.
-  if (Visited.count(V)) {
+  auto *Source = getUnderlyingObject(V);
+  // A cycle adds no provenance. Continue checking the other incoming values.
+  if (!Visited.insert(Source).second)
     return true;
-  }
-  Visited.insert(V);
-  auto *SourceInstr = getUnderlyingObject(V);
-  if (!isa<PHINode>(SourceInstr)) {
-    return isa<AllocaInst>(SourceInstr);
-  }
-  PHINode *PhiInstr = const_cast<PHINode *>(dyn_cast<PHINode>(SourceInstr));
-  for (Value *IncValue : PhiInstr->incoming_values()) {
-    if (!isFromAlloc(IncValue, Visited)) {
-      return false;
-    }
-  }
-  return true;
+  if (auto *Phi = dyn_cast<PHINode>(Source))
+    return llvm::all_of(Phi->incoming_values(), [&](Value *Incoming) {
+      return isFromAlloc(Incoming, Visited);
+    });
+  if (auto *Select = dyn_cast<SelectInst>(Source))
+    return isFromAlloc(Select->getTrueValue(), Visited) &&
+           isFromAlloc(Select->getFalseValue(), Visited);
+  return isa<AllocaInst>(Source);
 }
 
 bool shouldRestore(Value *Reference, Value *Slot) {
@@ -144,10 +141,12 @@ Value *castToTargetType(Value *V, IRBuilder<> &IRB, Type *TargetType) {
   return Res;
 }
 
-// i8 addrspace(1)*
+PointerType *getBarrierBaseType(LLVMContext &Ctx) {
+  return PointerType::get(Type::getInt8Ty(Ctx), 1);
+}
+
 inline Value *castToI8AddrSpace1PtrType(Value *V, IRBuilder<> &IRB) {
-  LLVMContext &Ctx = IRB.getContext();
-  return castToTargetType(V, IRB, PointerType::get(Type::getInt8Ty(Ctx), 1));
+  return castToTargetType(V, IRB, getBarrierBaseType(IRB.getContext()));
 }
 
 // i8 addrspace(1)* addrspace(1)*
@@ -157,55 +156,86 @@ inline Value *castToI8AddrSpace1PtrTypeAddrSpace1PtrType(Value *V, IRBuilder<> &
       V, IRB, PointerType::get(PointerType::get(Type::getInt8Ty(Ctx), 1), 1));
 }
 
-Value *getBasePointer(Value *V, Function *F,
-                      SmallDenseMap<Value *, Value *> &ValueToBasePointer) {
-  assert(V->getType()->isPointerTy() &&
-         "Unexpected operand type in getBasePointer!");
-  if (ValueToBasePointer.count(V)) {
-    return ValueToBasePointer[V];
-  }
+bool isMutThisArg(Argument *Arg) {
+  const Function *F = Arg->getParent();
+  unsigned ThisIndex = F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
+  return F->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex &&
+         ThisIndex + 1 < F->arg_size();
+}
 
-  auto *Res = getUnderlyingObject(V);
-  if (!isa<PHINode>(Res)) {
-    ValueToBasePointer[V] = Res;
-    return Res;
-  }
-
-  PHINode *PhiInstr = const_cast<PHINode *>(dyn_cast<PHINode>(Res));
-  LLVMContext &Ctx = PhiInstr->getContext();
-  auto *TargetType = PointerType::get(Type::getInt8Ty(Ctx), 1);
-  unsigned IncomingNum = PhiInstr->getNumIncomingValues();
-  BasicBlock *BB = PhiInstr->getParent();
-  BasicBlock::iterator It = ++(PhiInstr->getIterator());
-  IRBuilder<> Builder(Ctx);
-  Builder.SetInsertPoint(BB, It);
-  auto *AddPhiNode = Builder.CreatePHI(TargetType, IncomingNum);
-  ValueToBasePointer[V] = AddPhiNode;
-  SmallVector<Value *, 4> IncomingValues;
-
-  for (Value *IncValue : PhiInstr->incoming_values()) {
-    auto *BasePoint = getBasePointer(IncValue, F, ValueToBasePointer);
-    IRBuilder<> IncValueCastBuilder(Ctx);
-    if (auto *DefInstr = dyn_cast<Instruction>(BasePoint)) {
-      BasicBlock *BB = DefInstr->getParent();
-      BasicBlock::iterator It = ++(DefInstr->getIterator());
-      while (It != BB->end() && isa<PHINode>(It))
-        ++It;
-      IncValueCastBuilder.SetInsertPoint(BB, It);
-    } else {
-      BasicBlock *BB = &(F->getEntryBlock());
-      IncValueCastBuilder.SetInsertPoint(BB,
-                                         BB->getFirstNonPHI()->getIterator());
+Value *getLeafBasePointer(Value *Source, const Module &M) {
+  if (auto *Arg = dyn_cast<Argument>(Source)) {
+    if (isMutThisArg(Arg)) {
+      auto *Base = Arg->getParent()->getArg(Arg->getArgNo() + 1);
+      if (Base->getType()->isPointerTy())
+        return Base;
     }
-    IncomingValues.push_back(
-        castToTargetType(BasePoint, IncValueCastBuilder, TargetType));
   }
 
-  unsigned Index = 0;
-  for (auto *IncValue : IncomingValues) {
-    AddPhiNode->addIncoming(IncValue, PhiInstr->getIncomingBlock(Index++));
+  LLVMContext &Ctx = M.getContext();
+  if (isa<AllocaInst>(Source))
+    return ConstantPointerNull::get(getBarrierBaseType(Ctx));
+  if (isa<GlobalVariable>(Source)) {
+    Triple TT(M.getTargetTriple());
+    // Non-Android AArch64 uses the high bit of the field address instead.
+    if (!TT.isAArch64() || TT.isAndroid())
+      return ConstantExpr::getIntToPtr(ConstantInt::get(Type::getInt64Ty(Ctx), 1),
+                                       getBarrierBaseType(Ctx));
   }
-  return AddPhiNode;
+  return Source;
+}
+
+Value *getBasePointer(Value *Slot, Function *F,
+                      SmallDenseMap<Value *, Value *> &ValueToBasePointer) {
+  assert(Slot->getType()->isPointerTy() &&
+         "Unexpected operand type in getBasePointer!");
+  auto *Source = getUnderlyingObject(Slot);
+  if (auto *Base = ValueToBasePointer.lookup(Source))
+    return Base;
+
+  LLVMContext &Ctx = F->getContext();
+  auto *TargetType = getBarrierBaseType(Ctx);
+  if (auto *Select = dyn_cast<SelectInst>(Source)) {
+    // Cache the result before descending in case an arm leads back via a PHI.
+    auto *Placeholder = PoisonValue::get(TargetType);
+    auto *BaseSelect = SelectInst::Create(Select->getCondition(), Placeholder,
+                                         Placeholder, "", Select);
+    ValueToBasePointer[Select] = BaseSelect;
+    IRBuilder<> Builder(BaseSelect);
+    auto *TrueBase =
+        getBasePointer(Select->getTrueValue(), F, ValueToBasePointer);
+    auto *FalseBase =
+        getBasePointer(Select->getFalseValue(), F, ValueToBasePointer);
+    BaseSelect->setTrueValue(castToTargetType(TrueBase, Builder, TargetType));
+    BaseSelect->setFalseValue(castToTargetType(FalseBase, Builder, TargetType));
+    return BaseSelect;
+  }
+
+  auto *Phi = dyn_cast<PHINode>(Source);
+  if (!Phi)
+    return getLeafBasePointer(Source, *F->getParent());
+
+  auto *BasePhi =
+      PHINode::Create(TargetType, Phi->getNumIncomingValues(), "", Phi);
+  ValueToBasePointer[Phi] = BasePhi;
+  for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I) {
+    auto *Base = getBasePointer(Phi->getIncomingValue(I), F, ValueToBasePointer);
+    if (Base->getType() != TargetType) {
+      IRBuilder<> Builder(Ctx);
+      if (auto *Def = dyn_cast<Instruction>(Base)) {
+        BasicBlock *BB = Def->getParent();
+        auto It = isa<PHINode>(Def) ? BB->getFirstInsertionPt()
+                                   : std::next(Def->getIterator());
+        Builder.SetInsertPoint(BB, It);
+      } else {
+        BasicBlock &Entry = F->getEntryBlock();
+        Builder.SetInsertPoint(&Entry, Entry.getFirstInsertionPt());
+      }
+      Base = castToTargetType(Base, Builder, TargetType);
+    }
+    BasePhi->addIncoming(Base, Phi->getIncomingBlock(I));
+  }
+  return BasePhi;
 }
 
 void addMetadataToGCInstr(CallBase *RestoreGCInstr, Instruction *Inst) {
@@ -231,13 +261,7 @@ bool restoreGCReadRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Value
       auto *GCInstr = IRB.CreateCall(IntrinsicFunc, {BasePtr, DerivedPtr});
       addMetadataToGCInstr(GCInstr, LI);
       auto * ReplacerValue = castToTargetType(GCInstr, IRB, LI->getType());
-      for (auto &[V, BasePointer] : ValueToBasePointer) {
-        if (BasePointer == LI) {
-          ValueToBasePointer[V] = ReplacerValue;
-        }
-      }
       LI->replaceAllUsesWith(ReplacerValue);
-      ValueToBasePointer.erase(LI);
       LI->eraseFromParent();
     }
   }
@@ -268,13 +292,51 @@ bool restoreGCWriteRef(SmallVector<Instruction *, 4> *Instrs, SmallDenseMap<Valu
     }
   }
   for (auto *I : ToBeErased) {
-    ValueToBasePointer.erase(I);
     I->eraseFromParent();
   }
   return Changed;
 }
 
 } // namespace
+
+namespace llvm {
+
+bool canRestoreCJGCInstrBase(Value *Base, Value *Slot, const Module &M) {
+  // Match merges on the same incoming edges or select condition before
+  // comparing leaf bases. In particular, a PHI may carry a previous
+  // iteration's value of an incoming SSA definition.
+  using BaseAndSlot = std::pair<Value *, Value *>;
+  SmallVector<BaseAndSlot, 8> Worklist{{Base, Slot}};
+  SmallDenseSet<BaseAndSlot, 8> Visited;
+  while (!Worklist.empty()) {
+    auto [Candidate, Field] = Worklist.pop_back_val();
+    Candidate = Candidate->stripPointerCasts();
+    auto *Source = getUnderlyingObject(Field);
+    if (!Visited.insert({Candidate, Source}).second)
+      continue;
+
+    if (auto *Phi = dyn_cast<PHINode>(Source)) {
+      auto *BasePhi = dyn_cast<PHINode>(Candidate);
+      if (!BasePhi || BasePhi->getParent() != Phi->getParent())
+        return false;
+      for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I)
+        Worklist.emplace_back(
+            BasePhi->getIncomingValueForBlock(Phi->getIncomingBlock(I)),
+            Phi->getIncomingValue(I));
+    } else if (auto *Select = dyn_cast<SelectInst>(Source)) {
+      auto *BaseSelect = dyn_cast<SelectInst>(Candidate);
+      if (!BaseSelect || BaseSelect->getCondition() != Select->getCondition())
+        return false;
+      Worklist.emplace_back(BaseSelect->getTrueValue(), Select->getTrueValue());
+      Worklist.emplace_back(BaseSelect->getFalseValue(), Select->getFalseValue());
+    } else if (Candidate != getLeafBasePointer(Source, M)->stripPointerCasts()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace llvm
 
 void CJGCInstrRestore::dispatchLSInstr(Instruction *Instr) {
   // Use explicit tags when present. LLVM passes can drop arbitrary metadata

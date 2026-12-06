@@ -31,6 +31,11 @@ using namespace llvm;
 
 #define DEBUG_TYPE "CJGCInstrReplace"
 
+namespace llvm {
+// Defined with the base reconstruction rules in CJGCInstrRestore.cpp.
+bool canRestoreCJGCInstrBase(Value *Base, Value *Slot, const Module &M);
+} // namespace llvm
+
 // Out-of-class definitions: C++14 requires them once these members are
 // ODR-used (COFF links otherwise fail with undefined symbols).
 constexpr StringRef llvm::CJGCInstrReplace::GC_READ_REF_IID;
@@ -74,13 +79,22 @@ void CJGCInstrReplace::initContainer() {
 
 inline void CJGCInstrReplace::dispatchGCInstr(CallBase *CB) {
   auto IID = CB->getIntrinsicID();
-  if (IID == Intrinsic::cj_gcwrite_ref && CB->arg_size() > 3 &&
+  auto It = GCInstrDispatchMap.find(IID);
+  if (It == GCInstrDispatchMap.end())
+    return;
+
+  bool IsWrite = IID == Intrinsic::cj_gcwrite_ref;
+  if (IsWrite && CB->arg_size() > 3 &&
       !isa<ConstantInt>(CB->getArgOperand(3)))
     return;
-  if (GCInstrDispatchMap.count(IID)) {
-    GCInstrDispatchMap[IID]->push_back(CB);
-    LLVM_DEBUG(dbgs() << "dispatchGCInstr: " << *CB << "\n");
-  }
+  unsigned BaseIndex = IsWrite ? 1 : 0;
+  if (!canRestoreCJGCInstrBase(CB->getArgOperand(BaseIndex),
+                              CB->getArgOperand(BaseIndex + 1),
+                              *CB->getModule()))
+    return;
+
+  It->second->push_back(CB);
+  LLVM_DEBUG(dbgs() << "dispatchGCInstr: " << *CB << "\n");
 }
 
 void CJGCInstrReplace::collectGCInstr(Function &F) {

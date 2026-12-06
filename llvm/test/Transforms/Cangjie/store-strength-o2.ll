@@ -12,7 +12,7 @@
 ; Equal-strength stores may fold; different strengths remain distinct.
 
 declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...)
-define void @strong(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base, i8 addrspace(1)* %slot.raw) gc "cangjie" {
+define void @strong(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base) gc "cangjie" {
 ; IR-LABEL: define void @strong(
 ; IR-NOT: br i1
 ; IR: @llvm.cj.gcwrite.ref({{.*}}i32 1)
@@ -28,7 +28,7 @@ define void @strong(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspac
 ; ASM-DAG: CJ_MCC_WriteRefField_Strong
 ; ASM-DAG: CJ_MCC_StoreBarrierOnHeapField@PLT
 entry:
- %slot = bitcast i8 addrspace(1)* %slot.raw to i8 addrspace(1)* addrspace(1)*
+ %slot = bitcast i8 addrspace(1)* %base to i8 addrspace(1)* addrspace(1)*
  br i1 %c, label %a, label %b
 a:
  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %v, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1)
@@ -39,7 +39,7 @@ b:
 end:
  ret void
 }
-define void @weak(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base, i8 addrspace(1)* %slot.raw) gc "cangjie" {
+define void @weak(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base) gc "cangjie" {
 ; IR-LABEL: define void @weak(
 ; IR-NOT: br i1
 ; IR: @llvm.cj.gcwrite.ref({{.*}}i32 2)
@@ -51,7 +51,7 @@ define void @weak(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(
 ; ASM-DAG: CJ_MCC_WriteRefField_Weak
 ; ASM-DAG: CJ_MCC_StoreBarrierOnHeapFieldNoKeepAlive
 entry:
- %slot = bitcast i8 addrspace(1)* %slot.raw to i8 addrspace(1)* addrspace(1)*
+ %slot = bitcast i8 addrspace(1)* %base to i8 addrspace(1)* addrspace(1)*
  br i1 %c, label %a, label %b
 a:
  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %v, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 2)
@@ -62,7 +62,7 @@ b:
 end:
  ret void
 }
-define void @mixed(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base, i8 addrspace(1)* %slot.raw) gc "cangjie" {
+define void @mixed(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base) gc "cangjie" {
 ; IR-LABEL: define void @mixed(
 ; IR-DAG: @llvm.cj.gcwrite.ref({{.*}}i32 1)
 ; IR-DAG: @llvm.cj.gcwrite.ref({{.*}}i32 2)
@@ -74,7 +74,7 @@ define void @mixed(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace
 ; ASM-DAG: CJ_MCC_StoreBarrierOnHeapField@PLT
 ; ASM-DAG: CJ_MCC_StoreBarrierOnHeapFieldNoKeepAlive
 entry:
- %slot = bitcast i8 addrspace(1)* %slot.raw to i8 addrspace(1)* addrspace(1)*
+ %slot = bitcast i8 addrspace(1)* %base to i8 addrspace(1)* addrspace(1)*
  br i1 %c, label %a, label %b
 a:
  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %v, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1)
@@ -85,7 +85,7 @@ b:
 end:
  ret void
 }
-define void @unknown(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base, i8 addrspace(1)* %slot.raw) gc "cangjie" {
+define void @unknown(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspace(1)* %base) gc "cangjie" {
 ; IR-LABEL: define void @unknown(
 ; IR: @llvm.cj.gcwrite.ref({{.*}}%slot)
 ; IR-NOT: i32 1)
@@ -96,7 +96,7 @@ define void @unknown(i1 %c, i8 addrspace(1)* %v, i8 addrspace(1)* %w, i8 addrspa
 ; ASM-NOT: CJ_MCC_WriteRefField_
 ; ASM-NOT: CJ_MCC_StoreBarrier
 entry:
- %slot = bitcast i8 addrspace(1)* %slot.raw to i8 addrspace(1)* addrspace(1)*
+ %slot = bitcast i8 addrspace(1)* %base to i8 addrspace(1)* addrspace(1)*
  br i1 %c, label %a, label %b
 a:
  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %v, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot)
