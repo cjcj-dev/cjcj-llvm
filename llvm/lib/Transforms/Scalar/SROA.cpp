@@ -4859,6 +4859,19 @@ static bool isStructContainRefArray(Type *Ty) {
   return false;
 }
 
+/// Cangjie: true if \p Ty is, or (recursively) holds, any ArrayType.
+static bool isStructContainArray(Type *Ty) {
+  if (isa<ArrayType>(Ty))
+    return true;
+  auto *ST = dyn_cast<StructType>(Ty);
+  if (ST == nullptr)
+    return false;
+  for (Type *ElemTy : ST->elements())
+    if (isStructContainArray(ElemTy))
+      return true;
+  return false;
+}
+
 /// Analyze an alloca for SROA.
 ///
 /// This analyzes the alloca to ensure we can reason about it, builds
@@ -4883,7 +4896,15 @@ bool SROAPass::runOnAlloca(AllocaInst &AI) {
       DL.getTypeAllocSize(AT).getFixedSize() == 0)
     return false;
 
-  if (CJPipeline && isa<StructType>(AT) && isStructContainRefArray(AT)) {
+  // Cangjie: getInnerTys/constructPackedSubStruct and splitUnAlginment do not
+  // look inside ArrayType, so a sliced partition of a struct that mixes an
+  // array with a GC pointer (e.g. { [4 x i32], ptr addrspace(1) }) can drop the
+  // pointer or trip the packed-size assert. Only slice array-bearing structs
+  // when the whole struct is GC-pointer-free, so GCPtrOffsets is always empty
+  // for them in splitAlloca.
+  if (CJPipeline && isa<StructType>(AT) &&
+      (isStructContainRefArray(AT) ||
+       (containsGCPtrType(AT) && isStructContainArray(AT)))) {
     return false;
   }
 

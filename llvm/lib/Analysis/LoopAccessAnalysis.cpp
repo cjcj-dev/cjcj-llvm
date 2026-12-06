@@ -285,6 +285,17 @@ void RuntimePointerChecking::tryToCreateDiffCheck(
   PointerInfo *Src = &Pointers[CGI.Members[0]];
   PointerInfo *Sink = &Pointers[CGJ.Members[0]];
 
+  // Cangjie: addrspace(1) holds GC-managed, relocatable pointers and the
+  // DataLayout does not mark it non-integral. A diff check materializes
+  // ptrtoint of the base pointers, which LICM may hoist above a safepoint and
+  // leave stale after relocation. Fall back to pointer-typed bound checks.
+  if (CGI.AddressSpace == 1 || CGJ.AddressSpace == 1 ||
+      Src->PointerValue->getType()->getPointerAddressSpace() == 1 ||
+      Sink->PointerValue->getType()->getPointerAddressSpace() == 1) {
+    CanUseDiffCheck = false;
+    return;
+  }
+
   // If either pointer is read and written, multiple checks may be needed. Bail
   // out.
   if (!DC.getOrderForAccess(Src->PointerValue, !Src->IsWritePtr).empty() ||

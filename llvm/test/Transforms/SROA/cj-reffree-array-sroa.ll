@@ -57,3 +57,43 @@ entry:
   %v = load i64, ptr %p, align 8
   ret i64 %v
 }
+
+; Mixed structs: a ref-free array next to a GC pointer. getInnerTys does not
+; look inside ArrayType, so a partition spanning the array and the pointer
+; cannot be rebuilt as a packed sub-struct. The whole alloca must stay intact.
+%MixedA = type { [4 x i32], ptr addrspace(1) }
+%MixedB = type { ptr addrspace(1), [4 x i32] }
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+; Slice [8, 24): array tail + GC pointer.
+; CHECK-LABEL: @mixed_a(
+; CHECK: alloca %MixedA
+; CHECK: ret ptr addrspace(1)
+define ptr addrspace(1) @mixed_a(ptr %src, ptr addrspace(1) %x) {
+entry:
+  %a = alloca %MixedA, align 8
+  %p0 = getelementptr inbounds %MixedA, ptr %a, i64 0, i32 0, i64 0
+  store i64 0, ptr %p0, align 8
+  %p8 = getelementptr inbounds %MixedA, ptr %a, i64 0, i32 0, i64 2
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %p8, ptr align 8 %src, i64 16, i1 false)
+  %pr = getelementptr inbounds %MixedA, ptr %a, i64 0, i32 1
+  %v = load ptr addrspace(1), ptr %pr, align 8
+  ret ptr addrspace(1) %v
+}
+
+; Slice [0, 12): GC pointer + array head.
+; CHECK-LABEL: @mixed_b(
+; CHECK: alloca %MixedB
+; CHECK: ret ptr addrspace(1)
+define ptr addrspace(1) @mixed_b(ptr %src) {
+entry:
+  %a = alloca %MixedB, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %a, ptr align 8 %src, i64 12, i1 false)
+  %p12 = getelementptr inbounds %MixedB, ptr %a, i64 0, i32 1, i64 1
+  store i32 0, ptr %p12, align 4
+  %p16 = getelementptr inbounds %MixedB, ptr %a, i64 0, i32 1, i64 2
+  store i64 0, ptr %p16, align 8
+  %v = load ptr addrspace(1), ptr %a, align 8
+  ret ptr addrspace(1) %v
+}

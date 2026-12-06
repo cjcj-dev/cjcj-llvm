@@ -1,4 +1,6 @@
 ; RUN: opt -passes=loop-vectorize -force-vector-width=4 -force-vector-interleave=1 -S < %s | FileCheck %s
+; RUN: opt -passes='loop-vectorize,loop-mssa(licm)' -force-vector-width=4 -force-vector-interleave=1 -S < %s | FileCheck %s --check-prefix=RTCHK
+; RUN: opt -mtriple=x86_64-unknown-linux-gnu -mattr=+avx2 -passes=loop-vectorize -force-vector-width=4 -force-vector-interleave=1 -S < %s | FileCheck %s --check-prefix=MASK
 ;
 ; Cangjie primitive arrays live in addrspace(1). A scalar element GEP that only
 ; feeds contiguous primitive loads/stores is widened from one scalar lane-0
@@ -151,4 +153,114 @@ loop:
 
 exit:
   ret ptr addrspace(1) %p
+}
+
+; Positive: reverse (stride -1) Int64 sum.
+; CHECK-LABEL: @reverse_sum(
+; CHECK: vector.body:
+; CHECK: load <4 x i64>, ptr addrspace(1)
+; CHECK: shufflevector <4 x i64>
+; CHECK-NOT: x ptr addrspace(1)>
+; CHECK: ret i64
+define i64 @reverse_sum(ptr addrspace(1) %a, i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %n, %entry ], [ %i.next, %loop ]
+  %s = phi i64 [ 0, %entry ], [ %s.next, %loop ]
+  %i.next = add nsw i64 %i, -1
+  %p = getelementptr inbounds i64, ptr addrspace(1) %a, i64 %i.next
+  %v = load i64, ptr addrspace(1) %p, align 8
+  %s.next = add i64 %s, %v
+  %c = icmp sgt i64 %i.next, 0
+  br i1 %c, label %loop, label %exit
+
+exit:
+  ret i64 %s.next
+}
+
+; Non-noalias AS1 arrays inside an outer loop with a safepoint call. The
+; runtime alias check must compare addrspace(1) pointers directly; a diff check
+; would emit ptrtoint of GC pointers that LICM can hoist above the call.
+; RTCHK-LABEL: @outer_copy(
+; RTCHK-NOT: ptrtoint
+; RTCHK: icmp ult ptr addrspace(1)
+; RTCHK-NOT: ptrtoint
+; RTCHK: icmp ult ptr addrspace(1)
+; RTCHK-NOT: ptrtoint
+; RTCHK: call void @cj_safepoint()
+; RTCHK-NOT: ptrtoint
+; RTCHK: vector.memcheck:
+; RTCHK-NOT: ptrtoint
+; RTCHK: vector.body:
+; RTCHK-NOT: ptrtoint
+; RTCHK: load <4 x i32>, ptr addrspace(1)
+; RTCHK-NOT: ptrtoint
+; RTCHK: store <4 x i32> {{.*}}, ptr addrspace(1)
+; RTCHK-NOT: ptrtoint
+; RTCHK: ret void
+declare void @cj_safepoint()
+
+define void @outer_copy(ptr addrspace(1) %dst, ptr addrspace(1) %src, i64 %n, i64 %m) {
+entry:
+  br label %outer
+
+outer:
+  %j = phi i64 [ 0, %entry ], [ %j.next, %outer.latch ]
+  call void @cj_safepoint()
+  br label %inner
+
+inner:
+  %i = phi i64 [ 0, %outer ], [ %i.next, %inner ]
+  %ps = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i
+  %v = load i32, ptr addrspace(1) %ps, align 4
+  %w = add i32 %v, 1
+  %pd = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %i
+  store i32 %w, ptr addrspace(1) %pd, align 4
+  %i.next = add nuw nsw i64 %i, 1
+  %ci = icmp eq i64 %i.next, %n
+  br i1 %ci, label %outer.latch, label %inner
+
+outer.latch:
+  %j.next = add nuw nsw i64 %j, 1
+  %cj = icmp eq i64 %j.next, %m
+  br i1 %cj, label %exit, label %outer
+
+exit:
+  ret void
+}
+
+; Predicated store: if (a[i] > 0) b[i] = a[i]. With AVX2 this is a masked
+; store through the lane-0 address; never a scatter of <4 x ptr addrspace(1)>.
+; MASK-LABEL: @masked_store(
+; MASK: vector.body:
+; MASK: load <4 x i32>, ptr addrspace(1)
+; MASK: call void @llvm.masked.store.v4i32.p1(<4 x i32>
+; MASK-NOT: x ptr addrspace(1)>
+; MASK-NOT: masked.scatter
+; MASK: ret void
+define void @masked_store(ptr addrspace(1) noalias %b, ptr addrspace(1) noalias %a, i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %pa = getelementptr inbounds i32, ptr addrspace(1) %a, i64 %i
+  %v = load i32, ptr addrspace(1) %pa, align 4
+  %pos = icmp sgt i32 %v, 0
+  br i1 %pos, label %then, label %latch
+
+then:
+  %pb = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %i
+  store i32 %v, ptr addrspace(1) %pb, align 4
+  br label %latch
+
+latch:
+  %i.next = add nuw nsw i64 %i, 1
+  %c = icmp eq i64 %i.next, %n
+  br i1 %c, label %exit, label %loop
+
+exit:
+  ret void
 }

@@ -1,5 +1,5 @@
 ; RUN: opt --opaque-pointers -passes=cj-runtime-lowering -verify-each -S < %s | FileCheck %s --check-prefix=LOWER
-; RUN: opt --opaque-pointers -passes='cj-runtime-lowering,licm' -S < %s | FileCheck %s --check-prefix=LICM
+; RUN: opt --opaque-pointers -passes='cj-runtime-lowering,function(loop-mssa(licm))' -S < %s | FileCheck %s --check-prefix=LICM
 ;
 ; The TypeInfo kind byte read by llvm.cj.is.reference is immutable runtime
 ; metadata, so its lowered load carries !invariant.load and LICM can hoist it
@@ -35,4 +35,50 @@ loop:
 
 exit:
   ret void
+}
+
+declare i64 @llvm.cj.get.field.offset(ptr, i64, i32)
+declare i1 @llvm.cj.is.typeinfo.equal(ptr, ptr)
+declare ptr @llvm.cj.get.type.info(ptr, i32, ptr)
+
+@RawArray.tt = external global i8
+
+; Object path: the offsets table pointer and the per-field offset are both
+; immutable TypeInfo data.
+; LOWER-LABEL: @field_offset_object(
+; LOWER: load ptr, ptr {{.*}}!invariant.load
+; LOWER: load i32, ptr {{.*}}!invariant.load
+; LOWER-NOT: call i64 @llvm.cj.get.field.offset
+; LOWER: ret i64
+define i64 @field_offset_object(ptr %ti, i64 %idx) {
+entry:
+  %off = call i64 @llvm.cj.get.field.offset(ptr %ti, i64 %idx, i32 8)
+  ret i64 %off
+}
+
+; Array path (RawArray TypeInfo): element TypeInfo, its kind and its size.
+; LOWER-LABEL: @field_offset_array(
+; LOWER: load ptr, ptr {{.*}}!invariant.load
+; LOWER: load i8, ptr {{.*}}!invariant.load
+; LOWER: load i32, ptr {{.*}}!invariant.load
+; LOWER-NOT: call i64 @llvm.cj.get.field.offset
+; LOWER: ret i64
+define i64 @field_offset_array(ptr %args, i64 %idx) {
+entry:
+  %ti = call ptr @llvm.cj.get.type.info(ptr @RawArray.tt, i32 1, ptr %args)
+  %off = call i64 @llvm.cj.get.field.offset(ptr %ti, i64 %idx, i32 8)
+  ret i64 %off
+}
+
+; is.typeinfo.equal compares the two immutable UUIDs.
+; LOWER-LABEL: @typeinfo_equal(
+; LOWER: load i32, ptr {{.*}}!invariant.load
+; LOWER: load i32, ptr {{.*}}!invariant.load
+; LOWER: icmp eq i32
+; LOWER-NOT: call i1 @llvm.cj.is.typeinfo.equal
+; LOWER: ret i1
+define i1 @typeinfo_equal(ptr %a, ptr %b) {
+entry:
+  %eq = call i1 @llvm.cj.is.typeinfo.equal(ptr %a, ptr %b)
+  ret i1 %eq
 }

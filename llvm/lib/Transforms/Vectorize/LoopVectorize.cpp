@@ -4584,10 +4584,14 @@ bool LoopVectorizationCostModel::isScalarWithPredication(
     if (VF.isVector())
       VTy = VectorType::get(Ty, VF);
     const Align Alignment = getLoadStoreAlignment(I);
-    return isa<LoadInst>(I) ? !(isLegalMaskedLoad(Ty, Ptr, Alignment) ||
-                                TTI.isLegalMaskedGather(VTy, Alignment))
-                            : !(isLegalMaskedStore(Ty, Ptr, Alignment) ||
-                                TTI.isLegalMaskedScatter(VTy, Alignment));
+    // Cangjie: like isLegalGatherOrScatter, never count on a masked
+    // gather/scatter through an addrspace(1) GC pointer.
+    const bool AllowGS = Ptr->getType()->getPointerAddressSpace() != 1;
+    return isa<LoadInst>(I)
+               ? !(isLegalMaskedLoad(Ty, Ptr, Alignment) ||
+                   (AllowGS && TTI.isLegalMaskedGather(VTy, Alignment)))
+               : !(isLegalMaskedStore(Ty, Ptr, Alignment) ||
+                   (AllowGS && TTI.isLegalMaskedScatter(VTy, Alignment)));
   }
   case Instruction::UDiv:
   case Instruction::SDiv:
