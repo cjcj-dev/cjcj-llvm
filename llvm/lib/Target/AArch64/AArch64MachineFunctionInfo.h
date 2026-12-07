@@ -39,6 +39,10 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   /// Backreference to the machine function.
   MachineFunction *MF;
 
+  /// Frozen before branch relaxation. Earlier size queries use the larger,
+  /// inline sequences while the machine function is still changing.
+  Optional<bool> InlineCJSlowPaths;
+
   /// Number of bytes of arguments this function has on the stack. If the callee
   /// is expected to restore the argument stack this should be a multiple of 16,
   /// all usable during a tail call.
@@ -192,6 +196,13 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
 
 public:
   explicit AArch64FunctionInfo(MachineFunction &MF);
+
+  bool hasCJSlowPathLayout() const { return InlineCJSlowPaths.has_value(); }
+  bool useInlineCJSlowPaths() const { return InlineCJSlowPaths.value_or(true); }
+  void setInlineCJSlowPaths(bool Inline) {
+    assert(!InlineCJSlowPaths && "Cangjie slow path layout already frozen");
+    InlineCJSlowPaths = Inline;
+  }
 
   MachineFunctionInfo *
   clone(BumpPtrAllocator &Allocator, MachineFunction &DestMF,

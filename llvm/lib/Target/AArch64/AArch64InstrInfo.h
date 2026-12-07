@@ -26,6 +26,7 @@
 namespace llvm {
 
 class AArch64Subtarget;
+class MDString;
 
 static const MachineMemOperand::Flags MOSuppressPair =
     MachineMemOperand::MOTargetFlag1;
@@ -47,6 +48,12 @@ public:
   const AArch64RegisterInfo &getRegisterInfo() const { return RI; }
 
   unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
+
+  static bool shouldEmitCJReturnPoll(const MachineInstr &MI);
+  static bool shouldEmitCJSafepointCheck(const MachineInstr &MI);
+  static const MDString *getCJReturnPollDescriptorPackage(
+      const MachineFunction &MF);
+  void initializeCJSlowPathLayout(MachineFunction &MF) const;
 
   bool isAsCheapAsAMove(const MachineInstr &MI) const override;
 
@@ -354,7 +361,10 @@ protected:
   isCopyInstrImpl(const MachineInstr &MI) const override;
 
 private:
-  unsigned getInstBundleLength(const MachineInstr &MI) const;
+  unsigned getInstSizeInBytes(const MachineInstr &MI, bool InlineCJSlowPaths,
+                              bool IncludeCJTrailers) const;
+  unsigned getInstBundleLength(const MachineInstr &MI, bool InlineCJSlowPaths,
+                               bool IncludeCJTrailers) const;
 
   /// Sets the offsets on outlined instructions in \p MBB which use SP
   /// so that they will be valid post-outlining.

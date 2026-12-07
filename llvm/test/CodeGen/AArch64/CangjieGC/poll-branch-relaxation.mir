@@ -1,0 +1,54 @@
+# RUN: llc %s -mtriple=aarch64-unknown-linux-gnu -start-before=aarch64-fix-cortex-a53-835769-pass --cangjie-pipeline --cj-safepoint-outline=false -O2 -filetype=obj -o %t.elf
+# RUN: llvm-objdump -dr --no-show-raw-insn %t.elf | FileCheck %s
+# RUN: llc %s -mtriple=arm64-apple-darwin -start-before=aarch64-fix-cortex-a53-835769-pass --cangjie-pipeline --cj-safepoint-outline=false -O2 -filetype=obj -o %t.macho
+# RUN: llvm-objdump -dr --no-show-raw-insn %t.macho | FileCheck %s
+
+# The first TBZ can reach bb.4 only after relaxation. Two intermediate
+# return polls put the displacement past +32764 bytes. The StackCheck is
+# emitted in the entry block and bb.3's call keeps it from being elided.
+# CHECK: b.gt
+# CHECK: {{_?}}CJ_MCC_StackGrowStub
+# CHECK: tbnz x0, #32,
+# CHECK-NEXT: b 0x
+# CHECK-COUNT-3: b.hi
+
+--- |
+  declare void @CJ_MCC_StackCheck()
+  declare void @callee()
+  define void @relax_return_polls(i64 %arg) gc "cangjie" { ret void }
+
+  !llvm.module.flags = !{!0}
+  !0 = !{i32 1, !"Cangjie_PACKAGE_ID", !"branchrelax"}
+...
+---
+name: relax_return_polls
+tracksRegLiveness: true
+frameInfo:
+  stackSize: 16
+body: |
+  bb.0:
+    successors: %bb.1, %bb.4
+    liveins: $x0, $lr
+    early-clobber $sp = STRXpre $lr, $sp, -16
+    STATEPOINT 5, 0, 0, @CJ_MCC_StackCheck, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_cangjiegc, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
+    TBZX $x0, 32, %bb.4
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $x0
+    TBNZX $x0, 33, %bb.3
+
+  bb.2:
+    early-clobber $sp, $lr = LDRXpost $sp, 16
+    RET $lr
+
+  bb.3:
+    STATEPOINT 0, 0, 0, @callee, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_aapcs, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
+    INLINEASM &".space 32728", 1
+    early-clobber $sp, $lr = LDRXpost $sp, 16
+    RET $lr
+
+  bb.4:
+    early-clobber $sp, $lr = LDRXpost $sp, 16
+    RET $lr
+...

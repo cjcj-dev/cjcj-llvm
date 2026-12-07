@@ -147,6 +147,8 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override {
     AArch64FI = MF.getInfo<AArch64FunctionInfo>();
     STI = &MF.getSubtarget<AArch64Subtarget>();
+    // MIR can enter the pipeline after the slow path layout pass.
+    STI->getInstrInfo()->initializeCJSlowPathLayout(MF);
 
     SetupMachineFunction(MF);
 
@@ -260,7 +262,9 @@ private:
   void emitSafepoint(const MachineInstr &MI);
   void emitCJSafepointInlineCheck(const MachineInstr &MI);
   void emitCJReturnPoll();
+  void emitCJReturnPollSlowPath(MCSymbol *PC);
   void emitCJReturnPollStubs();
+  void emitCJPageAddress(unsigned Reg, MCSymbol *Symbol);
   int emitCJSafepointInlineCall(unsigned Index) override;
   void emitGetCJTLSData(int64_t Offset);
   void emitCangjieRuntimeCall(MCSymbol *Sym, bool IsTailCall = false);
@@ -1343,7 +1347,7 @@ void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
   if (CJPipeline) {
     uint64_t ID = SOpers.getID();
     // `call CJ_MCC_HandleSafepoint` in cangjie function.
-    if (!EnableSafepointOutline && ID == Cangjie::CJStatepointID::Safepoint) {
+    if (AArch64InstrInfo::shouldEmitCJSafepointCheck(MI)) {
       emitCJSafepointInlineCheck(MI);
       return;
     }
@@ -1490,17 +1494,8 @@ void AArch64AsmPrinter::emitFMov0(const MachineInstr &MI) {
 // instructions) auto-generated.
 #include "AArch64GenMCPseudoLowering.inc"
 
-static bool isCJReturnOpcode(const MachineInstr *MI) {
-  if (MI->getOpcode() == AArch64::RET_ReallyLR)
-    return true;
-  // aarch64-expand-pseudo rewrites RET_ReallyLR to RET LR before emission.
-  return MI->getOpcode() == AArch64::RET && MI->getNumOperands() > 0 &&
-         MI->getOperand(0).isReg() &&
-         MI->getOperand(0).getReg() == AArch64::LR;
-}
-
 void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
-  if (isCJReturnOpcode(MI) && needsCJReturnPoll())
+  if (AArch64InstrInfo::shouldEmitCJReturnPoll(*MI))
     emitCJReturnPoll();
 
   AArch64_MC::verifyInstructionPredicates(MI->getOpcode(), STI->getFeatureBits());
@@ -2292,111 +2287,89 @@ void AArch64AsmPrinter::emitMetadataAddress() {
   }
 }
 
-// Note: emit specific inst should update inst size info in
-// AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
-//  ldr x9, [x28, #SafepointCheckAddrOffset]
-//  tst x9, #1
-// >>>>>>>>>>>>>>>>>>>
-// case 1:
-//  b.ne Label
-//  ...
-// Label:
-//  adrp  x9, CJ_MCC_HandleSafepoint.CJStubGV
-//  ldr x9, [x9, :lo12:CJ_MCC_HandleSafepoint.CJStubGV]
-//  blr x9
-// =================== Offset beyond 0x7FFFF
-// case 2:
-//  b.eq Label
-//  adrp  x9, CJ_MCC_HandleSafepoint.CJStubGV
-//  ldr x9, [x9, :lo12:CJ_MCC_HandleSafepoint.CJStubGV]
-//  blr x9
-// Label:
-//  ...
-// <<<<<<<<<<<<<<<<<<<
 void AArch64AsmPrinter::emitCJReturnPoll() {
+  using namespace AArch64;
   // HotSpot aarch64.ad:1869-1884: compare only after removing the frame.
   auto *PC = OutContext.createTempSymbol("cj_return_pc");
-  auto *Slow = OutContext.createTempSymbol("cj_return_slow");
   OutStreamer->emitLabel(PC);
   SM.recordCJReturnMap(*PC);
-  EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXui)
-      .addReg(AArch64::X16).addReg(AArch64::X28)
+  EmitToStreamer(*OutStreamer, MCInstBuilder(LDRXui)
+      .addReg(X16).addReg(X28)
       .addImm(getSafepointCheckAddrOffsetInCJTLS() / 8));
-  EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::SUBSXrx64)
-      .addReg(AArch64::XZR).addReg(AArch64::SP).addReg(AArch64::X16)
+  EmitToStreamer(*OutStreamer, MCInstBuilder(SUBSXrx64)
+      .addReg(XZR).addReg(SP).addReg(X16)
       .addImm(AArch64_AM::getArithExtendImm(AArch64_AM::UXTX, 0)));
-  EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::Bcc)
-      .addImm(AArch64CC::HI)
-      .addExpr(MCSymbolRefExpr::create(Slow, OutContext)));
-  CJReturnPolls.emplace_back(PC, Slow);
+
+  if (AArch64FI->useInlineCJSlowPaths()) {
+    auto *Resume = OutContext.createTempSymbol("cj_return_ok");
+    EmitToStreamer(*OutStreamer, MCInstBuilder(Bcc)
+        .addImm(AArch64CC::LS)
+        .addExpr(MCSymbolRefExpr::create(Resume, OutContext)));
+    emitCJReturnPollSlowPath(PC);
+    OutStreamer->emitLabel(Resume);
+  } else {
+    auto *Slow = OutContext.createTempSymbol("cj_return_slow");
+    EmitToStreamer(*OutStreamer, MCInstBuilder(Bcc)
+        .addImm(AArch64CC::HI)
+        .addExpr(MCSymbolRefExpr::create(Slow, OutContext)));
+    CJReturnPolls.emplace_back(PC, Slow);
+  }
+}
+
+void AArch64AsmPrinter::emitCJPageAddress(unsigned Reg, MCSymbol *Symbol) {
+  using namespace AArch64;
+  MCOperand Page, Offset;
+  MCInstLowering.lowerOperand(
+      MachineOperand::CreateMCSymbol(Symbol, AArch64II::MO_PAGE), Page);
+  MCInstLowering.lowerOperand(
+      MachineOperand::CreateMCSymbol(Symbol,
+                                     AArch64II::MO_PAGEOFF | AArch64II::MO_NC),
+      Offset);
+  EmitToStreamer(*OutStreamer, MCInstBuilder(ADRP).addReg(Reg).addOperand(Page));
+  EmitToStreamer(*OutStreamer, MCInstBuilder(ADDXri)
+      .addReg(Reg).addReg(Reg).addOperand(Offset).addImm(0));
+}
+
+void AArch64AsmPrinter::emitCJReturnPollSlowPath(MCSymbol *PC) {
+  using namespace AArch64;
+  auto *Handler = GetExternalSymbolSymbol("CJ_MCC_HandleReturnSafepoint");
+  MCOperand Page, Offset;
+  MCInstLowering.lowerOperand(MachineOperand::CreateMCSymbol(
+                                  Handler, AArch64II::MO_PAGE | AArch64II::MO_GOT),
+                              Page);
+  MCInstLowering.lowerOperand(
+      MachineOperand::CreateMCSymbol(
+          Handler, AArch64II::MO_PAGEOFF | AArch64II::MO_NC | AArch64II::MO_GOT),
+      Offset);
+  // x17 must be startPC and x16 the return-site PC at the handler entry.
+  // A PLT veneer would clobber both, so use x9 for the resolved target.
+  // x9, x16 and x17 are caller-saved, and BR leaves LR and SP intact.
+  EmitToStreamer(*OutStreamer, MCInstBuilder(ADRP).addReg(X9).addOperand(Page));
+  EmitToStreamer(*OutStreamer, MCInstBuilder(LDRXui)
+      .addReg(X9).addReg(X9).addOperand(Offset));
+  if (AArch64FI->useInlineCJSlowPaths())
+    emitCJPageAddress(X17, getFunctionBegin());
+  else
+    EmitToStreamer(*OutStreamer, MCInstBuilder(ADR).addReg(X17).addExpr(
+        MCSymbolRefExpr::create(getFunctionBegin(), OutContext)));
+  EmitToStreamer(*OutStreamer, MCInstBuilder(ADR).addReg(X16).addExpr(
+      MCSymbolRefExpr::create(PC, OutContext)));
+
+  // Mach-O coalescing may leave multiple __cjfuncmap pairs for the same
+  // startPC. Pass this atom's descriptor in caller-saved x10.
+  if (const MDString *Package =
+          AArch64InstrInfo::getCJReturnPollDescriptorPackage(*MF)) {
+    auto *Desc = OutContext.getOrCreateSymbol(
+        ".Lmethod_desc." + Package->getString() + "." + CurrentFnSym->getName());
+    emitCJPageAddress(X10, Desc);
+  }
+  EmitToStreamer(*OutStreamer, MCInstBuilder(BR).addReg(X9));
 }
 
 void AArch64AsmPrinter::emitCJReturnPollStubs() {
-  const Triple &TT = TM.getTargetTriple();
-  MCSymbol *MachODescSymbol = nullptr;
-  if (!CJReturnPolls.empty() && TT.isOSBinFormatMachO()) {
-    Metadata *MD =
-        MF->getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
-    if (auto *MDS = dyn_cast_or_null<MDString>(MD)) {
-      MachODescSymbol = OutContext.getOrCreateSymbol(
-          ".Lmethod_desc." + MDS->getString() + "." + CurrentFnSym->getName());
-    }
-  }
   for (const auto &Poll : CJReturnPolls) {
     OutStreamer->emitLabel(Poll.second);
-    auto *HandlerSymbol =
-        GetExternalSymbolSymbol("CJ_MCC_HandleReturnSafepoint");
-    auto *Handler = MCSymbolRefExpr::create(HandlerSymbol, OutContext);
-    const MCExpr *Page;
-    const MCExpr *PageOffset;
-    if (TT.isOSBinFormatMachO()) {
-      Page = MCSymbolRefExpr::create(
-          HandlerSymbol, MCSymbolRefExpr::VK_GOTPAGE, OutContext);
-      PageOffset = MCSymbolRefExpr::create(
-          HandlerSymbol, MCSymbolRefExpr::VK_GOTPAGEOFF, OutContext);
-    } else {
-      Page = AArch64MCExpr::create(Handler, AArch64MCExpr::VK_GOT_PAGE,
-                                   OutContext);
-      PageOffset = AArch64MCExpr::create(Handler, AArch64MCExpr::VK_GOT_LO12,
-                                         OutContext);
-    }
-    // x17 must be startPC and x16 the return-site PC at the handler entry.
-    // A PLT veneer would clobber both, so the resolved target goes in x9
-    // (AAPCS caller-saved, not an AAPCS return register) before those adrs.
-    // br does not change LR or SP.
-    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ADRP)
-        .addReg(AArch64::X9)
-        .addExpr(Page));
-    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXui)
-        .addReg(AArch64::X9).addReg(AArch64::X9)
-        .addExpr(PageOffset));
-    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ADR)
-        .addReg(AArch64::X17)
-        .addExpr(MCSymbolRefExpr::create(getFunctionBegin(), OutContext)));
-    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ADR)
-        .addReg(AArch64::X16)
-        .addExpr(MCSymbolRefExpr::create(Poll.first, OutContext)));
-    // On Mach-O, weak/linkonce_odr coalescing can leave multiple __cjfuncmap
-    // pairs for the same startPC with different per-package descriptors.
-    // Pass this atom's own descriptor in x10 (AAPCS64 caller-saved, non-return,
-    // saved at .Lmrt_a64_all_x10 in HandleReturnSafepointStub.S).
-    if (MachODescSymbol) {
-      EmitToStreamer(
-          *OutStreamer,
-          MCInstBuilder(AArch64::ADRP)
-              .addReg(AArch64::X10)
-              .addExpr(MCSymbolRefExpr::create(
-                  MachODescSymbol, MCSymbolRefExpr::VK_PAGE, OutContext)));
-      EmitToStreamer(
-          *OutStreamer,
-          MCInstBuilder(AArch64::ADDXri)
-              .addReg(AArch64::X10)
-              .addReg(AArch64::X10)
-              .addExpr(MCSymbolRefExpr::create(
-                  MachODescSymbol, MCSymbolRefExpr::VK_PAGEOFF, OutContext))
-              .addImm(AArch64_AM::getShiftValue(0)));
-    }
-    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::BR).addReg(AArch64::X9));
+    emitCJReturnPollSlowPath(Poll.first);
   }
   CJReturnPolls.clear();
 }
@@ -2411,10 +2384,7 @@ void AArch64AsmPrinter::emitCJSafepointInlineCheck(const MachineInstr &MI) {
                    .addImm(AArch64_AM::encodeLogicalImmediate(1, 64));
   EmitToStreamer(*OutStreamer, Cmp);
 
-  // If Jmp size beyond the 19bit, emitting safepoint on following inst
-  // instead of emit it at the end of the function.
-  // Each Inst size is 4 bytes.
-  if (MI.getMF()->getInstructionCount() * 4 > 0x7FFFF) {
+  if (AArch64FI->useInlineCJSlowPaths()) {
     MCSymbol *EndLabel = Ctx.createTempSymbol();
     MCInst Branch = MCInstBuilder(AArch64::Bcc)
                         .addImm(AArch64CC::EQ)

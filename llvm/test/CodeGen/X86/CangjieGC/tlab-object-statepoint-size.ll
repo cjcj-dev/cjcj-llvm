@@ -2,10 +2,10 @@
 ; REQUIRES: aarch64-registered-target, asserts
 ;
 ; Statepoint id 0 is outlined to an internal fast function whose body is still
-; a call to CJ_MCC_NewObject. The caller block stays 0x24. The outlined block
-; is the same 11-instruction replacement as the direct call: 0x38.
+; a call to CJ_MCC_NewObject. The managed caller has a 12-byte return poll.
+; The outlined block has the 11-instruction replacement for the call.
 ; CHECK: Basic blocks before relaxation
-; CHECK-NEXT: %bb.0 offset=00000000 size=0x24
+; CHECK-NEXT: %bb.0 offset=00000000 size=0x30
 ; CHECK: Basic blocks before relaxation
 ; CHECK-NEXT: %bb.0 offset=00000000 size=0x38
 

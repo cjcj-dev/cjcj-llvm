@@ -266,6 +266,12 @@ static bool isCJMachO(MachineFunction &MF) {
           MF.getTarget().getTargetTriple().isOSBinFormatMachO());
 }
 
+bool AArch64FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
+  // preCJStackCheck finds the check in the entry block. Keep it with the
+  // managed prologue, where the function address is also in reach of ADR.
+  return !MF.getFunction().hasCangjieGC();
+}
+
 static void storeFunctionAddress(MachineFunction &MF,
                                  MachineBasicBlock &MBB,
                                  MachineBasicBlock::iterator MBBI,

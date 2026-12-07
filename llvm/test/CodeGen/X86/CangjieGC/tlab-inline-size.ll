@@ -2,11 +2,10 @@
 ; REQUIRES: aarch64-registered-target, asserts
 ;
 ; The branch relaxation pass calls AArch64InstrInfo's real size estimator.
-; This array block comprises 32 bytes of frame/call bookkeeping plus the
-; twelve emitted TLAB instructions (48 bytes). Keeping the old 52 estimate
-; makes this block 0x54 and fails here, independently of assembly text checks.
+; This block comprises 32 bytes of frame/call bookkeeping, the twelve
+; emitted TLAB instructions (48 bytes), and the 12-byte return poll.
 ; CHECK: Basic blocks before relaxation
-; CHECK-NEXT: %bb.0 offset=00000000 size=0x50
+; CHECK-NEXT: %bb.0 offset=00000000 size=0x5c
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 define i8 addrspace(1)* @allocate_array(i8* %type, i64 %length, i64 %size) gc "cangjie" {

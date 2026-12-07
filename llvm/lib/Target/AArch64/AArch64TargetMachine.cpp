@@ -32,6 +32,7 @@
 #include "llvm/CodeGen/GlobalISel/Localizer.h"
 #include "llvm/CodeGen/GlobalISel/RegBankSelect.h"
 #include "llvm/CodeGen/MIRParser/MIParser.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -771,6 +772,31 @@ void AArch64PassConfig::addPreSched2() {
   }
 }
 
+namespace {
+class AArch64CJSlowPathLayout : public MachineFunctionPass {
+public:
+  static char ID;
+  AArch64CJSlowPathLayout() : MachineFunctionPass(ID) {}
+
+  StringRef getPassName() const override {
+    return "AArch64 Cangjie slow path layout";
+  }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesAll();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    const auto *TII = MF.getSubtarget<AArch64Subtarget>().getInstrInfo();
+    TII->initializeCJSlowPathLayout(MF);
+    return false;
+  }
+};
+} // end anonymous namespace
+
+char AArch64CJSlowPathLayout::ID = 0;
+
 void AArch64PassConfig::addPreEmitPass() {
   // Machine Block Placement might have created new opportunities when run
   // at O3, where the Tail Duplication Threshold is set to 4 instructions.
@@ -786,6 +812,8 @@ void AArch64PassConfig::addPreEmitPass() {
 
   if (EnableBranchTargets)
     addPass(createAArch64BranchTargetsPass());
+
+  addPass(new AArch64CJSlowPathLayout());
 
   // Relax conditional branch instructions if they're otherwise out of
   // range of their destination.

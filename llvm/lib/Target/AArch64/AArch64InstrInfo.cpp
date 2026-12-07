@@ -18,6 +18,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/CJMetadata.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -34,6 +35,7 @@
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCInst.h"
@@ -55,6 +57,12 @@
 
 using namespace llvm;
 
+namespace llvm {
+extern cl::opt<bool> CJPipeline;
+extern cl::opt<bool> EnableSafepointOutline;
+extern cl::opt<bool> EnableStackGrow;
+} // namespace llvm
+
 #define GET_INSTRINFO_CTOR_DTOR
 #include "AArch64GenInstrInfo.inc"
 
@@ -75,6 +83,68 @@ AArch64InstrInfo::AArch64InstrInfo(const AArch64Subtarget &STI)
                           AArch64::CATCHRET),
       RI(STI.getTargetTriple()), Subtarget(STI) {}
 
+bool AArch64InstrInfo::shouldEmitCJReturnPoll(const MachineInstr &MI) {
+  unsigned Opcode = MI.getOpcode();
+  // AArch64ExpandPseudo rewrites RET_ReallyLR to RET LR.
+  if (Opcode != AArch64::RET_ReallyLR &&
+      !(Opcode == AArch64::RET && MI.getNumOperands() > 0 &&
+        MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == AArch64::LR))
+    return false;
+  const MachineFunction &MF = *MI.getMF();
+  return llvm::needsCJReturnPoll(MF.getFunction(),
+                                MF.getTarget().getTargetTriple());
+}
+
+bool AArch64InstrInfo::shouldEmitCJSafepointCheck(const MachineInstr &MI) {
+  return CJPipeline && !EnableSafepointOutline &&
+         isStatepointOpcode(MI.getOpcode()) &&
+         StatepointOpers(&MI).getID() == Cangjie::CJStatepointID::Safepoint;
+}
+
+const MDString *AArch64InstrInfo::getCJReturnPollDescriptorPackage(
+    const MachineFunction &MF) {
+  if (!MF.getTarget().getTargetTriple().isOSBinFormatMachO())
+    return nullptr;
+  return dyn_cast_or_null<MDString>(
+      MF.getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID"));
+}
+
+void AArch64InstrInfo::initializeCJSlowPathLayout(MachineFunction &MF) const {
+  auto *FI = MF.getInfo<AArch64FunctionInfo>();
+  if (FI->hasCJSlowPathLayout())
+    return;
+  if (!MF.getFunction().hasCangjieGC()) {
+    FI->setInlineCJSlowPaths(true);
+    return;
+  }
+
+  // Stub branches and ADRs have a signed 21-bit byte displacement. Leave
+  // half their range for subsequent branch relaxation and late emission.
+  constexpr uint64_t MaxStubLayoutSize = 0x7ffff;
+  // A stub in the function's final section may be unreachable from another
+  // basic block section, regardless of the total emitted byte count.
+  if (MF.hasBBSections()) {
+    FI->setInlineCJSlowPaths(true);
+    return;
+  }
+
+  uint64_t Size = 0;
+  for (const MachineBasicBlock &MBB : MF) {
+    Size += MBB.getAlignment().value() - 1;
+    for (const MachineInstr &MI : MBB) {
+      Size += getInstSizeInBytes(MI, /*InlineCJSlowPaths=*/false,
+                                /*IncludeCJTrailers=*/true);
+      // An out-of-range conditional branch can acquire an unconditional
+      // branch and, if its condition cannot be reversed, a second one.
+      if (MI.isConditionalBranch())
+        Size += 8;
+    }
+    if (Size > MaxStubLayoutSize)
+      break;
+  }
+  FI->setInlineCJSlowPaths(Size > MaxStubLayoutSize);
+}
+
 /// Return the maximum number of bytes of Cangjie Specific CallInst.
 /// 0 means MI is not a Cangjie Specific Call.
 unsigned AArch64InstrInfo::getCangjieSpecificCallInstSizeInBytes(
@@ -86,11 +156,24 @@ unsigned AArch64InstrInfo::getCangjieSpecificCallInstSizeInBytes(
     return 0;
   }
   const MachineOperand *MOSym = nullptr;
+  const TargetMachine &TM = MI.getMF()->getTarget();
+  const Triple &TT = TM.getTargetTriple();
+  // emitCangjieRuntimeCall uses ADRP+LDR+BLR/BR for large Mach-O only.
+  const unsigned GotExtra =
+      TM.getCodeModel() == CodeModel::Large && TT.isOSBinFormatMachO() ? 8 : 0;
   if (isStatepointOpcode(MI.getOpcode())) {
     StatepointOpers SO(&MI);
-    if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast) {
+    if (CJPipeline && SO.getID() == Cangjie::CJStatepointID::NewArrayFast) {
       return 48; // 48 bytes (12 instructions) for the direct TLAB array path
     }
+    if (CJPipeline && SO.getID() == Cangjie::CJStatepointID::StackCheck) {
+      // TLS load, compare, branch, MOVZ, and runtime call. Each stack
+      // adjustment takes up to three instructions. Before frame lowering the
+      // amount to restore may still be unset.
+      return 20 + (EnableStackGrow ? 24 : 12) + GotExtra;
+    }
+    if (SO.getNumPatchBytes())
+      return 0;
     MOSym = &(SO.getCallTarget());
   } else {
     MOSym = &(MI.getOperand(0));
@@ -103,34 +186,18 @@ unsigned AArch64InstrInfo::getCangjieSpecificCallInstSizeInBytes(
     return 0;
   }
   if (Callee->getName().equals("CJ_MCC_NewObject")) {
-    if (MI.getOpcode() == AArch64::TCRETURNdi)
+    if (MI.getOpcode() == AArch64::TCRETURNdi ||
+        MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL)
       return 4;
     return 44; // 44 bytes (11 instructions) for the direct TLAB object path
   }
-  // Under large code model on MachO, emitCangjieRuntimeCall emits ADRP+LDR+BLR
-  // (12B) instead of BL (4B) for runtime calls embedded in the inline lowering
-  // of some cangjie sentinels (e.g. CJStackCheck -> emitStackOverflowCall).
-  // Add the +8B delta under large MachO so jump-table offset computation
-  // (AArch64CompressJumpTables) stays conservative: over-estimate is safe,
-  // under-estimate risks picking too-narrow jump-table entry width.
-  const TargetMachine &TM = MI.getMF()->getTarget();
-  const unsigned GotExtra = (TM.getCodeModel() == CodeModel::Large) ? 8 : 0;
-  if (Callee->isCangjieSafePoint()) {
-    // If Jmp size beyond the 19bit, emitting safepoint on following inst
-    // instead of emit it at the end of the function.
-    // Each Inst size is 4 bytes.
-    if (MI.getMF()->getInstructionCount() * 4 > 0x7FFFF) {
-      return 24; // 24: 24 bytes(6 insts) for safepoint call
-    } else {
-      return 12; // 12: 12 bytes(3 insts) for stack-check call
-    }
-  }
-  if (Callee->getName().isCJStackCheck()) {
-    // emitCJStackCheck -> emitStackOverflowCall uses emitCangjieRuntimeCall,
-    // which under large MachO expands BL to ADRP+LDR+BLR (+8B).
-    return 12 + GotExtra; // 12B base + GOT-call expansion under large MachO
-  }
-  const auto &CallerFunc = MI.getParent()->getParent()->getFunction();
+  const Function &CallerFunc = MI.getMF()->getFunction();
+  if (CallerFunc.isCangjieSafepointStub() && Callee->isCangjieSafePoint())
+    return 24;
+  if (Callee->getName() == "CJ_MRT_PreInitializePackage")
+    return TT.isOSBinFormatMachO() ? 16 + GotExtra : 12;
+  if (Callee->isCangjieThrowException())
+    return 4 + GotExtra;
   if (Callee->isCangjieNativeStub(CallerFunc)) {
     // emitCangjieCallStubInstImpl: 20B (extendStackAndInsertFFIInfoForJmp) +
     // final call BL/B 4B -> ADRP+LDR+BLR/BR 12B under Large+MachO (+GotExtra).
@@ -145,6 +212,14 @@ unsigned AArch64InstrInfo::getCangjieSpecificCallInstSizeInBytes(
 /// GetInstSize - Return the number of bytes of code the specified
 /// instruction may be.  This returns the maximum number of bytes.
 unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
+  const auto *FI = MI.getMF()->getInfo<AArch64FunctionInfo>();
+  return getInstSizeInBytes(MI, FI->useInlineCJSlowPaths(),
+                            /*IncludeCJTrailers=*/false);
+}
+
+unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI,
+                                             bool InlineCJSlowPaths,
+                                             bool IncludeCJTrailers) const {
   const MachineBasicBlock &MBB = *MI.getParent();
   const MachineFunction *MF = MBB.getParent();
   const MCAsmInfo *MAI = MF->getTarget().getMCAsmInfo();
@@ -159,6 +234,17 @@ unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   if (MI.isMetaInstruction())
     return 0;
 
+  if (shouldEmitCJReturnPoll(MI)) {
+    unsigned DescriptorBytes = getCJReturnPollDescriptorPackage(*MF) ? 8 : 0;
+    if (InlineCJSlowPaths)
+      return 40 + DescriptorBytes;
+    // RET plus the three-instruction poll, with an optional five-instruction
+    // trailer (two more when passing the Mach-O descriptor).
+    return 16 + (IncludeCJTrailers ? 20 + DescriptorBytes : 0);
+  }
+  if (shouldEmitCJSafepointCheck(MI))
+    return InlineCJSlowPaths ? 24 : 12 + (IncludeCJTrailers ? 16 : 0);
+
   unsigned NumBytes = getCangjieSpecificCallInstSizeInBytes(MI);
   if (NumBytes != 0) {
     return NumBytes;
@@ -172,6 +258,9 @@ unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   // llvm/lib/Target/AArch64/AArch64InstrInfo.td (default case).
   // Specific cases handle instructions of variable sizes
   switch (Desc.getOpcode()) {
+  case AArch64::ADRP:
+    // The Mach-O Cangjie frame setup materializes a descriptor address.
+    return MI.getFlag(MachineInstr::FrameSetup) ? 8 : 4;
   default:
     if (Desc.getSize())
       return Desc.getSize();
@@ -203,20 +292,22 @@ unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     NumBytes = MI.getOperand(1).getImm();
     break;
   case TargetOpcode::BUNDLE:
-    NumBytes = getInstBundleLength(MI);
+    NumBytes = getInstBundleLength(MI, InlineCJSlowPaths, IncludeCJTrailers);
     break;
   }
 
   return NumBytes;
 }
 
-unsigned AArch64InstrInfo::getInstBundleLength(const MachineInstr &MI) const {
+unsigned AArch64InstrInfo::getInstBundleLength(const MachineInstr &MI,
+                                               bool InlineCJSlowPaths,
+                                               bool IncludeCJTrailers) const {
   unsigned Size = 0;
   MachineBasicBlock::const_instr_iterator I = MI.getIterator();
   MachineBasicBlock::const_instr_iterator E = MI.getParent()->instr_end();
   while (++I != E && I->isInsideBundle()) {
     assert(!I->isBundle() && "No nested bundle!");
-    Size += getInstSizeInBytes(*I);
+    Size += getInstSizeInBytes(*I, InlineCJSlowPaths, IncludeCJTrailers);
   }
   return Size;
 }

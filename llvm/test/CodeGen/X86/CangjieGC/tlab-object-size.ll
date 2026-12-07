@@ -2,10 +2,9 @@
 ; REQUIRES: aarch64-registered-target, asserts
 ;
 ; emitMccNewObjectForCopyGC replaces this call with 11 instructions (44 bytes).
-; The block is a 4-byte spill, that sequence, a 4-byte reload and ret: 0x38.
-; Counting the call as one BL prints size=0x10 and fails here.
+; The block also has a spill, a reload, a RET, and the 12-byte return poll.
 ; CHECK: Basic blocks before relaxation
-; CHECK-NEXT: %bb.0 offset=00000000 size=0x38
+; CHECK-NEXT: %bb.0 offset=00000000 size=0x44
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 define i8 addrspace(1)* @allocate_object(i8* %type, i32 %size) gc "cangjie" {
