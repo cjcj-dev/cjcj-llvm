@@ -934,13 +934,21 @@ void ImportFile::parse() {
   const auto *hdr = reinterpret_cast<const coff_import_header *>(buf);
 
   // Check if the total size is valid.
-  if (mb.getBufferSize() != sizeof(*hdr) + hdr->SizeOfData)
+  if (mb.getBufferSize() < sizeof(*hdr) ||
+      mb.getBufferSize() - sizeof(*hdr) != hdr->SizeOfData)
     fatal("broken import library");
 
   // Read names and create an __imp_ symbol.
-  StringRef name = saver().save(StringRef(buf + sizeof(*hdr)));
+  const char *bufEnd = buf + mb.getBufferSize();
+  const char *symStart = buf + sizeof(*hdr);
+  if (memchr(symStart, '\0', bufEnd - symStart) == nullptr)
+    fatal("broken import library");
+  StringRef name = saver().save(StringRef(symStart));
   StringRef impName = saver().save("__imp_" + name);
-  const char *nameStart = buf + sizeof(coff_import_header) + name.size() + 1;
+  const char *nameStart = symStart + name.size() + 1;
+  if (nameStart >= bufEnd ||
+      memchr(nameStart, '\0', bufEnd - nameStart) == nullptr)
+    fatal("broken import library");
   dllName = std::string(StringRef(nameStart));
   StringRef extName;
   switch (hdr->getNameType()) {
@@ -957,6 +965,18 @@ void ImportFile::parse() {
     extName = ltrim1(name, "?@_");
     extName = extName.substr(0, extName.find('@'));
     break;
+  case IMPORT_NAME_EXPORTAS: {
+    const char *exportNameStart = nameStart + dllName.size() + 1;
+    if (exportNameStart >= bufEnd ||
+        memchr(exportNameStart, '\0', bufEnd - exportNameStart) == nullptr)
+      fatal("broken import library");
+    extName = saver().save(StringRef(exportNameStart));
+    if (extName.empty())
+      fatal("broken import library");
+    break;
+  }
+  default:
+    fatal("unknown import name type: " + Twine(hdr->getNameType()));
   }
 
   this->hdr = hdr;

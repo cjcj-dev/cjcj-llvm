@@ -1,0 +1,76 @@
+# REQUIRES: x86
+# RUN: rm -rf %t.dir && split-file %s %t.dir
+# RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj %t.dir/main.s -o %t.dir/main.obj
+# RUN: %python %t.dir/make_libs.py %t.dir
+# RUN: llvm-ar s %t.dir/good.lib
+# RUN: llvm-ar s %t.dir/empty_export.lib
+# RUN: llvm-ar s %t.dir/missing_export.lib
+# RUN: llvm-ar s %t.dir/unknown_nt.lib
+# RUN: llvm-readobj %t.dir/good.lib | FileCheck --check-prefix=DUMP %s
+# RUN: lld-link /entry:main /subsystem:console /out:%t.dir/out.exe %t.dir/main.obj %t.dir/good.lib
+# RUN: llvm-readobj --coff-imports %t.dir/out.exe | FileCheck --check-prefix=IMPORT %s
+# RUN: env LLD_IN_TEST=1 not lld-link /entry:main /subsystem:console /out:%t.dir/bad1.exe %t.dir/main.obj %t.dir/empty_export.lib 2>&1 | FileCheck --check-prefix=BROKEN %s
+# RUN: env LLD_IN_TEST=1 not lld-link /entry:main /subsystem:console /out:%t.dir/bad2.exe %t.dir/main.obj %t.dir/missing_export.lib 2>&1 | FileCheck --check-prefix=BROKEN %s
+# RUN: env LLD_IN_TEST=1 not lld-link /entry:main /subsystem:console /out:%t.dir/bad3.exe %t.dir/main.obj %t.dir/unknown_nt.lib 2>&1 | FileCheck --check-prefix=UNKNOWN %s
+
+# DUMP:      Name type: exportas
+# DUMP-NEXT: Symbol: __imp__crt_atexit
+# DUMP-NEXT: Symbol: _crt_atexit
+
+# IMPORT:      Import {
+# IMPORT-NEXT:   Name: msvcrt.dll
+# IMPORT-NEXT:   ImportLookupTableRVA:
+# IMPORT-NEXT:   ImportAddressTableRVA:
+# IMPORT-NEXT:   Symbol: exit (0)
+# IMPORT-NEXT:   Symbol: atexit (0)
+# IMPORT-NEXT: }
+
+# BROKEN: broken import library
+# UNKNOWN: unknown import name type: 5
+
+#--- main.s
+.text
+.globl main
+main:
+  call _crt_atexit
+  call __msvcrt_exit
+  ret
+
+#--- make_libs.py
+import os
+import struct
+import sys
+
+def make_short_import(sym, dll, export_as, name_type, machine=0x8664):
+    payload = sym.encode() + b"\0" + dll.encode() + b"\0"
+    if export_as is not None:
+        payload += export_as.encode() + b"\0"
+    hdr = struct.pack(
+        "<HHHHIIHH", 0, 0xFFFF, 0, machine, 0, len(payload), 0, (name_type << 2) | 0
+    )
+    return hdr + payload
+
+def write_ar(path, members):
+    out = bytearray(b"!<arch>\n")
+    for name, data in members:
+        hdr = f"{name:<16}{0:<12}{0:<6}{0:<6}{0:<8}{len(data):<10}`\n".encode()
+        out += hdr + data
+        if len(data) & 1:
+            out += b"\n"
+    with open(path, "wb") as f:
+        f.write(out)
+
+out_dir = sys.argv[1]
+write_ar(os.path.join(out_dir, "good.lib"), [
+    ("msvcrt.dll/", make_short_import("_crt_atexit", "msvcrt.dll", "atexit", 4)),
+    ("msvcrt.dll/", make_short_import("__msvcrt_exit", "msvcrt.dll", "exit", 4)),
+])
+write_ar(os.path.join(out_dir, "empty_export.lib"), [
+    ("msvcrt.dll/", make_short_import("_crt_atexit", "msvcrt.dll", "", 4)),
+])
+write_ar(os.path.join(out_dir, "missing_export.lib"), [
+    ("msvcrt.dll/", make_short_import("_crt_atexit", "msvcrt.dll", None, 4)),
+])
+write_ar(os.path.join(out_dir, "unknown_nt.lib"), [
+    ("msvcrt.dll/", make_short_import("_crt_atexit", "msvcrt.dll", "atexit", 5)),
+])

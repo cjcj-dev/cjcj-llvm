@@ -701,7 +701,10 @@ enum ImportNameType : unsigned {
   IMPORT_NAME_NOPREFIX = 2,
   /// The import name is the public symbol name, but skipping the leading ?,
   /// @, or optionally _, and truncating at the first @.
-  IMPORT_NAME_UNDECORATE = 3
+  IMPORT_NAME_UNDECORATE = 3,
+  /// The import name is explicitly specified as a third null-terminated string
+  /// after the symbol name and DLL name.
+  IMPORT_NAME_EXPORTAS = 4
 };
 
 struct ImportHeader {
