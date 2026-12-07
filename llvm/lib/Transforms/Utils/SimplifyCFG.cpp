@@ -58,6 +58,7 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/SafepointIRVerifier.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Use.h"
 #include "llvm/IR/User.h"
@@ -82,7 +83,6 @@
 #include <iterator>
 #include <map>
 #include <set>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1702,6 +1702,20 @@ static bool replacingOperandWithVariableIsCheap(const Instruction *I,
   return !isa<IntrinsicInst>(I);
 }
 
+// CJRewriteStatepoint registers entry allocas and sret arguments at offset 0,
+// and struct liveness drops non-alloca bases. A PHI cannot be used as the sret
+// slot for a result containing GC references.
+static bool isCangjieRefSRetOperand(const Instruction *I, unsigned OpIdx) {
+  const auto *CB = dyn_cast<CallBase>(I);
+  if (!CB || OpIdx >= CB->arg_size() ||
+      !CB->getFunction()->hasCangjieGC() ||
+      !CB->paramHasAttr(OpIdx, Attribute::StructRet))
+    return false;
+
+  Type *SRetTy = CB->getParamStructRetType(OpIdx);
+  return !SRetTy || isGCPointerType(SRetTy) || containsGCPtrType(SRetTy);
+}
+
 // All instructions in Insts belong to different blocks that all unconditionally
 // branch to a common successor. Analyze each instruction and return true if it
 // would be possible to sink them into their successor, creating one common
@@ -1825,17 +1839,8 @@ static bool canSinkInstructions(
           !canReplaceOperandWithVariable(I0, OI))
         // We can't create a PHI from this GEP.
         return false;
-      // A PHI-based sret operand is never a registered GC root slot:
-      // CJRewriteStatepoint only registers entry allocas / sret arguments at
-      // offset 0, and struct liveness drops non-alloca bases. Do not sink a
-      // call whose ref-bearing sret operand differs between predecessors.
-      auto *CB = dyn_cast<CallBase>(I0);
-      if (CB && OI < CB->arg_size() && CB->getFunction()->hasCangjieGC() &&
-          CB->paramHasAttr(OI, Attribute::StructRet)) {
-        Type *SRetTy = CB->getParamStructRetType(OI);
-        if (!SRetTy || isGCPointerType(SRetTy) || containsGCPtrType(SRetTy))
-          return false;
-      }
+      if (isCangjieRefSRetOperand(I0, OI))
+        return false;
       for (auto *I : Insts)
         PHIOperands[I].push_back(I->getOperand(OI));
     }
@@ -2293,7 +2298,8 @@ bool CompatibleSets::shouldBelongToSameSet(ArrayRef<InvokeInst *> Invokes) {
 
   // Can we theoretically merge these `invoke`s?
   auto IsIllegalToMerge = [](InvokeInst *II) {
-    return II->cannotMerge() || II->isInlineAsm();
+    return II->cannotMerge() || II->isInlineAsm() ||
+           II->getType()->isTokenTy() || isa<GCStatepointInst>(II);
   };
   if (any_of(Invokes, IsIllegalToMerge))
     return false;
@@ -2378,16 +2384,27 @@ bool CompatibleSets::shouldBelongToSameSet(ArrayRef<InvokeInst *> Invokes) {
     if (!II->isSameOperationAs(II0))
       return false;
 
-  // Can we theoretically form the data operands for the merged `invoke`?
-  auto IsIllegalToMergeArguments = [](auto Ops) {
-    Type *Ty = std::get<0>(Ops)->getType();
-    assert(Ty == std::get<1>(Ops)->getType() && "Incompatible types?");
-    return Ty->isTokenTy() && std::get<0>(Ops) != std::get<1>(Ops);
-  };
-  assert(Invokes.size() == 2 && "Always called with exactly two candidates.");
-  if (any_of(zip(Invokes[0]->data_ops(), Invokes[1]->data_ops()),
-             IsIllegalToMergeArguments))
-    return false;
+  // Every differing data operand needs a PHI in the merged invoke.
+  const InvokeInst *II1 = Invokes[1];
+  for (unsigned OI = 0, OE = II0->data_operands_size(); OI != OE; ++OI) {
+    Value *Op = II0->getOperand(OI);
+    assert(Op->getType() == II1->getOperand(OI)->getType() &&
+           "Incompatible types?");
+    if (Op == II1->getOperand(OI))
+      continue;
+    if (Op->getType()->isTokenTy())
+      return false;
+    if (OI < II0->arg_size()) {
+      if (!canReplaceOperandWithVariable(II0, OI) ||
+          !canReplaceOperandWithVariable(II1, OI) ||
+          isCangjieRefSRetOperand(II0, OI))
+        return false;
+    } else if (II0->isBundleOperand(OI) &&
+               II0->getOperandBundleForOperand(OI).getTagID() ==
+                   LLVMContext::OB_clang_arc_attachedcall) {
+      return false;
+    }
+  }
 
   return true;
 }
