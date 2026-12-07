@@ -12,7 +12,7 @@ define void @test_gep_const(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-LABEL: @test_gep_const(
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE:%.*]], i32 15
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE_RELOC]], i32 15
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[BASE_RELOC]])
@@ -31,7 +31,7 @@ define void @test_gep_idx(ptr addrspace(1) %base, i32 %idx) gc "cangjie" {
 ; CHECK-LABEL: @test_gep_idx(
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE:%.*]], i32 [[IDX:%.*]]
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE_RELOC]], i32 [[IDX]]
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[BASE_RELOC]])
@@ -49,7 +49,7 @@ entry:
 define void @test_bitcast(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-LABEL: @test_bitcast(
 ; CHECK-NEXT:  entry:
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE:%.*]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE:%.*]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[BASE_RELOC]])
 ; CHECK-NEXT:    call void @use_obj64(ptr addrspace(1) [[BASE_RELOC]])
@@ -65,7 +65,7 @@ entry:
 define void @test_bitcast_bitcast(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-LABEL: @test_bitcast_bitcast(
 ; CHECK-NEXT:  entry:
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE:%.*]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE:%.*]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[BASE_RELOC]])
 ; CHECK-NEXT:    call void @use_obj16(ptr addrspace(1) [[BASE_RELOC]])
@@ -84,7 +84,7 @@ define void @test_addrspacecast_addrspacecast(ptr addrspace(1) %base) gc "cangji
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR1:%.*]] = addrspacecast ptr addrspace(1) [[BASE:%.*]] to ptr
 ; CHECK-NEXT:    [[PTR2:%.*]] = addrspacecast ptr [[PTR1]] to ptr addrspace(1)
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR1_REMAT:%.*]] = addrspacecast ptr addrspace(1) [[BASE_RELOC:%.*]] to ptr
 ; CHECK-NEXT:    [[PTR2_REMAT:%.*]] = addrspacecast ptr [[PTR1_REMAT:%.*]] to ptr addrspace(1)
@@ -106,7 +106,7 @@ define void @test_bitcast_gep(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-LABEL: @test_bitcast_gep(
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR_GEP:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE:%.*]], i32 15
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_GEP_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE_RELOC]], i32 15
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[BASE_RELOC]])
@@ -126,7 +126,7 @@ define void @test_intersecting_chains(ptr addrspace(1) %base, i32 %idx) gc "cang
 ; CHECK-LABEL: @test_intersecting_chains(
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR_GEP:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE:%.*]], i32 15
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_GEP_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE_RELOC]], i32 15
 ; CHECK-NEXT:    call void @use_obj64(ptr addrspace(1) [[PTR_GEP_REMAT]])
@@ -149,7 +149,7 @@ define void @test_cost_threshold(ptr addrspace(1) %base, i32 %idx1, i32 %idx2, i
 ; CHECK-NEXT:    [[PTR_GEP2:%.*]] = getelementptr i32, ptr addrspace(1) [[PTR_GEP]], i32 [[IDX1:%.*]]
 ; CHECK-NEXT:    [[PTR_GEP3:%.*]] = getelementptr i32, ptr addrspace(1) [[PTR_GEP2]], i32 [[IDX2:%.*]]
 ; CHECK-NEXT:    [[PTR_GEP4:%.*]] = getelementptr i32, ptr addrspace(1) [[PTR_GEP3]], i32 [[IDX3:%.*]]
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[PTR_GEP4]], ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[PTR_GEP4]], ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[PTR_GEP4_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 1, i32 0)
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 1, i32 1)
 ; CHECK-NEXT:    call void @use_obj64(ptr addrspace(1) [[PTR_GEP4_RELOC]])
@@ -171,7 +171,7 @@ define void @test_two_derived(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE:%.*]], i32 15
 ; CHECK-NEXT:    [[PTR2:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE]], i32 12
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE_RELOC]], i32 15
 ; CHECK-NEXT:    [[PTR2_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE_RELOC]], i32 12
@@ -193,7 +193,7 @@ define void @test_gep_smallint_array(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-LABEL: @test_gep_smallint_array(
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR:%.*]] = getelementptr [3 x i32], ptr addrspace(1) [[BASE:%.*]], i32 0, i32 2
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_REMAT:%.*]] = getelementptr [3 x i32], ptr addrspace(1) [[BASE_RELOC]], i32 0, i32 2
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[PTR_REMAT]])
@@ -213,7 +213,7 @@ define void @test_invoke(ptr addrspace(1) %base) gc "cangjie" personality ptr @f
 ; CHECK-LABEL: @test_invoke(
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[PTR_GEP:%.*]] = getelementptr i32, ptr addrspace(1) [[BASE:%.*]], i32 15
-; CHECK-NEXT:    [[TOKEN:%.*]] = invoke token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = invoke token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    to label [[NORMAL:%.*]] unwind label [[EXCEPTION:%.*]]
 ; CHECK:       normal:
 ; CHECK-NEXT:    [[BASE_RELOC2:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
@@ -257,7 +257,7 @@ define void @test_loop(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-NEXT:    [[DOT0:%.*]] = phi ptr addrspace(1) [ [[BASE]], [[ENTRY:%.*]] ], [ [[BASE_RELOC:%.*]], [[LOOP]] ]
 ; CHECK-NEXT:    [[PTR_GEP_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[DOT0]], i32 15
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[PTR_GEP_REMAT]])
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[DOT0]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[DOT0]]) ]
 ; CHECK-NEXT:    [[BASE_RELOC]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    br label [[LOOP]]
 ;
@@ -286,7 +286,7 @@ define void @test_too_long(ptr addrspace(1) %base) gc "cangjie" {
 ; CHECK-NEXT:    [[PTR_GEP9:%.*]] = getelementptr i32, ptr addrspace(1) [[PTR_GEP8]], i32 15
 ; CHECK-NEXT:    [[PTR_GEP10:%.*]] = getelementptr i32, ptr addrspace(1) [[PTR_GEP9]], i32 15
 ; CHECK-NEXT:    [[PTR_GEP11:%.*]] = getelementptr i32, ptr addrspace(1) [[PTR_GEP10]], i32 15
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[PTR_GEP11]], ptr addrspace(1) [[BASE]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[PTR_GEP11]], ptr addrspace(1) [[BASE]]) ]
 ; CHECK-NEXT:    [[PTR_GEP11_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 1, i32 0)
 ; CHECK-NEXT:    [[BASE_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 1, i32 1)
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[PTR_GEP11_RELOC]])
@@ -328,7 +328,7 @@ define void @contains_basephi(i1 %cond) gc "cangjie" {
 ; CHECK:       merge:
 ; CHECK-NEXT:    [[BASEPHI:%.*]] = phi ptr addrspace(1) [ [[BASE1]], [[HERE]] ], [ [[BASE2]], [[THERE]] ]
 ; CHECK-NEXT:    [[PTR_GEP:%.*]] = getelementptr i32, ptr addrspace(1) [[BASEPHI]], i32 15
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASEPHI]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASEPHI]]) ]
 ; CHECK-NEXT:    [[BASEPHI_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_GEP_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASEPHI_RELOC]], i32 15
 ; CHECK-NEXT:    call void @use_obj32(ptr addrspace(1) [[PTR_GEP_REMAT]])
@@ -370,7 +370,7 @@ define void @test_intersecting_chains_with_phi(i1 %cond) gc "cangjie" {
 ; CHECK:       merge:
 ; CHECK-NEXT:    [[BASEPHI:%.*]] = phi ptr addrspace(1) [ [[BASE1]], [[HERE]] ], [ [[BASE2]], [[THERE]] ]
 ; CHECK-NEXT:    [[PTR_GEP:%.*]] = getelementptr i32, ptr addrspace(1) [[BASEPHI]], i32 15
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASEPHI]]) ]
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(void ()) @do_safepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) [[BASEPHI]]) ]
 ; CHECK-NEXT:    [[BASEPHI_RELOC:%.*]] = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token [[TOKEN]], i32 0, i32 0)
 ; CHECK-NEXT:    [[PTR_GEP_REMAT:%.*]] = getelementptr i32, ptr addrspace(1) [[BASEPHI_RELOC]], i32 15
 ; CHECK-NEXT:    call void @use_obj64(ptr addrspace(1) [[PTR_GEP_REMAT]])

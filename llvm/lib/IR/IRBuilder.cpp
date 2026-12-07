@@ -838,6 +838,12 @@ CallInst *IRBuilderBase::CreateCJGCStatepointCall(
 
   CallInst *CI =
       CreateCall(Fn, Args, getStatepointBundles(GCArgs, StructArgs), Name);
+  if (ActualCallee.getCallee()->getType()->isOpaquePointerTy()) {
+    assert(ActualCallee.getFunctionType() && "Expected a callee function type");
+    CI->addParamAttr(GCStatepointInst::CalledFunctionPos,
+                     Attribute::get(getContext(), Attribute::ElementType,
+                                    ActualCallee.getFunctionType()));
+  }
   return CI;
 }
 
@@ -915,6 +921,12 @@ InvokeInst *IRBuilderBase::CreateCJGCStatepointInvoke(
   InvokeInst *II =
       CreateInvoke(Fn, NormalDest, UnwindDest, Args,
                    getStatepointBundles(GCArgs, StructArgs), Name);
+  if (ActualInvokee.getCallee()->getType()->isOpaquePointerTy()) {
+    assert(ActualInvokee.getFunctionType() && "Expected a callee function type");
+    II->addParamAttr(GCStatepointInst::CalledFunctionPos,
+                     Attribute::get(getContext(), Attribute::ElementType,
+                                    ActualInvokee.getFunctionType()));
+  }
   return II;
 }
 

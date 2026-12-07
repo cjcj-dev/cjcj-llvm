@@ -1684,11 +1684,6 @@ makeStatepointExplicitImpl(CallBase *Call, /* to replace */
   }
   assert(Token && "Should be set in one of the above branches!");
 
-  if (!Call->getCalledFunction() &&
-      Call->getCalledOperand()->getType()->isOpaquePointerTy())
-    Token->addParamAttr(GCStatepointInst::CalledFunctionPos,
-                        Attribute::get(Call->getContext(), Attribute::ElementType,
-                                       Call->getFunctionType()));
   Token->setName("token");
   if (!Call->getType()->isVoidTy() && !Call->use_empty()) {
     StringRef Name = Call->hasName() ? Call->getName() : "";

@@ -21,7 +21,7 @@ define i32 @test1(i1 %cond, i32 %a) gc "cangjie" {
 ; CHECK-NEXT:    br label [[MERGE]]
 ; CHECK:       merge:
 ; CHECK-NEXT:    [[PHI:%.*]] = phi i32 [ [[A]], [[BRANCH2]] ], [ [[B]], [[BRANCH1]] ]
-; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @foo, i32 0, i32 0)
+; CHECK-NEXT:    [[TOKEN:%.*]] = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr elementtype(i32 ()) @foo, i32 0, i32 0)
 ; CHECK-NEXT:    [[RET1:%.*]] = call i32 @llvm.cj.gc.result.i32(token [[TOKEN]])
 ; CHECK-NEXT:    ret i32 [[RET1]]
 ;

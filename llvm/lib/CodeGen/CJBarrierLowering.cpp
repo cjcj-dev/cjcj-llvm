@@ -2879,13 +2879,19 @@ bool CJBarrierLowering::isCJBarrier(Instruction *I) {
   }
 }
 
-static void replaceFastFunc(Function &F, GCStatepointInst *CI,
+static bool replaceFastFunc(Function &F, GCStatepointInst *CI,
                             StringRef FuncName) {
   Module *M = F.getParent();
+  Function *Callee = CI->getActualCalledFunction();
+  FunctionType *CalleeType = Callee->getFunctionType();
+  if (CI->getActualFunctionType() != CalleeType)
+    return false;
+
   Function *Func = M->getFunction(FuncName);
+  if (Func && Func->getFunctionType() != CalleeType)
+    return false;
   if (Func == nullptr) {
-    Function *Callee = CI->getActualCalledFunction();
-    Func = M->declareCJRuntimeFunc(FuncName, Callee->getFunctionType(), true);
+    Func = M->declareCJRuntimeFunc(FuncName, CalleeType, true);
     Func->setLinkage(GlobalValue::InternalLinkage);
     Func->addFnAttr(Attribute::NoInline);
     Func->addFnAttr("cj-fast-new-obj");
@@ -2895,16 +2901,17 @@ static void replaceFastFunc(Function &F, GCStatepointInst *CI,
     IRB.CreateRet(Ret);
   }
   CI->setArgOperand(GCStatepointInst::CalledFunctionPos, Func);
+  return true;
 }
 
 static bool doNewFastPath(Function &F, SetVector<GCStatepointInst *> &NewObjs) {
   if (CangjieJIT)
     return false;
 
-  for (GCStatepointInst *CI : NewObjs) {
-    replaceFastFunc(F, CI, NewObjFastStr);
-  }
-  return true;
+  bool Changed = false;
+  for (GCStatepointInst *CI : NewObjs)
+    Changed |= replaceFastFunc(F, CI, NewObjFastStr);
+  return Changed;
 }
 
 static bool isNewObj(Instruction *I) {
@@ -2920,17 +2927,20 @@ static bool isNewObj(Instruction *I) {
 static bool isSafepointCall(Instruction *I) {
   if (auto *CI = dyn_cast<GCStatepointInst>(I)) {
     Function *Callee = CI->getActualCalledFunction();
-    if (Callee && Callee->isCangjieSafePoint())
-      return true;
+    if (Callee && Callee->isCangjieSafePoint()) {
+      FunctionType *StubType =
+          FunctionType::get(Type::getVoidTy(I->getContext()), false);
+      return Callee->getFunctionType() == StubType &&
+             CI->getActualFunctionType() == StubType;
+    }
   }
   return false;
 }
 
 static Function *getOrInsertSafepointStub(Module *M, Function *Callee) {
+  FunctionType *FuncType = Callee->getFunctionType();
   if (Function *F = M->getFunction(SafepointStub))
-    return F;
-  FunctionType *FuncType =
-      FunctionType::get(Type::getVoidTy(M->getContext()), false);
+    return F->getFunctionType() == FuncType ? F : nullptr;
   Function *F = cast<Function>(
       M->getOrInsertFunction(SafepointStub, FuncType).getCallee());
   F->addFnAttr(Attribute::NoInline);
@@ -2951,6 +2961,8 @@ static bool combineSafepointStub(Module *M,
     return false;
   Function *F = getOrInsertSafepointStub(
       M, Safepoints.front()->getActualCalledFunction());
+  if (!F)
+    return false;
   for (auto *SI : Safepoints) {
     // Although the callee is replaced, the call is still a safepoint.
     SI->setArgOperand(GCStatepointInst::CalledFunctionPos, F);
