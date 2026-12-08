@@ -72,8 +72,10 @@ static bool isNoDecimalDouble(Value *V) {
 
 static constexpr char fpExceptionBbName[] = "fp.convert.exception";
 
-static bool checkFPUse(PHINode *PHI, Loop *L, Value *LatchVal) {
+static bool checkFPUse(PHINode *PHI, Loop *L, Value *LatchVal,
+                       bool &HasUnsignedSat) {
   bool hasSimpleFloatComputation = false;
+  HasUnsignedSat = false;
   for (auto Use : PHI->users()) {
     auto *Inst = dyn_cast<Instruction>(Use);
     if (!Inst) {
@@ -88,6 +90,13 @@ static bool checkFPUse(PHINode *PHI, Loop *L, Value *LatchVal) {
       if (!CI || (CI->getIntrinsicID() != Intrinsic::fptosi_sat &&
                   CI->getIntrinsicID() != Intrinsic::fptoui_sat)) {
         return false;
+      }
+      // replaceFloatToInt replaces Call users with a scalar i64 PHI.
+      if (!CI->getType()->isIntegerTy(64)) {
+        return false;
+      }
+      if (CI->getIntrinsicID() == Intrinsic::fptoui_sat) {
+        HasUnsignedSat = true;
       }
       break;
     }
@@ -167,7 +176,10 @@ static bool checkFPUse(PHINode *PHI, Loop *L, Value *LatchVal) {
 }
 
 static bool checkInt64Bound(unsigned Opcode, double Base, double Num,
-                            uint64_t LoopCount) {
+                            uint64_t LoopCount, bool RequireNonNegative) {
+  if (RequireNonNegative && Base < 0.0) {
+    return false;
+  }
   double Val = 0;
   if (Opcode == Instruction::FAdd) {
     Val = Base + Num * LoopCount;
@@ -177,6 +189,9 @@ static bool checkInt64Bound(unsigned Opcode, double Base, double Num,
   if (!std::isfinite(Val)) {
     return false;
   }
+  if (RequireNonNegative && Val < 0.0) {
+    return false;
+  }
   // Keep values strictly inside IEEE-754 double exact-integer range (2^53)
   // so i64 arithmetic matches double without overflow or rounding divergence.
   constexpr double MaxExactDoubleInt = 9007199254740992.0; // 2^53
@@ -184,7 +199,7 @@ static bool checkInt64Bound(unsigned Opcode, double Base, double Num,
 }
 
 static bool checkIntOverflow(PHINode *PHI, Loop *L, uint64_t LoopCount,
-                             Value *InitialVal) {
+                             Value *InitialVal, bool RequireNonNegative) {
   double Base = convertToDouble(InitialVal);
   for (auto Use : PHI->users()) {
     auto *Inst = cast<Instruction>(Use);
@@ -194,11 +209,13 @@ static bool checkIntOverflow(PHINode *PHI, Loop *L, uint64_t LoopCount,
       if (SelectI) {
         double TrueValue = convertToDouble(SelectI->getTrueValue());
         double FalseValue = convertToDouble(SelectI->getFalseValue());
-        return checkInt64Bound(Opcode, Base, TrueValue, LoopCount) &&
-               checkInt64Bound(Opcode, Base, FalseValue, LoopCount);
+        return checkInt64Bound(Opcode, Base, TrueValue, LoopCount,
+                               RequireNonNegative) &&
+               checkInt64Bound(Opcode, Base, FalseValue, LoopCount,
+                               RequireNonNegative);
       }
       double Val = convertToDouble(Inst->getOperand(1));
-      return checkInt64Bound(Opcode, Base, Val, LoopCount);
+      return checkInt64Bound(Opcode, Base, Val, LoopCount, RequireNonNegative);
     }
   }
   return false;
@@ -275,7 +292,7 @@ static void replaceFloatToInt(PHINode *PHI,
           Builder.CreateSIToFP(ComputationResult, Inst->getType());
       Inst->replaceAllUsesWith(SItoFPInst);
       RemoveInsts.insert(Inst);
-      if (SelectI)
+      if (SelectI && SelectI->hasOneUse())
         RemoveInsts.insert(SelectI);
       break;
     }
@@ -383,7 +400,8 @@ bool loopFPComputationOpt(Function &F, LoopInfo &LI, ScalarEvolution &SE) {
         }
 
         // Check the use of FP.
-        if (!checkFPUse(PHI, L, LatchVal)) {
+        bool HasUnsignedSat = false;
+        if (!checkFPUse(PHI, L, LatchVal, HasUnsignedSat)) {
           continue;
         }
 
@@ -394,7 +412,7 @@ bool loopFPComputationOpt(Function &F, LoopInfo &LI, ScalarEvolution &SE) {
           continue;
         }
         if (!checkIntOverflow(PHI, L, MaxCount.getZExtValue() + 1,
-                              InitialVal)) {
+                              InitialVal, HasUnsignedSat)) {
           continue;
         }
 
