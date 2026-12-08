@@ -1369,34 +1369,56 @@ void ARMAsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   MCSymbol *GVSymbol = GetARMGVSymbol(AddrGV, MOSym.getTargetFlags());
   MCSymbol *Label0 = OutContext.createTempSymbol();
   MCSymbol *Label1 = OutContext.createTempSymbol();
+  bool IsThumb = Subtarget->isThumb();
+  unsigned LdrOpc = IsThumb ? ARM::t2LDRi12 : ARM::LDRi12;
+  unsigned SubOpc = IsThumb ? ARM::t2SUBri : ARM::SUBri;
+  unsigned StrOpc = IsThumb ? ARM::t2STRi12 : ARM::STRi12;
 
   // ldr R12, .LPCIxxx
-  EmitToStreamer(*OutStreamer,
-                 MCInstBuilder(ARM::LDRi12)
-                     .addReg(ARM::R12)
-                     .addExpr(MCSymbolRefExpr::create(Label1, OutContext))
-                     .addImm(0)
-                     .addImm(ARMCC::AL)
-                     .addReg(0));
+  if (IsThumb) {
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::t2LDRpci)
+                       .addReg(ARM::R12)
+                       .addExpr(MCSymbolRefExpr::create(Label1, OutContext))
+                       .addImm(ARMCC::AL)
+                       .addReg(0));
+  } else {
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::LDRi12)
+                       .addReg(ARM::R12)
+                       .addExpr(MCSymbolRefExpr::create(Label1, OutContext))
+                       .addImm(0)
+                       .addImm(ARMCC::AL)
+                       .addReg(0));
+  }
   // .Label0:
   OutStreamer->emitLabel(Label0);
-  // add R12, pc, R12
-  EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::ADDrr)
-                                   .addReg(ARM::R12)
-                                   .addReg(ARM::PC)
-                                   .addReg(ARM::R12)
-                                   .addImm(ARMCC::AL)
-                                   .addReg(0)
-                                   .addReg(0));
+  // add R12, pc, R12 (Thumb: add r12, pc)
+  if (IsThumb) {
+    EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::tADDhirr)
+                                     .addReg(ARM::R12)
+                                     .addReg(ARM::R12)
+                                     .addReg(ARM::PC)
+                                     .addImm(ARMCC::AL)
+                                     .addReg(0));
+  } else {
+    EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::ADDrr)
+                                     .addReg(ARM::R12)
+                                     .addReg(ARM::PC)
+                                     .addReg(ARM::R12)
+                                     .addImm(ARMCC::AL)
+                                     .addReg(0)
+                                     .addReg(0));
+  }
   // ldr R12, [R12]
-  EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::LDRi12)
+  EmitToStreamer(*OutStreamer, MCInstBuilder(LdrOpc)
                                    .addReg(ARM::R12)
                                    .addReg(ARM::R12)
                                    .addImm(0)
                                    .addImm(ARMCC::AL)
                                    .addReg(0));
-  // sub	sp, [sp, #8]
-  EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::SUBri)
+  // sub sp, sp, #8
+  EmitToStreamer(*OutStreamer, MCInstBuilder(SubOpc)
                                    .addReg(ARM::SP)
                                    .addReg(ARM::SP)
                                    .addImm(8)
@@ -1404,7 +1426,7 @@ void ARMAsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
                                    .addReg(0)
                                    .addReg(0));
   // str R12, [sp]
-  EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::STRi12)
+  EmitToStreamer(*OutStreamer, MCInstBuilder(StrOpc)
                                    .addReg(ARM::R12)
                                    .addReg(ARM::SP)
                                    .addImm(0)
@@ -1425,8 +1447,8 @@ void ARMAsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
 
   assert(Subtarget->hasV6T2Ops() &&
          "CallFrameSize materialization requires MOVW/MOVT support");
-  unsigned MovLoOpc = Subtarget->isThumb() ? ARM::t2MOVi16 : ARM::MOVi16;
-  unsigned MovHiOpc = Subtarget->isThumb() ? ARM::t2MOVTi16 : ARM::MOVTi16;
+  unsigned MovLoOpc = IsThumb ? ARM::t2MOVi16 : ARM::MOVi16;
+  unsigned MovHiOpc = IsThumb ? ARM::t2MOVTi16 : ARM::MOVTi16;
 
   // movw r12, #Lo16(CallFrameSize)
   unsigned Lo16 = CallFrameSize & 0xffff;
@@ -1447,7 +1469,7 @@ void ARMAsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   }
 
   // str R12, [sp, #4]
-  EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::STRi12)
+  EmitToStreamer(*OutStreamer, MCInstBuilder(StrOpc)
                                    .addReg(ARM::R12)
                                    .addReg(ARM::SP)
                                    .addImm(4)
@@ -1456,8 +1478,10 @@ void ARMAsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
 
   MCSymbol *StubGVSymbol = GetARMGVSymbol(F, 0);
   // bl CJ_MCC_N2CStub
-  if (Opcode == ARM::TAILJMPd) {
-    EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::Bcc)
+  bool IsTailCall = (Opcode == ARM::TAILJMPd || Opcode == ARM::tTAILJMPd ||
+                     Opcode == ARM::tTAILJMPdND);
+  if (IsTailCall) {
+    EmitToStreamer(*OutStreamer, MCInstBuilder(IsThumb ? ARM::t2B : ARM::Bcc)
                                      .addExpr(MCSymbolRefExpr::create(
                                          StubGVSymbol, OutContext))
                                      .addImm(ARMCC::AL)
@@ -1466,9 +1490,19 @@ void ARMAsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
     assert((Opcode != ARM::TCRETURNri) && (Opcode != ARM::TCRETURNdi) &&
            (Opcode != ARM::TAILJMPr) &&
            "Do not support TCRETURNdi/TCRETURNri/TAILJMPr.");
-    EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(ARM::BL).addOperand(MCOperand::createExpr(
-                       MCSymbolRefExpr::create(StubGVSymbol, OutContext))));
+    if (IsThumb) {
+      EmitToStreamer(*OutStreamer,
+                     MCInstBuilder(ARM::tBL)
+                         .addImm(ARMCC::AL)
+                         .addReg(0)
+                         .addExpr(MCSymbolRefExpr::create(
+                             StubGVSymbol, MCSymbolRefExpr::VK_None,
+                             OutContext)));
+    } else {
+      EmitToStreamer(*OutStreamer,
+                     MCInstBuilder(ARM::BL).addOperand(MCOperand::createExpr(
+                         MCSymbolRefExpr::create(StubGVSymbol, OutContext))));
+    }
   }
 
   SM.recordCJStackMap(*MI);
@@ -1477,21 +1511,100 @@ void ARMAsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   MCSymbol *Label2 = OutContext.createTempSymbol();
   // b .Ltmp2
   EmitToStreamer(*OutStreamer,
-                 MCInstBuilder(ARM::Bcc)
+                 MCInstBuilder(IsThumb ? ARM::t2B : ARM::Bcc)
                      .addExpr(MCSymbolRefExpr::create(Label2, OutContext))
                      .addImm(ARMCC::AL)
                      .addReg(0));
+  if (IsThumb) {
+    OutStreamer->emitCodeAlignment(4, &getSubtargetInfo());
+  }
   // .Ltmp1:
-  //   .long xxx.CJStubGV-(.Ltmp0+8)
+  //   .long xxx.CJStubGV-(.Ltmp0+PCBias)
   OutStreamer->emitLabel(Label1);
   auto *Add = MCBinaryExpr::createAdd(
       MCSymbolRefExpr::create(Label0, OutContext),
-      MCConstantExpr::create(8, OutContext), OutContext);
+      MCConstantExpr::create(IsThumb ? 4 : 8, OutContext), OutContext);
   auto *Offset = MCBinaryExpr::createSub(
       MCSymbolRefExpr::create(GVSymbol, OutContext), Add, OutContext);
   OutStreamer->emitValue(Offset, 4);
   OutStreamer->emitLabel(Label2);
   return;
+}
+
+void ARMAsmPrinter::emitMetadataAddress() {
+  emitCJPreInitializePackage(nullptr);
+}
+
+void ARMAsmPrinter::emitCJPreInitializePackage(const MachineInstr *MI) {
+  bool IsThumb = Subtarget->isThumb();
+  MCSymbol *MetadataStart = OutContext.getOrCreateSymbol("__CJMetadataStart");
+  MCSymbol *FuncSym =
+      OutContext.getOrCreateSymbol("CJ_MRT_PreInitializePackage");
+  MCSymbol *Label0 = OutContext.createTempSymbol();
+  MCSymbol *Label1 = OutContext.createTempSymbol();
+  MCSymbol *Label2 = OutContext.createTempSymbol();
+
+  if (IsThumb) {
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::t2LDRpci)
+                       .addReg(ARM::R0)
+                       .addExpr(MCSymbolRefExpr::create(Label1, OutContext))
+                       .addImm(ARMCC::AL)
+                       .addReg(0));
+  } else {
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::LDRi12)
+                       .addReg(ARM::R0)
+                       .addExpr(MCSymbolRefExpr::create(Label1, OutContext))
+                       .addImm(0)
+                       .addImm(ARMCC::AL)
+                       .addReg(0));
+  }
+  OutStreamer->emitLabel(Label0);
+  if (IsThumb) {
+    EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::tADDhirr)
+                                     .addReg(ARM::R0)
+                                     .addReg(ARM::R0)
+                                     .addReg(ARM::PC)
+                                     .addImm(ARMCC::AL)
+                                     .addReg(0));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::tBL)
+                       .addImm(ARMCC::AL)
+                       .addReg(0)
+                       .addExpr(MCSymbolRefExpr::create(
+                           FuncSym, MCSymbolRefExpr::VK_None, OutContext)));
+  } else {
+    EmitToStreamer(*OutStreamer, MCInstBuilder(ARM::ADDrr)
+                                     .addReg(ARM::R0)
+                                     .addReg(ARM::PC)
+                                     .addReg(ARM::R0)
+                                     .addImm(ARMCC::AL)
+                                     .addReg(0)
+                                     .addReg(0));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::BL).addExpr(
+                       MCSymbolRefExpr::create(FuncSym, OutContext)));
+  }
+  if (MI != nullptr && MI->getOpcode() == TargetOpcode::STATEPOINT) {
+    SM.recordCJStackMap(*MI);
+  }
+  EmitToStreamer(*OutStreamer,
+                 MCInstBuilder(IsThumb ? ARM::t2B : ARM::Bcc)
+                     .addExpr(MCSymbolRefExpr::create(Label2, OutContext))
+                     .addImm(ARMCC::AL)
+                     .addReg(0));
+  if (IsThumb) {
+    OutStreamer->emitCodeAlignment(4, &getSubtargetInfo());
+  }
+  OutStreamer->emitLabel(Label1);
+  auto *Add = MCBinaryExpr::createAdd(
+      MCSymbolRefExpr::create(Label0, OutContext),
+      MCConstantExpr::create(IsThumb ? 4 : 8, OutContext), OutContext);
+  auto *Offset = MCBinaryExpr::createSub(
+      MCSymbolRefExpr::create(MetadataStart, OutContext), Add, OutContext);
+  OutStreamer->emitValue(Offset, 4);
+  OutStreamer->emitLabel(Label2);
 }
 
 bool ARMAsmPrinter::tryEmitCangjieSpecificCall(const MachineInstr *MI) {
@@ -1505,12 +1618,12 @@ bool ARMAsmPrinter::tryEmitCangjieSpecificCall(const MachineInstr *MI) {
     return false;
   }
 
-  if (MI->getNumOperands() == 0) {
-    return false;
+  for (const MachineOperand &MOSym : MI->operands()) {
+    if (MOSym.isGlobal()) {
+      return tryEmitCangjieSpecificCallByMOSym(MI, MOSym, Opcode);
+    }
   }
-
-  const MachineOperand &MOSym = MI->getOperand(0);
-  return tryEmitCangjieSpecificCallByMOSym(MI, MOSym, Opcode);
+  return false;
 }
 
 bool ARMAsmPrinter::tryEmitCangjieSpecificCallByMOSym(
@@ -1524,6 +1637,10 @@ bool ARMAsmPrinter::tryEmitCangjieSpecificCallByMOSym(
   }
   StringRef FuncName = Callee->getName();
   if (FuncName.isSetDebugLocation()) {
+    return true;
+  }
+  if (FuncName.equals("CJ_MRT_PreInitializePackage")) {
+    emitCJPreInitializePackage(MI);
     return true;
   }
 
@@ -1612,6 +1729,7 @@ void ARMAsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
       return;
     }
   }
+  bool IsThumb = Subtarget->isThumb();
   MCOperand CallTargetMCOp;
   unsigned CallOpcode;
   switch (CallTarget.getType()) {
@@ -1620,7 +1738,7 @@ void ARMAsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
     break;
   case MachineOperand::MO_GlobalAddress:
   case MachineOperand::MO_ExternalSymbol:
-    CallOpcode = ARM::BL;
+    CallOpcode = IsThumb ? ARM::tBL : ARM::BL;
     if (tryEmitCangjieSpecificCallByMOSym(&MI, CallTarget, CallOpcode)) {
       return;
     }
@@ -1628,14 +1746,22 @@ void ARMAsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
     break;
   case MachineOperand::MO_Immediate:
     CallTargetMCOp = MCOperand::createImm(CallTarget.getImm());
-    CallOpcode = ARM::BL;
+    CallOpcode = IsThumb ? ARM::tBL : ARM::BL;
     break;
   case MachineOperand::MO_Register:
     CallTargetMCOp = MCOperand::createReg(CallTarget.getReg());
-    CallOpcode = ARM::BLX;
+    CallOpcode = IsThumb ? ARM::tBLXr : ARM::BLX;
     break;
   }
-  EmitToStreamer(OutStreamer, MCInstBuilder(CallOpcode).addOperand(CallTargetMCOp));
+  if (IsThumb) {
+    EmitToStreamer(OutStreamer, MCInstBuilder(CallOpcode)
+                                    .addImm(ARMCC::AL)
+                                    .addReg(0)
+                                    .addOperand(CallTargetMCOp));
+  } else {
+    EmitToStreamer(OutStreamer,
+                   MCInstBuilder(CallOpcode).addOperand(CallTargetMCOp));
+  }
   SM.recordCJStackMap(MI);
   return;
 }
@@ -1660,7 +1786,8 @@ void ARMAsmPrinter::emitInstruction(const MachineInstr *MI) {
        MI->getFlag(MachineInstr::FrameSetup))
     EmitUnwindingInstruction(MI);
 
-  if (MI->getOpcode() == ARM::TAILJMPd) {
+  if (MI->getOpcode() == ARM::TAILJMPd || MI->getOpcode() == ARM::tTAILJMPd ||
+      MI->getOpcode() == ARM::tTAILJMPdND) {
     if (tryEmitCangjieSpecificCall(MI))
       return;
   }

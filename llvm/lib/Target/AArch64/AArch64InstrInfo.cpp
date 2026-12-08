@@ -195,8 +195,13 @@ unsigned AArch64InstrInfo::getCangjieSpecificCallInstSizeInBytes(
   const Function &CallerFunc = MI.getMF()->getFunction();
   if (CallerFunc.isCangjieSafepointStub() && Callee->isCangjieSafePoint())
     return 24;
-  if (Callee->getName() == "CJ_MRT_PreInitializePackage")
-    return TT.isOSBinFormatMachO() ? 16 + GotExtra : 12;
+  if (Callee->getName() == "CJ_MRT_PreInitializePackage") {
+    if (TT.isOSBinFormatMachO())
+      return 16 + GotExtra;
+    if (TT.isOSWindows())
+      return 16;
+    return 12;
+  }
   if (Callee->isCangjieThrowException())
     return 4 + GotExtra;
   if (Callee->isCangjieNativeStub(CallerFunc)) {

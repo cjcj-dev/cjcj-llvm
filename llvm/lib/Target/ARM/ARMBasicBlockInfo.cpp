@@ -13,7 +13,9 @@
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/StackMaps.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/Support/Debug.h"
 #include <vector>
@@ -44,6 +46,32 @@ mayOptimizeThumb2Instruction(const MachineInstr *MI) {
   return false;
 }
 
+static bool isCangjieAlignedThumbCallCallee(const MachineInstr &MI,
+                                            const MachineOperand &MO) {
+  if (!MO.isGlobal())
+    return false;
+  const auto *Callee = dyn_cast<const Function>(MO.getGlobal());
+  if (Callee == nullptr)
+    return false;
+  if (Callee->getName().equals("CJ_MRT_PreInitializePackage"))
+    return true;
+  const auto &CallerFunc = MI.getParent()->getParent()->getFunction();
+  return Callee->isCangjieNativeStub(CallerFunc);
+}
+
+static bool mayEmitCangjieThumbPadding(const MachineInstr &MI) {
+  if (MI.getOpcode() == TargetOpcode::STATEPOINT)
+    return isCangjieAlignedThumbCallCallee(MI,
+                                           StatepointOpers(&MI).getCallTarget());
+  if (MI.isCall()) {
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isGlobal())
+        return isCangjieAlignedThumbCallCallee(MI, MO);
+    }
+  }
+  return false;
+}
+
 void ARMBasicBlockUtils::computeBlockSize(MachineBasicBlock *MBB) {
   LLVM_DEBUG(dbgs() << "computeBlockSize: " << MBB->getName() << "\n");
   BasicBlockInfo &BBI = BBInfo[MBB->getNumber()];
@@ -61,8 +89,10 @@ void ARMBasicBlockUtils::computeBlockSize(MachineBasicBlock *MBB) {
     // The actual size may be smaller, but still a multiple of the instr size.
     if (I.isInlineAsm())
       BBI.Unalign = isThumb ? 1 : 2;
-    // Also consider instructions that may be shrunk later.
-    else if (isThumb && mayOptimizeThumb2Instruction(&I))
+    // Also consider instructions that may be shrunk later, or Cangjie expanded
+    // Thumb calls (which emit 2-byte instructions / .p2align 2 padding).
+    else if (isThumb && (mayOptimizeThumb2Instruction(&I) ||
+                         mayEmitCangjieThumbPadding(I)))
       BBI.Unalign = 1;
   }
 

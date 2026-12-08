@@ -2285,6 +2285,38 @@ void AArch64AsmPrinter::emitMetadataAddress() {
     MCSymbol *FuncSym =
         OutContext.getOrCreateSymbol("_CJ_MRT_PreInitializePackage");
     emitCangjieRuntimeCall(FuncSym);
+  } else if (TT.isOSWindows()) {
+    // On Windows, __CJMetadataStart is a pointer global holding the .header VA
+    // filled by Section.cpp (matching X86MCInstLower.cpp:3857-3877).
+    // adrp    x0, __CJMetadataStart
+    // add     x0, x0, :lo12:__CJMetadataStart
+    // ldr     x0, [x0]
+    // bl      CJ_MRT_PreInitializePackage
+    MachineOperand MOsym(
+        MachineOperand::CreateMCSymbol(MetadataStart, AArch64II::MO_PAGE));
+    MCOperand SymOriAddr;
+    MCInstLowering.lowerOperand(MOsym, SymOriAddr);
+    MachineOperand MOsymLo12(MachineOperand::CreateMCSymbol(
+        MetadataStart, AArch64II::MO_PAGEOFF | AArch64II::MO_NC));
+    MCOperand SymOriAddrLo12;
+    MCInstLowering.lowerOperand(MOsymLo12, SymOriAddrLo12);
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ADRP)
+                                     .addReg(AArch64::X0)
+                                     .addOperand(SymOriAddr));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ADDXri)
+                                     .addReg(AArch64::X0)
+                                     .addReg(AArch64::X0)
+                                     .addOperand(SymOriAddrLo12)
+                                     .addImm(0));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXui)
+                                     .addReg(AArch64::X0)
+                                     .addReg(AArch64::X0)
+                                     .addImm(0));
+    MCSymbol *FuncSym =
+        OutContext.getOrCreateSymbol("CJ_MRT_PreInitializePackage");
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(AArch64::BL)
+                       .addExpr(MCSymbolRefExpr::create(FuncSym, Ctx)));
   }
 }
 

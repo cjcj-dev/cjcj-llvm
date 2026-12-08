@@ -143,6 +143,8 @@ private:
                                                const Function *F,
                                                const MachineOperand &MOSym,
                                                unsigned Opcode) override;
+  void emitMetadataAddress() override;
+  void emitCJPreInitializePackage(const MachineInstr *MI);
 
 public:
   unsigned getISAEncoding() override {

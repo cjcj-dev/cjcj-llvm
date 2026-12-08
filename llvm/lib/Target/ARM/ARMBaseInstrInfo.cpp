@@ -772,6 +772,28 @@ template <> bool IsCPSRDead<MachineInstr>(const MachineInstr *MI) {
 
 } // end namespace llvm
 
+static Optional<unsigned>
+getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI,
+                                      const MachineOperand &MO) {
+  if (!MO.isGlobal())
+    return None;
+  const auto *Callee = dyn_cast<const Function>(MO.getGlobal());
+  if (Callee == nullptr)
+    return None;
+  StringRef FuncName = Callee->getName();
+  if (FuncName.isSetDebugLocation())
+    return 0;
+  if (FuncName.equals("CJ_MRT_PreInitializePackage"))
+    // emitCJPreInitializePackage emits ldr + add + bl + b + optional align + .long (<= 20 bytes).
+    return 5 * 4;
+  const auto &CallerFunc = MI.getParent()->getParent()->getFunction();
+  if (Callee->isCangjieNativeStub(CallerFunc))
+    // emitCangjieCallStubInstImpl emits up to 11 words (including optional MOVT for >= 64KiB
+    // CallFrameSize and Thumb 4-byte literal alignment).
+    return 11 * 4;
+  return None;
+}
+
 /// GetInstSize - Return the size of the specified MachineInstr.
 ///
 unsigned ARMBaseInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
@@ -783,6 +805,15 @@ unsigned ARMBaseInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
 
   switch (MI.getOpcode()) {
   default:
+    if (MI.isCall()) {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isGlobal()) {
+          if (auto Size = getCangjieSpecificCallInstSizeInBytes(MI, MO))
+            return *Size;
+          break;
+        }
+      }
+    }
     // Return the size specified in .td file. If there's none, return 0, as we
     // can't define a default size (Thumb1 instructions are 2 bytes, Thumb2
     // instructions are 2-4 bytes, and ARM instructions are 4 bytes), in
@@ -816,21 +847,19 @@ unsigned ARMBaseInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
       // emitCJStackCheck emits MOVW (+ optional MOVT for >= 64KiB) + SUB SP + STR + BL + ADD SP.
       return 24;
     }
-    const MachineOperand &MO = SO.getCallTarget();
-    if (MO.isGlobal()){
-      const auto *Callee = dyn_cast<const Function>(MO.getGlobal());
-      if (Callee != nullptr) {
-        const auto &CallerFunc = MI.getParent()->getParent()->getFunction();
-        if (Callee->isCangjieNativeStub(CallerFunc)) {
-          // 10:intrinsics num,4 bytes per intrinsic
-          NumBytes= 10 * 4;
-        }
-      }
+    if (auto Size =
+            getCangjieSpecificCallInstSizeInBytes(MI, SO.getCallTarget())) {
+      return *Size;
     }
     assert(NumBytes % 4 == 0 && "Invalid number of NOP bytes requested!");
-    // No patch bytes means a normal call inst is emitted
-    if (NumBytes == 0)
+    // No patch bytes means a normal call inst is emitted (2-byte tBLXr for
+    // Thumb register targets, 4 bytes for ARM or direct Thumb tBL).
+    if (NumBytes == 0) {
+      if (MF->getInfo<ARMFunctionInfo>()->isThumbFunction() &&
+          SO.getCallTarget().isReg())
+        return 2;
       NumBytes = 4;
+    }
     return NumBytes;
   }
 }
