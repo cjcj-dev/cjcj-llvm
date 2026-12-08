@@ -48,6 +48,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCInstrDesc.h"
@@ -811,6 +812,10 @@ unsigned ARMBaseInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   case TargetOpcode::STATEPOINT:
     const StatepointOpers SO(&MI);
     auto NumBytes = SO.getNumPatchBytes();
+    if (SO.getID() == Cangjie::CJStatepointID::StackCheck) {
+      // emitCJStackCheck emits MOVW (+ optional MOVT for >= 64KiB) + SUB SP + STR + BL + ADD SP.
+      return 24;
+    }
     const MachineOperand &MO = SO.getCallTarget();
     if (MO.isGlobal()){
       const auto *Callee = dyn_cast<const Function>(MO.getGlobal());

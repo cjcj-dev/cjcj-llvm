@@ -18,6 +18,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/InitializePasses.h"
@@ -176,7 +177,10 @@ static bool checkInt64Bound(unsigned Opcode, double Base, double Num,
   if (!std::isfinite(Val)) {
     return false;
   }
-  return Val < (double)INT64_MAX && Val > (double)INT64_MIN;
+  // Keep values strictly inside IEEE-754 double exact-integer range (2^53)
+  // so i64 arithmetic matches double without overflow or rounding divergence.
+  constexpr double MaxExactDoubleInt = 9007199254740992.0; // 2^53
+  return Val < MaxExactDoubleInt && Val > -MaxExactDoubleInt;
 }
 
 static bool checkIntOverflow(PHINode *PHI, Loop *L, uint64_t LoopCount,
@@ -385,6 +389,10 @@ bool loopFPComputationOpt(Function &F, LoopInfo &LI, ScalarEvolution &SE) {
 
         // Secondly: check for integer Overflow.
         APInt MaxCount = SE.getUnsignedRange(MaxTrips).getUnsignedMax();
+        if (MaxCount.getActiveBits() > 64 ||
+            MaxCount.getZExtValue() == UINT64_MAX) {
+          continue;
+        }
         if (!checkIntOverflow(PHI, L, MaxCount.getZExtValue() + 1,
                               InitialVal)) {
           continue;
@@ -490,8 +498,12 @@ static bool checkLatchInst(Instruction *LatchInst, PHINode *PHI) {
 
 static bool checkFPInfinity(uint64_t LoopCount, Value *InitialVal) {
   double Val = convertToDouble(InitialVal);
+  if (!(Val > 0.0))
+    return false;
   for (uint64_t I = 0; I < LoopCount; I++) {
-    Val = Val * 2; // 2: multiplier
+    Val = Val * 2.0; // 2: multiplier
+    if (std::isinf(Val))
+      return true;
   }
   return std::isinf(Val);
 }
@@ -547,9 +559,18 @@ bool loopFPInfinityOpt(Function &F, LoopInfo &LI, PostDominatorTree &PDT,
     if (checkLoopEarlyOut(L))
       continue;
 
-    const SCEV *MaxTrips = SE.getConstantMaxBackedgeTakenCount(L);
-    if (isa<SCEVCouldNotCompute>(MaxTrips))
+    if (!L->getExitingBlock())
       continue;
+
+    const auto *ExactTrips =
+        dyn_cast<SCEVConstant>(SE.getBackedgeTakenCount(L));
+    if (!ExactTrips)
+      continue;
+    const APInt &ExactCount = ExactTrips->getAPInt();
+    if (ExactCount.getActiveBits() > 64 ||
+        ExactCount.getZExtValue() == UINT64_MAX)
+      continue;
+    uint64_t ExactTripCount = ExactCount.getZExtValue() + 1;
 
     BasicBlock *HeaderBB = L->getHeader();
     for (Instruction &Inst : *HeaderBB) {
@@ -578,7 +599,7 @@ bool loopFPInfinityOpt(Function &F, LoopInfo &LI, PostDominatorTree &PDT,
           continue;
         }
 
-        if (convertToDouble(InitialVal) < 0)
+        if (!(convertToDouble(InitialVal) > 0.0))
           continue;
 
         auto *LatchInst = dyn_cast<Instruction>(LatchVal);
@@ -597,8 +618,7 @@ bool loopFPInfinityOpt(Function &F, LoopInfo &LI, PostDominatorTree &PDT,
           continue;
 
         // Secondly: check fp is Infinity.
-        APInt MaxCount = SE.getUnsignedRange(MaxTrips).getUnsignedMax();
-        if (!checkFPInfinity(MaxCount.getZExtValue() + 1, InitialVal))
+        if (!checkFPInfinity(ExactTripCount, InitialVal))
           continue;
 
         // Thirdly: replace result of FAdd to Infinity.

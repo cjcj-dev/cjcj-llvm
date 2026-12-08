@@ -754,6 +754,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
 
   if (!AFI->hasStackFrame() &&
       (!STI.isTargetWindows() || !WindowsRequiresStackProbe(MF, NumBytes))) {
+    MBBI = preCJStackCheck(MF, MBBI, static_cast<int32_t>(MFI.getStackSize()));
     if (NumBytes != 0) {
       emitSPUpdate(isARM, MBB, MBBI, dl, TII, -NumBytes,
                    MachineInstr::FrameSetup);
@@ -767,7 +768,6 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
           .setMIFlag(MachineInstr::FrameSetup);
       MF.setHasWinCFI(true);
     }
-    preCJStackCheck(MF, MBBI, static_cast<int32_t>(MFI.getStackSize()));
     return;
   }
 
@@ -872,11 +872,16 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // Move past area 1.
   if (GPRCS1Size > 0) {
     if (MF.getFunction().hasCangjieGC()) {
+      auto OrigMBBI = MBBI;
       while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
-             MBBI->getOpcode() == ARM::STMDB_UPD)
+             (MBBI->getOpcode() == ARM::STMDB_UPD ||
+              MBBI->getOpcode() == ARM::t2STMDB_UPD ||
+              MBBI->getOpcode() == ARM::tPUSH ||
+              MBBI->getOpcode() == ARM::STR_PRE_IMM ||
+              MBBI->getOpcode() == ARM::t2STR_PRE))
         ++MBBI;
-      assert(MBB.begin() != MBB.end());
-      MBBI = std::prev(MBBI);
+      if (MBBI != OrigMBBI)
+        MBBI = std::prev(MBBI);
       GPRCS1Size += 4; // 4: size of pc register
     }
     GPRCS1Push = LastPush = MBBI++;
@@ -1029,9 +1034,14 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     NumBytes = 0;
   }
 
+  // Check stack bounds before subtracting the local frame so CJ_MCC_StackGrowStub
+  // never writes its save area below the stack allocation.
+  MBBI = preCJStackCheck(MF, MBBI, static_cast<int32_t>(MFI.getStackSize()));
+
   if (NumBytes) {
     // Adjust SP after all the callee-save spills.
-    if (AFI->getNumAlignedDPRCS2Regs() == 0 &&
+    if (!MF.getFunction().hasCangjieGC() &&
+        AFI->getNumAlignedDPRCS2Regs() == 0 &&
         tryFoldSPUpdateIntoPushPop(STI, MF, &*LastPush, NumBytes))
       DefCFAOffsetCandidates.addExtraBytes(LastPush, NumBytes);
     else {
@@ -1263,8 +1273,6 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // checks for hasVarSizedObjects.
   if (MFI.hasVarSizedObjects())
     AFI->setShouldRestoreSPFromFP(true);
-
-  preCJStackCheck(MF, MBBI, static_cast<int32_t>(MFI.getStackSize()));
 }
 
 void ARMFrameLowering::emitEpilogue(MachineFunction &MF,

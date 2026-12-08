@@ -1542,11 +1542,63 @@ bool ARMAsmPrinter::tryEmitCangjieSpecificCallByMOSym(
 void ARMAsmPrinter::emitCJStackCheck(const MachineInstr &MI) {
   using namespace ARM;
   MCContext &Ctx = MF->getContext();
+  unsigned FrameSize = MI.peekCJStackSize() & 0x7fffffff;
+  bool IsThumb = Subtarget->isThumb();
+  unsigned MovLoOpc = IsThumb ? ARM::t2MOVi16 : ARM::MOVi16;
+  unsigned MovHiOpc = IsThumb ? ARM::t2MOVTi16 : ARM::MOVTi16;
+  unsigned SubOpc = IsThumb ? ARM::t2SUBri : ARM::SUBri;
+  unsigned StrOpc = IsThumb ? ARM::t2STRi12 : ARM::STRi12;
+  unsigned AddOpc = IsThumb ? ARM::t2ADDri : ARM::ADDri;
+
+  // Materialize pending frame size and pass it via an 8-byte-aligned stack slot
+  // so an ELF PLT stub or veneer (which clobbers r12/IP) cannot corrupt it.
+  EmitToStreamer(*OutStreamer, MCInstBuilder(MovLoOpc)
+                                   .addReg(ARM::R12)
+                                   .addImm(FrameSize & 0xffff)
+                                   .addImm(ARMCC::AL)
+                                   .addReg(0));
+  if ((FrameSize >> 16) != 0) {
+    EmitToStreamer(*OutStreamer, MCInstBuilder(MovHiOpc)
+                                     .addReg(ARM::R12)
+                                     .addReg(ARM::R12)
+                                     .addImm((FrameSize >> 16) & 0xffff)
+                                     .addImm(ARMCC::AL)
+                                     .addReg(0));
+  }
+  EmitToStreamer(*OutStreamer, MCInstBuilder(SubOpc)
+                                   .addReg(ARM::SP)
+                                   .addReg(ARM::SP)
+                                   .addImm(8)
+                                   .addImm(ARMCC::AL)
+                                   .addReg(0)
+                                   .addReg(0));
+  EmitToStreamer(*OutStreamer, MCInstBuilder(StrOpc)
+                                   .addReg(ARM::R12)
+                                   .addReg(ARM::SP)
+                                   .addImm(0)
+                                   .addImm(ARMCC::AL)
+                                   .addReg(0));
   MCSymbol *StackGrowStubFunc = Ctx.getOrCreateSymbol("CJ_MCC_StackGrowStub");
-  MCInst BLStackGrowStub = MCInstBuilder(ARM::BL)
-      .addExpr(MCSymbolRefExpr::create(StackGrowStubFunc, MCSymbolRefExpr::VK_None, Ctx));
-  EmitToStreamer(*OutStreamer, BLStackGrowStub);
+  if (IsThumb) {
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::tBL)
+                       .addImm(ARMCC::AL)
+                       .addReg(0)
+                       .addExpr(MCSymbolRefExpr::create(
+                           StackGrowStubFunc, MCSymbolRefExpr::VK_None, Ctx)));
+  } else {
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ARM::BL).addExpr(MCSymbolRefExpr::create(
+                       StackGrowStubFunc, MCSymbolRefExpr::VK_None, Ctx)));
+  }
   SM.recordCJStackMap(MI, true);
+  EmitToStreamer(*OutStreamer, MCInstBuilder(AddOpc)
+                                   .addReg(ARM::SP)
+                                   .addReg(ARM::SP)
+                                   .addImm(8)
+                                   .addImm(ARMCC::AL)
+                                   .addReg(0)
+                                   .addReg(0));
 }
 
 void ARMAsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
