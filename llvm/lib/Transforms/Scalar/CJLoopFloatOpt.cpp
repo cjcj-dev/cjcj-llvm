@@ -351,7 +351,7 @@ bool loopFPComputationOpt(Function &F, LoopInfo &LI, ScalarEvolution &SE) {
 
     const SCEV *MaxTrips = SE.getConstantMaxBackedgeTakenCount(L);
     if (isa<SCEVCouldNotCompute>(MaxTrips)) {
-      return false;
+      continue;
     }
 
     BasicBlock *HeaderBB = L->getHeader();
@@ -549,7 +549,7 @@ bool loopFPInfinityOpt(Function &F, LoopInfo &LI, PostDominatorTree &PDT,
 
     const SCEV *MaxTrips = SE.getConstantMaxBackedgeTakenCount(L);
     if (isa<SCEVCouldNotCompute>(MaxTrips))
-      return false;
+      continue;
 
     BasicBlock *HeaderBB = L->getHeader();
     for (Instruction &Inst : *HeaderBB) {

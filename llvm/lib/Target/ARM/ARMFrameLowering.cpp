@@ -767,6 +767,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
           .setMIFlag(MachineInstr::FrameSetup);
       MF.setHasWinCFI(true);
     }
+    preCJStackCheck(MF, MBBI, static_cast<int32_t>(MFI.getStackSize()));
     return;
   }
 
@@ -1262,6 +1263,8 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // checks for hasVarSizedObjects.
   if (MFI.hasVarSizedObjects())
     AFI->setShouldRestoreSPFromFP(true);
+
+  preCJStackCheck(MF, MBBI, static_cast<int32_t>(MFI.getStackSize()));
 }
 
 void ARMFrameLowering::emitEpilogue(MachineFunction &MF,

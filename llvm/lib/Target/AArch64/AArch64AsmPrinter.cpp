@@ -1150,17 +1150,21 @@ static unsigned calculateFrameSize(const MachineFunction *MF,
 //  add sp, sp, #AddSize
 void AArch64AsmPrinter::emitAddSP(unsigned AddSize) {
   using namespace AArch64;
-  MCInst AddSPLarge;
   MCInst AddSPMid;
   MCInst AddSPSmall;
   // 4096: the max imm for aarch64, if the size exceeds this value, we need to
   // use the add instruction with shift to do so.
   unsigned LargeNum = AddSize / (4096 * 4096);
-  if (LargeNum) {
-    // 24: 2 ^ 24 = 4096 * 4096
-    AddSPLarge =
-        MCInstBuilder(ADDXri).addReg(SP).addReg(SP).addImm(LargeNum).addImm(
-            AArch64_AM::getShifterImm(AArch64_AM::LSL, 24));
+  if (LargeNum > 0) {
+    // AArch64 ADD/SUB immediate only encodes lsl #0 or lsl #12.
+    // LargeNum is in [1, 255], so (LargeNum << 8) fits in MOVZ's 16-bit
+    // immediate with shift 16: (LargeNum << 8) << 16 == LargeNum << 24.
+    // X9 is dead here (clobbered by emitGetCJTLSData before the check).
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(MOVZXi).addReg(X9).addImm(LargeNum << 8).addImm(16));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(ADDXrx64).addReg(SP).addReg(SP).addReg(X9).addImm(
+                       AArch64_AM::getArithExtendImm(AArch64_AM::UXTX, 0)));
   }
   unsigned MidNum = AddSize % (4096 * 4096) / 4096;
   if (MidNum > 0) {
@@ -1175,9 +1179,6 @@ void AArch64AsmPrinter::emitAddSP(unsigned AddSize) {
         MCInstBuilder(ADDXri).addReg(SP).addReg(SP).addImm(SmallNum).addImm(0);
   }
 
-  if (LargeNum > 0) {
-    EmitToStreamer(*OutStreamer, AddSPLarge);
-  }
   if (MidNum > 0) {
     EmitToStreamer(*OutStreamer, AddSPMid);
   }
@@ -1193,17 +1194,20 @@ void AArch64AsmPrinter::emitSubSP(unsigned Size) {
   using namespace AArch64;
   unsigned RevertSize = Size;
 
-  MCInst SubSPLarge;
   MCInst SubSPMid;
   MCInst SubSPSmall;
   // 4096: the max imm for aarch64, if the size exceeds this value, we need to
   // use the sub instruction with shift to do so.
   unsigned LargeNum = RevertSize / (4096 * 4096);
-  if (LargeNum) {
-    // 24: 2 ^ 24 = 4096 * 4096
-    SubSPLarge =
-        MCInstBuilder(SUBXri).addReg(SP).addReg(SP).addImm(LargeNum).addImm(
-            AArch64_AM::getShifterImm(AArch64_AM::LSL, 24));
+  if (LargeNum > 0) {
+    // AArch64 ADD/SUB immediate only encodes lsl #0 or lsl #12.
+    // LargeNum is in [1, 255], so (LargeNum << 8) << 16 == LargeNum << 24.
+    // X9 is dead here (clobbered before CJ_MCC_StackGrowStub).
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(MOVZXi).addReg(X9).addImm(LargeNum << 8).addImm(16));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(SUBXrx64).addReg(SP).addReg(SP).addReg(X9).addImm(
+                       AArch64_AM::getArithExtendImm(AArch64_AM::UXTX, 0)));
   }
   unsigned MidNum = RevertSize % (4096 * 4096) / 4096;
   if (MidNum > 0) {
@@ -1216,9 +1220,6 @@ void AArch64AsmPrinter::emitSubSP(unsigned Size) {
   if (SmallNum > 0) {
     SubSPSmall =
         MCInstBuilder(SUBXri).addReg(SP).addReg(SP).addImm(SmallNum).addImm(0);
-  }
-  if (LargeNum > 0) {
-    EmitToStreamer(*OutStreamer, SubSPLarge);
   }
   if (MidNum > 0) {
     EmitToStreamer(*OutStreamer, SubSPMid);

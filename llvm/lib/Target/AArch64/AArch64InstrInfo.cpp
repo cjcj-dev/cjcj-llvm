@@ -168,9 +168,10 @@ unsigned AArch64InstrInfo::getCangjieSpecificCallInstSizeInBytes(
     }
     if (CJPipeline && SO.getID() == Cangjie::CJStatepointID::StackCheck) {
       // TLS load, compare, branch, MOVZ, and runtime call. Each stack
-      // adjustment takes up to three instructions. Before frame lowering the
-      // amount to restore may still be unset.
-      return 20 + (EnableStackGrow ? 24 : 12) + GotExtra;
+      // adjustment takes up to four instructions (MOVZ + ADD/SUBXrx64 +
+      // lsl #12 + lsl #0). Before frame lowering the amount to restore may
+      // still be unset.
+      return 20 + (EnableStackGrow ? 32 : 16) + GotExtra;
     }
     if (SO.getNumPatchBytes())
       return 0;

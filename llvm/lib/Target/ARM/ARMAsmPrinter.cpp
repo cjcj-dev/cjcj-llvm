@@ -1542,10 +1542,11 @@ bool ARMAsmPrinter::tryEmitCangjieSpecificCallByMOSym(
 void ARMAsmPrinter::emitCJStackCheck(const MachineInstr &MI) {
   using namespace ARM;
   MCContext &Ctx = MF->getContext();
-MCSymbol *StackGrowStubFunc = Ctx.getOrCreateSymbol("CJ_MCC_StackGrowStub");
-  MCInst BLStackGrowStub= MCInstBuilder(ARM::BL)
+  MCSymbol *StackGrowStubFunc = Ctx.getOrCreateSymbol("CJ_MCC_StackGrowStub");
+  MCInst BLStackGrowStub = MCInstBuilder(ARM::BL)
       .addExpr(MCSymbolRefExpr::create(StackGrowStubFunc, MCSymbolRefExpr::VK_None, Ctx));
   EmitToStreamer(*OutStreamer, BLStackGrowStub);
+  SM.recordCJStackMap(MI, true);
 }
 
 void ARMAsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
