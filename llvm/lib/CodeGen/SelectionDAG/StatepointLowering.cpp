@@ -664,6 +664,9 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
 
   auto Callee = SI.ActualCalledFunction;
   if (Callee && Callee->isCangjieStackCheck()) {
+    // Sound only while MRT_StackGrow never enters a saferegion (asserted in
+    // runtime/src/Mutator/Mutator.cpp), so no STW color flip can occur between
+    // caller argument setup and stack-grow return.
     pushStackMapConstant(Ops, Builder, 0); // <deopt args num: 0>
     pushStackMapConstant(Ops, Builder, 0); // <gc pointer args num: 0>
     pushStackMapConstant(Ops, Builder, 0); // <gc allocas num: 0>

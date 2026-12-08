@@ -3855,6 +3855,8 @@ void X86AsmPrinter::emitMetadataAddress() {
   MCSymbol *MetadataStart = OutContext.getOrCreateSymbol("__CJMetadataStart");
   MCSymbol *FuncSym;
   if (TT.isOSWindows()) {
+    // On Windows, __CJMetadataStart is a uintptr_t global holding the .header
+    // VA filled by Section.cpp (matching x86_64_windows/Cjstart.S:15-16).
     // leaq  __CJMetadataStart(%rip), %rcx
     EmitAndCountInstruction(
         MCInstBuilder(X86::LEA64r)
@@ -3864,6 +3866,14 @@ void X86AsmPrinter::emitMetadataAddress() {
             .addReg(0)
             .addExpr(MCSymbolRefExpr::create(MetadataStart, OutContext))
             .addReg(0));
+    // movq  (%rcx), %rcx
+    EmitAndCountInstruction(MCInstBuilder(X86::MOV64rm)
+                                .addReg(X86::RCX)
+                                .addReg(X86::RCX)
+                                .addImm(1)
+                                .addReg(0)
+                                .addImm(0)
+                                .addReg(0));
     FuncSym = OutContext.getOrCreateSymbol("CJ_MRT_PreInitializePackage");
   } else if (TT.isOSLinux()) {
     // leaq  __CJMetadataStart(%rip), %rdi
