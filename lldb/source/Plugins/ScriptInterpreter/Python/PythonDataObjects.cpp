@@ -26,6 +26,13 @@
 #include "llvm/Support/Errno.h"
 
 #include <cstdio>
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+#include "lldb/Host/windows/windows.h"
+#include <cstring>
+#include <fcntl.h>
+#include <io.h>
+#include <limits>
+#endif
 
 using namespace lldb_private;
 using namespace lldb;
@@ -131,6 +138,21 @@ void StructuredPythonObject::Serialize(llvm::json::OStream &s) const {
 
 void PythonObject::Dump(Stream &strm) const {
   if (m_py_obj) {
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+    // Avoid passing an MSVCRT tmpfile() FILE* into UCRT PyObject_Print().
+    if (PyObject *repr = ::PyObject_Repr(m_py_obj)) {
+      Py_ssize_t len = 0;
+      if (const char *utf8 = ::PyUnicode_AsUTF8AndSize(repr, &len)) {
+        if (len > 0)
+          strm.Write(utf8, static_cast<size_t>(len));
+      } else {
+        ::PyErr_Clear();
+      }
+      Py_DECREF(repr);
+    } else {
+      ::PyErr_Clear();
+    }
+#else
     FILE *file = llvm::sys::RetryAfterSignal(nullptr, ::tmpfile);
     if (file) {
       ::PyObject_Print(m_py_obj, file, 0);
@@ -145,6 +167,7 @@ void PythonObject::Dump(Stream &strm) const {
       }
       ::fclose(file);
     }
+#endif
   } else
     strm.PutCString("NULL");
 }
@@ -1300,6 +1323,12 @@ llvm::Expected<FileSP> PythonFile::ConvertToFile(bool borrowed) {
     return llvm::createStringError(llvm::inconvertibleErrorCode(),
                                    "invalid PythonFile");
 
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  // CPython on Windows links against UCRT (ucrtbase.dll) while MinGW-MSVCRT
+  // LLDB links against msvcrt.dll. CRT integer file descriptors are private to
+  // each CRT and cannot be passed across the boundary.
+  return ConvertToFileForcingUseOfScriptingIOMethods(borrowed);
+#else
   int fd = PyObject_AsFileDescriptor(m_py_obj);
   if (fd < 0) {
     PyErr_Clear();
@@ -1334,6 +1363,7 @@ llvm::Expected<FileSP> PythonFile::ConvertToFile(bool borrowed) {
                                    "invalid File");
 
   return file_sp;
+#endif
 }
 
 llvm::Expected<FileSP>
@@ -1345,11 +1375,15 @@ PythonFile::ConvertToFileForcingUseOfScriptingIOMethods(bool borrowed) {
     return llvm::createStringError(llvm::inconvertibleErrorCode(),
                                    "invalid PythonFile");
 
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  int fd = File::kInvalidDescriptor;
+#else
   int fd = PyObject_AsFileDescriptor(m_py_obj);
   if (fd < 0) {
     PyErr_Clear();
     fd = File::kInvalidDescriptor;
   }
+#endif
 
   auto io_module = PythonModule::Import("io");
   if (!io_module)
@@ -1413,6 +1447,92 @@ Expected<PythonFile> PythonFile::FromFile(File &file, const char *mode) {
     mode = m.get();
   }
 
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  // MinGW-MSVCRT LLDB file descriptors belong to msvcrt.dll whereas CPython
+  // uses ucrtbase.dll. Bridge via a duplicated Win32 kernel HANDLE and
+  // CPython's msvcrt.open_osfhandle so Python obtains a valid UCRT descriptor
+  // that it owns and closes without closing LLDB's MSVCRT descriptor.
+  int lldb_fd = file.GetDescriptor();
+  if (lldb_fd == File::kInvalidDescriptor || lldb_fd < 0)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "invalid file descriptor");
+
+  intptr_t os_handle = _get_osfhandle(lldb_fd);
+  // Reject INVALID_HANDLE_VALUE (-1), _NO_CONSOLE_FILENO (-2, which aliases
+  // the Win32 GetCurrentThread() pseudo-handle), NULL (0), and any other
+  // negative Win32 pseudo-handles before calling DuplicateHandle.
+  if (os_handle <= 0)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "failed to obtain Win32 handle for fd");
+
+  HANDLE dup_handle = INVALID_HANDLE_VALUE;
+  if (!::DuplicateHandle(::GetCurrentProcess(),
+                         reinterpret_cast<HANDLE>(os_handle),
+                         ::GetCurrentProcess(), &dup_handle, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "DuplicateHandle failed: %lu",
+                                   ::GetLastError());
+
+  auto msvcrt_mod = PythonModule::Import("msvcrt");
+  if (!msvcrt_mod) {
+    ::CloseHandle(dup_handle);
+    return msvcrt_mod.takeError();
+  }
+  auto os_mod = PythonModule::Import("os");
+  if (!os_mod) {
+    ::CloseHandle(dup_handle);
+    return os_mod.takeError();
+  }
+
+  int open_flags = 0;
+  if (std::strchr(mode, 'a') != nullptr)
+    open_flags |= _O_APPEND;
+
+  const long long dup_handle_val =
+      static_cast<long long>(reinterpret_cast<intptr_t>(dup_handle));
+  PyObject *py_ucrt_fd_raw = PyObject_CallMethod(
+      msvcrt_mod->get(), py2_const_cast("open_osfhandle"),
+      py2_const_cast("(LL)"), dup_handle_val, static_cast<long long>(open_flags));
+  if (!py_ucrt_fd_raw) {
+    // Only close dup_handle when UCRT did not already adopt it (a MemoryError
+    // from PyLong_FromLong can occur after _open_osfhandle took ownership).
+    if (!PyErr_ExceptionMatches(PyExc_MemoryError))
+      ::CloseHandle(dup_handle);
+    return exception();
+  }
+  auto ucrt_fd = As<long long>(
+      Expected<PythonObject>(python::Take<PythonObject>(py_ucrt_fd_raw)));
+  if (!ucrt_fd)
+    return ucrt_fd.takeError();
+  if (*ucrt_fd < 0 || *ucrt_fd > std::numeric_limits<int>::max()) {
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "msvcrt.open_osfhandle returned invalid fd");
+  }
+
+  PyObject *file_obj =
+      PyFile_FromFd(static_cast<int>(*ucrt_fd), nullptr, mode, -1, nullptr,
+                    "ignore", nullptr, /*closefd=*/1);
+  if (!file_obj) {
+    Error err = exception();
+    // _io.open(..., closefd=1) closes *ucrt_fd if ownership already transferred
+    // to FileIO, but leaves it open if FileIO failed earlier. Only close
+    // *ucrt_fd when UCRT still maps it to our exact dup_handle.
+    if (auto cur_handle =
+            As<long long>(msvcrt_mod->CallMethod("get_osfhandle", *ucrt_fd))) {
+      if (*cur_handle == dup_handle_val) {
+        auto close_res = os_mod->CallMethod("close", *ucrt_fd);
+        if (!close_res)
+          llvm::consumeError(close_res.takeError());
+      }
+    } else {
+      llvm::consumeError(cur_handle.takeError());
+    }
+    return err;
+  }
+
+  return Take<PythonFile>(file_obj);
+#else
   PyObject *file_obj;
   file_obj = PyFile_FromFd(file.GetDescriptor(), nullptr, mode, -1, nullptr,
                            "ignore", nullptr, /*closefd=*/0);
@@ -1421,6 +1541,7 @@ Expected<PythonFile> PythonFile::FromFile(File &file, const char *mode) {
     return exception();
 
   return Take<PythonFile>(file_obj);
+#endif
 }
 
 Error PythonScript::Init() {

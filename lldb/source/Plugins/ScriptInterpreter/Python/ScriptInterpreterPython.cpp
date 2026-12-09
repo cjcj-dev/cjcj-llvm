@@ -599,6 +599,31 @@ void ScriptInterpreterPythonImpl::LeaveSession() {
       }
     }
   }
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  // Always close bridged stdio files whenever a Python thread state exists
+  // (even if PyThreadState_GetDict() failed), so duplicated pipe write handles
+  // are released before ~ScriptInterpreterIORedirect() calls JoinReadThread().
+  if (PyGILState_GetThisThreadState()) {
+    if (m_bridged_stdin.IsValid()) {
+      auto close_res = m_bridged_stdin.CallMethod("close");
+      if (!close_res)
+        llvm::consumeError(close_res.takeError());
+      m_bridged_stdin.Reset();
+    }
+    if (m_bridged_stdout.IsValid()) {
+      auto close_res = m_bridged_stdout.CallMethod("close");
+      if (!close_res)
+        llvm::consumeError(close_res.takeError());
+      m_bridged_stdout.Reset();
+    }
+    if (m_bridged_stderr.IsValid()) {
+      auto close_res = m_bridged_stderr.CallMethod("close");
+      if (!close_res)
+        llvm::consumeError(close_res.takeError());
+      m_bridged_stderr.Reset();
+    }
+  }
+#endif
 
   m_session_is_active = false;
 }
@@ -606,7 +631,13 @@ void ScriptInterpreterPythonImpl::LeaveSession() {
 bool ScriptInterpreterPythonImpl::SetStdHandle(FileSP file_sp,
                                                const char *py_name,
                                                PythonObject &save_file,
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+                                               PythonObject &bridged_file,
+#endif
                                                const char *mode) {
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  bridged_file.Reset();
+#endif
   if (!file_sp || !*file_sp) {
     save_file.Reset();
     return false;
@@ -627,6 +658,10 @@ bool ScriptInterpreterPythonImpl::SetStdHandle(FileSP file_sp,
   save_file = sys_module_dict.GetItemForKey(PythonString(py_name));
 
   sys_module_dict.SetItemForKey(PythonString(py_name), new_file.get());
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  if (file.GetDescriptor() != File::kInvalidDescriptor)
+    bridged_file = new_file.get();
+#endif
   return true;
 }
 
@@ -689,13 +724,38 @@ bool ScriptInterpreterPythonImpl::EnterSession(uint16_t on_entry_flags,
 
     if (on_entry_flags & Locker::NoSTDIN) {
       m_saved_stdin.Reset();
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+      m_bridged_stdin.Reset();
+#endif
     } else {
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+      if (!SetStdHandle(in_sp, "stdin", m_saved_stdin, m_bridged_stdin, "r")) {
+        if (top_in_sp)
+          SetStdHandle(top_in_sp, "stdin", m_saved_stdin, m_bridged_stdin, "r");
+      }
+#else
       if (!SetStdHandle(in_sp, "stdin", m_saved_stdin, "r")) {
         if (top_in_sp)
           SetStdHandle(top_in_sp, "stdin", m_saved_stdin, "r");
       }
+#endif
     }
 
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+    if (!SetStdHandle(out_sp, "stdout", m_saved_stdout, m_bridged_stdout,
+                      "w")) {
+      if (top_out_sp)
+        SetStdHandle(top_out_sp->GetFileSP(), "stdout", m_saved_stdout,
+                     m_bridged_stdout, "w");
+    }
+
+    if (!SetStdHandle(err_sp, "stderr", m_saved_stderr, m_bridged_stderr,
+                      "w")) {
+      if (top_err_sp)
+        SetStdHandle(top_err_sp->GetFileSP(), "stderr", m_saved_stderr,
+                     m_bridged_stderr, "w");
+    }
+#else
     if (!SetStdHandle(out_sp, "stdout", m_saved_stdout, "w")) {
       if (top_out_sp)
         SetStdHandle(top_out_sp->GetFileSP(), "stdout", m_saved_stdout, "w");
@@ -705,6 +765,7 @@ bool ScriptInterpreterPythonImpl::EnterSession(uint16_t on_entry_flags,
       if (top_err_sp)
         SetStdHandle(top_err_sp->GetFileSP(), "stderr", m_saved_stderr, "w");
     }
+#endif
   }
 
   if (PyErr_Occurred())

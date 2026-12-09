@@ -392,11 +392,20 @@ public:
   bool GetEmbeddedInterpreterModuleObjects();
 
   bool SetStdHandle(lldb::FileSP file, const char *py_name,
-                    python::PythonObject &save_file, const char *mode);
+                    python::PythonObject &save_file,
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+                    python::PythonObject &bridged_file,
+#endif
+                    const char *mode);
 
   python::PythonObject m_saved_stdin;
   python::PythonObject m_saved_stdout;
   python::PythonObject m_saved_stderr;
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  python::PythonObject m_bridged_stdin;
+  python::PythonObject m_bridged_stdout;
+  python::PythonObject m_bridged_stderr;
+#endif
   python::PythonModule m_main_module;
   python::PythonDictionary m_session_dict;
   python::PythonDictionary m_sys_module_dict;
