@@ -105,4 +105,3 @@ define i32 @repeated_bit(i32 %x) {
   %n5 = add i32 %n4, %b5
   ret i32 %n5
 }
-

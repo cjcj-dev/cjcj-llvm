@@ -183,6 +183,40 @@ static cl::opt<unsigned>
 /// code expansion would result.
 static const unsigned NoThreshold = std::numeric_limits<unsigned>::max();
 
+// Unrolling exposes constant low bits of a unit-stride induction variable
+// and makes its higher-bit extracts common to adjacent iterations. A target's
+// loop-buffer budget counts those shifts and masks once per rolled iteration.
+static bool hasRepeatedInductionBitExtracts(Loop *L, ScalarEvolution &SE) {
+  PHINode *IV = L->getCanonicalInductionVariable();
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!L->isInnermost() || !IV || !Latch || !L->isLoopExiting(Latch) ||
+      !SE.getSmallConstantTripCount(L, Latch))
+    return false;
+
+  unsigned Extracts = 0;
+  for (BasicBlock *BB : L->blocks()) {
+    for (Instruction &I : *BB) {
+      // Growing memory-bound loops or duplicating safepoints has different
+      // costs. Only apply this preference to a pure scalar computation.
+      if (I.mayReadOrWriteMemory() ||
+          (isa<CallBase>(I) && !isa<WithOverflowInst, DbgInfoIntrinsic>(I)))
+        return false;
+      if (I.getOpcode() != Instruction::And)
+        continue;
+      auto *Mask = dyn_cast<ConstantInt>(I.getOperand(1));
+      if (!Mask || !Mask->getValue().isShiftedMask() || Mask->isMinusOne())
+        continue;
+      Value *Bits = I.getOperand(0);
+      if (auto *Shift = dyn_cast<BinaryOperator>(Bits))
+        if (Shift->isShift() && isa<ConstantInt>(Shift->getOperand(1)))
+          Bits = Shift->getOperand(0);
+      if (Bits == IV)
+        ++Extracts;
+    }
+  }
+  return Extracts >= 2;
+}
+
 /// Gather the various unrolling parameters based on the defaults, compiler
 /// flags, TTI overrides and user specified parameters.
 TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
@@ -199,7 +233,8 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
       OptLevel > 2 ? UnrollThresholdAggressive : UnrollThresholdDefault;
   UP.MaxPercentThresholdBoost = 400;
   UP.OptSizeThreshold = UnrollOptSizeThreshold;
-  UP.PartialThreshold = 150;
+  const unsigned DefaultPartialThreshold = 150;
+  UP.PartialThreshold = DefaultPartialThreshold;
   UP.PartialOptSizeThreshold = UnrollOptSizeThreshold;
   UP.Count = 0;
   UP.DefaultUnrollRuntimeCount = 8;
@@ -219,6 +254,13 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
 
   // Override with any target specific settings
   TTI.getUnrollingPreferences(L, SE, UP, &ORE);
+
+  // For bit extraction the generic budget allows useful partial unrolling
+  // without forcing a factor or adding a runtime-unroll preference.
+  if (CJPipeline && UP.Partial && UP.PartialThreshold != 0 &&
+      UP.PartialThreshold < DefaultPartialThreshold &&
+      hasRepeatedInductionBitExtracts(L, SE))
+    UP.PartialThreshold = DefaultPartialThreshold;
 
   // Apply size attributes
   bool OptForSize = L->getHeader()->getParent()->hasOptSize() ||
