@@ -217,6 +217,24 @@ static bool hasRepeatedInductionBitExtracts(Loop *L, ScalarEvolution &SE) {
   return Extracts >= 2;
 }
 
+// At O2 the CJ pipeline places a backedge poll unless the iteration
+// count fits in 16 bits. Amortize that poll in long, counted inner loops.
+static bool isCJCountedPollLoop(Loop *L, ScalarEvolution &SE, int OptLevel) {
+  BasicBlock *Latch = L->getLoopLatch();
+  if (OptLevel != 2 || !L->getHeader()->getParent()->hasCangjieGC() ||
+      !L->isInnermost() || !Latch || L->getExitingBlock() != Latch)
+    return false;
+  const SCEV *Count = SE.getBackedgeTakenCount(L);
+  if (isa<SCEVCouldNotCompute>(Count) ||
+      SE.getUnsignedRangeMax(Count).isIntN(16))
+    return false;
+  for (BasicBlock *BB : L->blocks())
+    for (Instruction &I : *BB)
+      if (isa<CallBase>(I) && !isa<DbgInfoIntrinsic>(I))
+        return false;
+  return true;
+}
+
 /// Gather the various unrolling parameters based on the defaults, compiler
 /// flags, TTI overrides and user specified parameters.
 TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
@@ -258,9 +276,14 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
   // For bit extraction the generic budget allows useful partial unrolling
   // without forcing a factor or adding a runtime-unroll preference.
   if (CJPipeline && UP.Partial && UP.PartialThreshold != 0 &&
-      UP.PartialThreshold < DefaultPartialThreshold &&
-      hasRepeatedInductionBitExtracts(L, SE))
-    UP.PartialThreshold = DefaultPartialThreshold;
+      UP.PartialThreshold < DefaultPartialThreshold) {
+    if (isCJCountedPollLoop(L, SE, OptLevel)) {
+      UP.PartialThreshold = DefaultPartialThreshold;
+      UP.MaxCount = std::min(UP.MaxCount, 8u);
+    } else if (hasRepeatedInductionBitExtracts(L, SE)) {
+      UP.PartialThreshold = DefaultPartialThreshold;
+    }
+  }
 
   // Apply size attributes
   bool OptForSize = L->getHeader()->getParent()->hasOptSize() ||

@@ -23,7 +23,7 @@
 ; IR-NOT: @g_cjHeapRangeCount
 ; IR-NOT: statepoint
 ; IR: cj.store.inheap.scan:
-; IR-NEXT: %cj.store.inheap.scan.hit = call i1 @__cj_heap_range_scan_slow(i64 %{{.*}}) #[[CALLATTR:[0-9]+]]
+; IR-NEXT: %cj.store.inheap.scan.hit = call x86_regcallcc i1 @__cj_heap_range_scan_slow(i64 %{{.*}}) #[[CALLATTR:[0-9]+]]
 ; IR-NEXT: br i1 %cj.store.inheap.scan.hit, label %storeFast, label %storeAccessor
 ; IR-NOT: cj.store.inheap.result
 ; IR-NOT: cj.store.inheap.done
@@ -33,7 +33,7 @@
 ; IR: storeAccessor:
 ; IR: call void @CJ_MCC_WriteRefField_Strong
 ; IR-LABEL: define i8 addrspace(1)* @site_read(
-; IR: define internal i1 @__cj_heap_range_scan_slow(i64 %place) unnamed_addr #[[FNATTR:[0-9]+]] {
+; IR: define internal x86_regcallcc i1 @__cj_heap_range_scan_slow(i64 %place) unnamed_addr #[[FNATTR:[0-9]+]] {
 ; IR: %n = load i64, i64* @g_cjHeapRangeCount
 ; IR: %count.valid = icmp ule i64 %n, 100
 ; IR: br i1 %count.valid, label %check, label %invalid
@@ -59,8 +59,8 @@
 ; IR: miss:
 ; IR-NEXT: ret i1 false
 ; IR-NOT: define {{.*}}@__cj_heap_range_scan_slow
-; IR-DAG: attributes #[[FNATTR]] = { cold noinline nounwind optsize "gc-leaf-function" }
-; IR-DAG: attributes #[[CALLATTR]] = { cold nounwind "gc-leaf-function" }
+; IR-DAG: attributes #[[FNATTR]] = { cold noinline nounwind optsize "gc-leaf-function" "no_caller_saved_registers" }
+; IR-DAG: attributes #[[CALLATTR]] = { cold nounwind "gc-leaf-function" "no_caller_saved_registers" }
 ; IR-DAG: ![[W]] = !{!"branch_weights", i32 2000, i32 1}
 ;
 ; X64-LABEL: site_write:

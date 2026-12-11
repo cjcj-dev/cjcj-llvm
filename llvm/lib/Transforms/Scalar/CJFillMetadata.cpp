@@ -13,9 +13,13 @@
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
 
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/CodeGen/Passes.h"
-#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -731,6 +735,64 @@ Constant *EnumReflectInfo::fillEnumCtorInfos(StringRef TypeInfoName) {
   return ConstantExpr::getBitCast(EnumCtorsGV, Int8PtrTy);
 }
 
+// A concrete class instance method receives the object header, including
+// when the object lives on the stack. Publish the extent of the declaring
+// class so LICM can speculate conditional reads of its fields. Value-type
+// receivers, generic templates and static functions have different ABIs.
+static void describeClassReceiver(Function &F, GlobalVariable *Owner) {
+  if (!Owner || !Owner->hasLocalLinkage() || !Owner->hasInitializer() ||
+      !Owner->hasAttribute(CFileKlassStr) || F.isDeclaration() ||
+      !F.hasCangjieGC() || F.arg_empty() || F.hasFnAttribute("record_mut") ||
+      F.hasFnAttribute("thisParamHasBP") ||
+      F.hasFnAttribute("hasWithTIWrapper"))
+    return;
+  TypeInfo TI(Owner);
+  if (TI.Kind != TK_CLASS || TI.isGenericType() || TI.isSyncClass())
+    return;
+  StructType *Layout = TI.getLayoutType();
+  if (!Layout || !Layout->isSized())
+    return;
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  uint64_t Payload = DL.getTypeAllocSize(Layout);
+  if (DL.getPointerSize(1) != ObjectHeadSize || Payload != TI.getSize())
+    return;
+  unsigned Index = F.hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
+  if (Index >= F.arg_size())
+    return;
+  Argument *Receiver = F.getArg(Index);
+  if (Receiver->getName() != "this" || !isGCPointerType(Receiver->getType()))
+    return;
+  // Exposing the receiver extent at function entry also speculates loads
+  // across nested loops and increases the number of references kept live
+  // across their polls. Supply the proof at a flat array update loop.
+  DominatorTree DT(F);
+  LoopInfo LI(DT);
+  for (Loop *L : LI) {
+    BasicBlock *Pre = L->getLoopPreheader();
+    if (!L->isInnermost() || !Pre)
+      continue;
+    bool ReadsField = false, WritesElement = false;
+    for (BasicBlock *BB : L->blocks())
+      for (Instruction &I : *BB) {
+        if (auto *II = dyn_cast<IntrinsicInst>(&I))
+          ReadsField |= II->getIntrinsicID() == Intrinsic::cj_gcread_ref &&
+                        II->getArgOperand(0) == Receiver;
+        if (auto *Store = dyn_cast<StoreInst>(&I))
+          if (auto *GEP = dyn_cast<GEPOperator>(Store->getPointerOperand()))
+            if (auto *ST = dyn_cast<StructType>(GEP->getSourceElementType()))
+              WritesElement |=
+                  ST->hasName() && ST->getName().isCangjieArrayLayout();
+      }
+    if (!ReadsField || !WritesElement)
+      continue;
+    IRBuilder<> B(Pre->getTerminator());
+    Value *Extent[] = {Receiver, B.getInt64(ObjectHeadSize + Payload)};
+    Value *Alignment[] = {Receiver, B.getInt64(ObjectHeadSize)};
+    B.CreateAssumption(B.getTrue(), {OperandBundleDef("dereferenceable", Extent),
+                                     OperandBundleDef("align", Alignment)});
+  }
+}
+
 Constant *MethodInfo::fillMethodInfo(unsigned Idx, StringRef TIName) {
   std::string FuncGVName;
   if (IsStatic) {
@@ -754,6 +816,8 @@ Constant *MethodInfo::fillMethodInfo(unsigned Idx, StringRef TIName) {
     if (MethodAddr == nullptr) {
       Body.push_back(Int8PtrNull);
     } else {
+      if (!IsStatic && !(Modifier & RMT_STATIC))
+        describeClassReceiver(*MethodAddr, M.getGlobalVariable(TIName, true));
       Body.push_back(ConstantExpr::getBitCast(MethodAddr, Int8PtrTy));
     }
     Constant *ReturnTI = getNameGlobal(M, ReturnType);

@@ -22,6 +22,8 @@
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCSectionCOFF.h"
@@ -31,13 +33,42 @@
 #include "llvm/Target/TargetMachine.h"
 
 namespace llvm {
+// The runtime walks through frames without the return-poll descriptor bit
+// before publishing its next stack watermark (zStackWatermark.cpp:104-126).
+// Restrict elision to rewritten leaves: the only calls admitted are the
+// compiler's own polls, with no live roots or aggregate stack-map bundles.
+static bool isRootlessCJLeaf(const Function &F) {
+  if (!F.getParent()->getModuleFlag("HasRewrittenStatepoint") ||
+      F.isDeclaration() || F.isVarArg())
+    return false;
+  Type *Ret = F.getReturnType();
+  if (!Ret->isVoidTy() && !Ret->isIntegerTy() && !Ret->isFloatingPointTy())
+    return false;
+  for (const Instruction &I : instructions(F)) {
+    if (isa<AllocaInst>(I))
+      return false;
+    auto *Call = dyn_cast<CallBase>(&I);
+    if (!Call || isa<DbgInfoIntrinsic>(Call))
+      continue;
+    auto *SP = dyn_cast<GCStatepointInst>(Call);
+    if (!SP || SP->getNumOperandBundles() || !SP->getActualCalledFunction())
+      return false;
+    StringRef Name = SP->getActualCalledFunction()->getName();
+    if (Name != "CJ_MCC_StackCheck" && Name != "CJ_MCC_HandleSafepoint")
+      return false;
+  }
+  return true;
+}
+
 bool needsCJReturnPoll(const Function &F, const Triple &TT) {
   return (TT.isOSLinux() || TT.isOSDarwin() ||
           (TT.isOSWindows() && TT.getArch() == Triple::x86_64)) &&
          F.hasCangjieGC() &&
          !F.hasFnAttribute("gc-leaf-function") &&
          !F.hasFnAttribute("cj_fast_call") &&
-         !F.hasFnAttribute(Attribute::Naked);
+         !F.hasFnAttribute(Attribute::Naked) &&
+         !(TT.getArch() == Triple::x86_64 && TT.isOSLinux() &&
+           isRootlessCJLeaf(F));
 }
 
 static cl::opt<bool> NoStackTraceInfo("no-stacktrace-info", cl::init(false),

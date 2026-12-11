@@ -14,8 +14,10 @@
 
 #include "CJGCState.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/CangjieRuntimeLayout.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/IR/CFG.h"
@@ -255,8 +257,7 @@ static unsigned storeStrength(const CallInst *CI) {
 // unwinds, so its call is a gc-leaf-function call. PlaceSafepoints and
 // RewriteStatepoints have already run (TargetPassConfig::addISelPasses), the
 // call is not an epoch boundary (isEpochBoundary) and modelGCStateAtCalls
-// skips it. The C calling convention preserves the thread registers (r15 on
-// x86-64, x28 on AArch64), which are callee-saved there.
+// skips it. The native helper preserves the dedicated thread register.
 constexpr StringRef HeapRangeScanSlowName = "__cj_heap_range_scan_slow";
 
 static Function *getHeapRangeScanSlow(Module *M, const Function &Caller) {
@@ -269,6 +270,13 @@ static Function *getHeapRangeScanSlow(Module *M, const Function &Caller) {
       return F;
   Function *F = Function::Create(FTy, GlobalValue::InternalLinkage,
                                  HeapRangeScanSlowName, M);
+  const Triple TT(M->getTargetTriple());
+  if (TT.isOSLinux() && TT.getArch() == Triple::x86_64) {
+    // The internal scan has one integer argument and result. Keep both in
+    // the accumulator and preserve live caller registers on the rare miss.
+    F->setCallingConv(CallingConv::X86_RegCall);
+    F->addFnAttr("no_caller_saved_registers");
+  }
   F->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
   F->addFnAttr(Attribute::NoInline);
   F->addFnAttr(Attribute::Cold);
@@ -334,7 +342,8 @@ static Function *getHeapRangeScanSlow(Module *M, const Function &Caller) {
 }
 
 static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *PlaceI,
-                                   const Twine &Name) {
+                                   const Twine &Name,
+                                   bool CompareBounds = false) {
   LLVMContext &C = M->getContext();
   Type *I64 = Type::getInt64Ty(C);
   ArrayType *ArrTy = ArrayType::get(I64, kCjHeapRangeCap);
@@ -356,9 +365,17 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
   Value *FirstEnd = Builder.CreateLoad(
       I64, Builder.CreateInBoundsGEP(ArrTy, Ends, {Zero, Zero}),
       Name + ".first.end");
-  Value *FirstHit = Builder.CreateAnd(Builder.CreateICmpUGE(PlaceI, FirstStart),
-                                      Builder.CreateICmpULT(PlaceI, FirstEnd),
-                                      Name + ".first.hit");
+  // Multiple checks in an x86 loop or its peeled prefix compete with loop
+  // operands for registers. Direct comparisons can use memory operands and
+  // leave the slot address live for the subsequent load or store.
+  Value *FirstHit =
+      CompareBounds
+          ? Builder.CreateAnd(Builder.CreateICmpUGE(PlaceI, FirstStart),
+                              Builder.CreateICmpULT(PlaceI, FirstEnd),
+                              Name + ".first.hit")
+          : Builder.CreateICmpULT(Builder.CreateSub(PlaceI, FirstStart),
+                                  Builder.CreateSub(FirstEnd, FirstStart),
+                                  Name + ".first.hit");
   Builder.CreateCondBr(FirstHit, Done, Scan,
                        MDBuilder(C).createBranchWeights(2000, 1));
 
@@ -366,6 +383,10 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
   Builder.SetInsertPoint(Scan);
   CallInst *Slow = Builder.CreateCall(getHeapRangeScanSlow(M, *F), {PlaceI},
                                       Name + ".scan.hit");
+  Function *ScanFn = Slow->getCalledFunction();
+  Slow->setCallingConv(ScanFn->getCallingConv());
+  if (ScanFn->hasFnAttribute("no_caller_saved_registers"))
+    Slow->addFnAttr(Attribute::get(C, "no_caller_saved_registers"));
   Slow->addFnAttr(Attribute::get(C, "gc-leaf-function"));
   Slow->addFnAttr(Attribute::Cold);
   Slow->setDoesNotThrow();
@@ -915,6 +936,15 @@ static bool isAllocatedObjectField(GEPOperator *GEP) {
          Offset.ult(getAllocatedObjectBytes(Base, Active, Known));
 }
 
+static bool hasProvenNonHeapDestination(Value *Slot);
+
+static bool hasHeapSlotMetadata(Instruction *I, Value *Slot) {
+  MDNode *MD = I->getMetadata("cj.heap.slot");
+  return MD && !MD->getNumOperands() &&
+         Slot->getType()->getPointerAddressSpace() == 1 &&
+         !hasProvenNonHeapDestination(Slot);
+}
+
 // ZBarrierSetC2::set_barrier_data (zBarrierSetC2.cpp:341-364) determines
 // the storage domain before emitting the barrier. Cangjie also has stack
 // objects and headerless value storage in AS1: AS1 alone is not a proof.
@@ -935,6 +965,29 @@ static bool hasHeapAllocationOrigin(Value *Ptr,
     return false;
 
   bool Proven = [&]() {
+    // PEA may store one stack object in another. A heap or global
+    // source slot excludes stack-promoted referents.
+    if (auto *Read = dyn_cast<IntrinsicInst>(Ptr)) {
+      if (Read->getMetadata(LLVMContext::MD_untrusted_ref))
+        return false;
+      switch (Read->getIntrinsicID()) {
+      case Intrinsic::cj_gcread_static_ref:
+        return isa<GlobalVariable>(
+            Read->getArgOperand(0)->stripInBoundsOffsets());
+      case Intrinsic::cj_gcread_ref:
+      case Intrinsic::cj_gcread_weakref: {
+        Value *Slot = Read->getArgOperand(GCReadRef::FieldPtr);
+        return hasHeapSlotMetadata(Read, Slot) ||
+               hasHeapAllocationOrigin(Slot, Active, Known, FieldOffsets);
+      }
+      default:
+        break;
+      }
+    }
+    // On a slot-address instruction the annotation describes this address.
+    if (isa<GetElementPtrInst, BitCastInst>(Ptr) &&
+        hasHeapSlotMetadata(cast<Instruction>(Ptr), Ptr))
+      return true;
     if (auto *Result = dyn_cast<GCResultInst>(Ptr)) {
       auto *SP = dyn_cast<GCStatepointInst>(Result->getStatepoint());
       const Function *Callee = SP ? SP->getActualCalledFunction() : nullptr;
@@ -1036,11 +1089,10 @@ static bool hasProvenNonHeapDestination(Value *Slot) {
 // This metadata describes the slot, not its owner or the loaded value.
 static bool isHeapFieldSlot(CallInst *CI, Value *Slot) {
   if (CI->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
+      CI->getIntrinsicID() == Intrinsic::cj_gcread_weakref ||
       CI->getIntrinsicID() == Intrinsic::cj_gcwrite_ref)
-    if (MDNode *MD = CI->getMetadata("cj.heap.slot"))
-      if (Slot->getType()->getPointerAddressSpace() == 1 &&
-          !MD->getNumOperands() && !hasProvenNonHeapDestination(Slot))
-        return true;
+    if (hasHeapSlotMetadata(CI, Slot))
+      return true;
   return hasProvenHeapDestination(Slot, /*FieldOffsets=*/true);
 }
 
@@ -1554,17 +1606,30 @@ static void eraseReplacedInst(Instruction *I) {
   }
 }
 
+// Require an extent on this exact pointer. Combining offsets through an
+// unchecked chain of non-inbounds GEPs can wrap the pointer index.
+static uint64_t getKnownSlotExtent(Value *Ptr, const DataLayout &DL) {
+  bool CanBeNull, CanBeFreed;
+  uint64_t Bytes = Ptr->getPointerDereferenceableBytes(DL, CanBeNull, CanBeFreed);
+  return CanBeNull || CanBeFreed ? 0 : Bytes;
+}
+
 // An allocation lies wholly inside or wholly outside the published ZGC
 // reservations: a stack, global or native object never shares pages with the
 // heap. Two slots reached from one SSA pointer through bitcasts and inbounds
 // GEPs address the same allocation (the rule hasHeapAllocationOrigin already
 // applies to allocation results), so they share one slot domain. The key is
 // the slot address, never the barrier's owner operand.
-static Value *getSlotDomainKey(Value *Slot) {
+static Value *getSlotDomainKey(Value *Slot, const DataLayout &DL) {
   for (unsigned Depth = 0; Depth != 32; ++Depth) {
     if (auto *GEP = dyn_cast<GEPOperator>(Slot)) {
-      if (!GEP->isInBounds())
-        break;
+      if (!GEP->isInBounds()) {
+        APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+        if (!GEP->accumulateConstantOffset(DL, Offset) || Offset.isNegative() ||
+            (!Offset.isZero() &&
+             !Offset.ult(getKnownSlotExtent(GEP->getPointerOperand(), DL))))
+          break;
+      }
       Slot = GEP->getPointerOperand();
     } else if (auto *Cast = dyn_cast<BitCastOperator>(Slot)) {
       Slot = Cast->getOperand(0);
@@ -1597,6 +1662,8 @@ struct SlotDomainCache {
   };
   DenseMap<CallInst *, CallInst *> LeaderOf;
   DenseMap<CallInst *, Decision> Decisions;
+  DenseMap<CallInst *, Value *> LoopDomains;
+  bool CompareBounds = false;
 
   void record(CallInst *CI, BasicBlock *Join, BasicBlock *Plain) {
     Decision D;
@@ -1607,6 +1674,8 @@ struct SlotDomainCache {
 
   // Must run while Join still has a non-phi instruction to insert before.
   Value *lookup(CallInst *CI) {
+    if (Value *Domain = LoopDomains.lookup(CI))
+      return Domain;
     auto L = LeaderOf.find(CI);
     if (L == LeaderOf.end())
       return nullptr;
@@ -1639,6 +1708,9 @@ static void analyzeSlotDomainLeaders(Function &F,
                                      SlotDomainCache &Domains) {
   DenseMap<Value *, SmallVector<CallInst *, 4>> Seen;
   Optional<DominatorTree> DT;
+  Optional<LoopInfo> LI;
+  MapVector<std::pair<Instruction *, Value *>, SmallVector<CallInst *, 2>> Hoist;
+  const DataLayout &DL = F.getParent()->getDataLayout();
   for (CallInst *CI : Barriers) {
     if (!CI->getParent())
       continue;
@@ -1650,7 +1722,7 @@ static void analyzeSlotDomainLeaders(Function &F,
     Value *Slot = ID == Intrinsic::cj_gcread_weakref
                       ? CI->getArgOperand(GCReadRef::FieldPtr)
                       : getPointerArg(CI);
-    Value *Key = getSlotDomainKey(Slot);
+    Value *Key = getSlotDomainKey(Slot, DL);
     if (!isa<Instruction>(Key) && !isa<Argument>(Key))
       continue;
     // Only these accesses receive a domain branch from the fast-path lowering.
@@ -1687,6 +1759,42 @@ static void analyzeSlotDomainLeaders(Function &F,
     }
     if (HeapSlots.count(CI) || Checked)
       Earlier.push_back(CI);
+
+    // A single header access may execute on every iteration. Classify its
+    // invariant address once. If checking the base in place of the slot,
+    // exclude one-past bases by requiring one dereferenceable byte.
+    if (!Checked || Leader || HeapSlots.count(CI))
+      continue;
+    if (!DT)
+      DT.emplace(F);
+    if (!LI)
+      LI.emplace(*DT);
+    Loop *L = LI->getLoopFor(CI->getParent());
+    if (!L || L->getHeader() != CI->getParent() || !L->isLoopInvariant(Key))
+      continue;
+    BasicBlock *Pre = L->getLoopPreheader();
+    if (!Pre || !isa<BranchInst>(Pre->getTerminator()) ||
+        (Key != Slot && !getKnownSlotExtent(Key, DL)))
+      continue;
+    if (llvm::all_of(make_range(CI->getParent()->begin(), CI->getIterator()),
+                     [](Instruction &I) {
+                       return isGuaranteedToTransferExecutionToSuccessor(&I);
+                     }))
+      Hoist[{Pre->getTerminator(), Key}].push_back(CI);
+  }
+  const Triple TT(F.getParent()->getTargetTriple());
+  Domains.CompareBounds = LI && !LI->empty() && Barriers.size() > 1 &&
+                          TT.isOSLinux() && TT.getArch() == Triple::x86_64;
+
+  // Emitting a range check splits its insertion block. Keep the original
+  // terminator as the insertion point, and finish all loop queries first.
+  for (auto &Group : Hoist) {
+    IRBuilder<> B(Group.first.first);
+    Value *Addr = B.CreatePtrToInt(Group.first.second, B.getInt64Ty());
+    Value *Domain =
+        emitReservedHeapSlot(B, F.getParent(), Addr, "cj.loop.inheap");
+    for (CallInst *CI : Group.second)
+      Domains.LoopDomains[CI] = Domain;
   }
 }
 
@@ -1730,7 +1838,8 @@ public:
       if (!ReusedDomain) {
         Value *PlaceI = Builder.CreatePtrToInt(
             RefFieldPtr, Builder.getInt64Ty(), "cj.read.place.i");
-        InHeap = emitReservedHeapSlot(Builder, M, PlaceI, "cj.read.inheap");
+        InHeap = emitReservedHeapSlot(Builder, M, PlaceI, "cj.read.inheap",
+                                      Domains && Domains->CompareBounds);
       }
       Domain = ReadInst->getParent();
       Domain->splitBasicBlock(ReadInst, "loadFast");
@@ -1968,7 +2077,8 @@ public:
       B.CreateBr(Done);
       B.SetInsertPoint(Entry->getTerminator());
       Value *InHeap = emitReservedHeapSlot(B, M, B.CreatePtrToInt(Place, I64),
-                                           "cj.store.inheap");
+                                           "cj.store.inheap",
+                                           Domains && Domains->CompareBounds);
       Instruction *OldBranch = B.GetInsertBlock()->getTerminator();
       B.CreateCondBr(InHeap, Fast, Native);
       OldBranch->eraseFromParent();

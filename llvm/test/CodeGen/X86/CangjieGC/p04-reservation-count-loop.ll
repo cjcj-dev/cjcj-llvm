@@ -17,8 +17,9 @@
 ; CHECK-LABEL: define void @p04_write(
 ; CHECK: %cj.store.inheap.first.start = load i64, i64* getelementptr inbounds ([100 x i64], [100 x i64]* @g_cjHeapRangeStart, i64 0, i64 0)
 ; CHECK: %cj.store.inheap.first.end = load i64, i64* getelementptr inbounds ([100 x i64], [100 x i64]* @g_cjHeapRangeEnd, i64 0, i64 0)
-; CHECK: icmp uge i64 {{%.*}}, %cj.store.inheap.first.start
-; CHECK: icmp ult i64 {{%.*}}, %cj.store.inheap.first.end
+; CHECK-DAG: [[OFFSET:%.*]] = sub i64 {{%.*}}, %cj.store.inheap.first.start
+; CHECK-DAG: [[SIZE:%.*]] = sub i64 %cj.store.inheap.first.end, %cj.store.inheap.first.start
+; CHECK: %cj.store.inheap.first.hit = icmp ult i64 [[OFFSET]], [[SIZE]]
 ; CHECK: br i1 %cj.store.inheap.first.hit, label %storeFast, label %cj.store.inheap.scan, !prof
 ; CHECK: cj.store.inheap.scan:
 ; CHECK-NEXT: %cj.store.inheap.scan.hit = call i1 @__cj_heap_range_scan_slow(i64 %{{.*}})
@@ -34,8 +35,9 @@
 ; CHECK-LABEL: define i8 addrspace(1)* @p04_read(
 ; CHECK: %cj.read.inheap.first.start = load i64, i64* getelementptr inbounds ([100 x i64], [100 x i64]* @g_cjHeapRangeStart, i64 0, i64 0)
 ; CHECK: %cj.read.inheap.first.end = load i64, i64* getelementptr inbounds ([100 x i64], [100 x i64]* @g_cjHeapRangeEnd, i64 0, i64 0)
-; CHECK: icmp uge i64 {{%.*}}, %cj.read.inheap.first.start
-; CHECK: icmp ult i64 {{%.*}}, %cj.read.inheap.first.end
+; CHECK-DAG: [[OFFSET:%.*]] = sub i64 {{%.*}}, %cj.read.inheap.first.start
+; CHECK-DAG: [[SIZE:%.*]] = sub i64 %cj.read.inheap.first.end, %cj.read.inheap.first.start
+; CHECK: %cj.read.inheap.first.hit = icmp ult i64 [[OFFSET]], [[SIZE]]
 ; CHECK: br i1 %cj.read.inheap.first.hit, label %loadFast, label %cj.read.inheap.scan, !prof
 ; CHECK: cj.read.inheap.scan:
 ; CHECK-NEXT: %cj.read.inheap.scan.hit = call i1 @__cj_heap_range_scan_slow(i64 %{{.*}})
