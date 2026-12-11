@@ -75,8 +75,6 @@ static unsigned getSpreadOffsetBound(const CJEscapeAnalysis &EA) {
 enum InitializeState : unsigned { NotInitialize, Initializing, Initialized };
 static cl::opt<unsigned> CJMaxStackObject("cj-max-stack-obj", cl::Hidden,
                                           cl::init(1024));
-static cl::opt<unsigned> CJMaxNonMoveArraySize("cj-max-nonmove-array-size",
-                                               cl::Hidden, cl::init(64 * 1024));
 namespace llvm {
 cl::opt<bool> CJDisablePEA("cj-disable-partial-ea",
                                   cl::Hidden, cl::init(false));
@@ -154,7 +152,7 @@ void setEscapeMeta(Instruction *I) {
 }
 
 Type *getAllocaType(GlobalVariable *Klass, bool &HasRef, uint32_t &AS,
-                    bool &NonMovArray, Instruction *Val) {
+                    Instruction *Val) {
   Module *M = Klass->getParent();
   LLVMContext &C = M->getContext();
   StructType *ST = getTypeLayoutType(Klass);
@@ -201,12 +199,8 @@ Type *getAllocaType(GlobalVariable *Klass, bool &HasRef, uint32_t &AS,
   unsigned ElementSize =
       static_cast<unsigned>(DL.getTypeAllocSize(ElementType).getFixedSize());
   // ElemSize may be 0, when that is RawArray<Unit>.ti and Unit.type is {}.
-  if (ElementSize && (ArraySize >= CJMaxStackObject / ElementSize)) {
-    if (ArraySize > CJMaxNonMoveArraySize / ElementSize) {
-      NonMovArray = true;
-    }
-    return nullptr; // obj size too large.
-  }
+  if (ElementSize && ArraySize >= CJMaxStackObject / ElementSize)
+    return nullptr; // array size too large
   AS = ArraySize * ElementSize + getArrayHeadSize(*M);
 
   if (ArraySize != 0) {
@@ -254,14 +248,11 @@ public:
         {IntegerType::getInt8PtrTy(M->getContext(), 0)});
   }
 
-  bool rewrite(Instruction *Old, BasicBlock *NewInstInsertBB) {
+  void rewrite(Instruction *Old, BasicBlock *NewInstInsertBB) {
     OldInst = Old;
     Visited.clear();
-    if (!createNewAllocaInst(NewInstInsertBB)) {
-      return false;
-    }
+    createNewAllocaInst(NewInstInsertBB);
     rewriteNewInst();
-    return true;
   }
 
   bool handleStructAS1Cast(AllocaInst *Old) {
@@ -622,17 +613,13 @@ private:
     }
   }
 
-  bool createNewAllocaInst(BasicBlock *NewInstInsertBB) {
+  void createNewAllocaInst(BasicBlock *NewInstInsertBB) {
     CallBase *I = dyn_cast<CallBase>(OldInst);
     Function *Callee = I->getCalledFunction();
     bool IsArray = !Callee->getName().isCangjieNewObjFunction();
     GlobalVariable *Klass = getNewKlass(I);
-    bool NonMoveArray = false;
-    // cache, now duplicate.
-    AllocaType = getAllocaType(Klass, UseCJMemset, AllocaSize, NonMoveArray, I);
-    if (NonMoveArray) {
-      return false;
-    }
+    AllocaType = getAllocaType(Klass, UseCJMemset, AllocaSize, I);
+    assert(AllocaType && "Escape analysis must mark heap allocations as escaped");
     Instruction *InsertInst = OldInst;
     if (NewInstInsertBB) {
       InsertInst = &*NewInstInsertBB->getTerminator();
@@ -643,7 +630,6 @@ private:
       CGUpdater->removeCallSite(*I);
     createAllocaInst(IRB, IsArray, I);
     replaceOldInst(IRB, I);
-    return true;
   }
 
   Type *AllocaType;
@@ -892,7 +878,6 @@ protected:
 struct NewLocation : ObjectLocation {
 public:
   bool HasRefs = false;
-  bool NonMoveArray = false;
   BasicBlock *NewInstInsertBB = nullptr;
 
   NewLocation(Value *V, Function *F, unsigned LoopDepth, BasicBlock *PreHeader)
@@ -903,13 +888,11 @@ public:
       Escaped = true;
       return;
     }
-    AllocaType = getAllocaType(Klass, HasRefs, AllocaSize, NonMoveArray,
-                               dyn_cast<Instruction>(Val));
-    if (AllocaType == nullptr && !NonMoveArray) { // fail to create alloca type
-      Escaped = true;
-    } else {
+    AllocaType = getAllocaType(Klass, HasRefs, AllocaSize, I);
+    // References stored into a heap allocation must escape as well.
+    Escaped = !AllocaType;
+    if (!Escaped)
       NewInstInsertBB = PreHeader;
-    }
   }
 
   bool isNew() const override { return true; }
@@ -1191,8 +1174,8 @@ public:
       // New Obj in loop can't handle now.
       if (!AllLocations[i]->isEscaped()) {
         NewLocation *New = dyn_cast<NewLocation>(AllLocations[i]);
-        Changed |= Rewriter.rewrite(dyn_cast<Instruction>(New->Val),
-                                    New->NewInstInsertBB);
+        Rewriter.rewrite(dyn_cast<Instruction>(New->Val), New->NewInstInsertBB);
+        Changed = true;
       }
     }
 
@@ -2915,10 +2898,7 @@ public:
       if (GlobalVariable *Klass = getNewKlass(CI)) {
         bool HasRefs = false;
         uint32_t AS = 0;
-        bool NonMoveArray = false;
-        Type *T = getAllocaType(Klass, HasRefs, AS, NonMoveArray,
-                                dyn_cast<Instruction>(V));
-        if (T != nullptr || NonMoveArray)
+        if (getAllocaType(Klass, HasRefs, AS, CI))
           return AS;
       }
       return 0;
@@ -2956,10 +2936,7 @@ public:
         if (GlobalVariable *Klass = getNewKlass(CI)) {
           bool HasRefs = false;
           uint32_t AS = 0;
-          bool NonMoveArray = false;
-          Type *T = getAllocaType(Klass, HasRefs, AS, NonMoveArray,
-                                  dyn_cast<Instruction>(V));
-          if (T != nullptr || NonMoveArray) {
+          if (getAllocaType(Klass, HasRefs, AS, CI)) {
             G->ObjSize = AS;
             Worklist.push_back(G);
           }
@@ -3032,7 +3009,8 @@ public:
       if (!OnceEscapedValue.count(Partial.first)) {
         LLVM_DEBUG(dbgs() << "not escaped obj:");
         LLVM_DEBUG(dbgs() << "  " << *Partial.first << "\n");
-        Changed |= Rewriter.rewrite(Partial.first, Partial.second);
+        Rewriter.rewrite(Partial.first, Partial.second);
+        Changed = true;
       } else {
         LLVM_DEBUG(dbgs() << "partial escaped obj:");
         LLVM_DEBUG(dbgs() << "  " << *Partial.first << "\n");
@@ -3631,10 +3609,7 @@ public:
     }
     bool HasRefs = false;
     uint32_t AllocaSize = 0;
-    bool NonMoveArray = false;
-    Type *AllocaType =
-        getAllocaType(Klass, HasRefs, AllocaSize, NonMoveArray, CB);
-    if (AllocaType != nullptr || NonMoveArray) {
+    if (getAllocaType(Klass, HasRefs, AllocaSize, CB)) {
       MaxObjSize = std::max(MaxObjSize, AllocaSize);
       insertGCNew(CB);
     } else {

@@ -82,7 +82,7 @@ private:
   DenseSet<uint64_t> SpreadVisited;
 };
 
-Type *getAllocaType(GlobalVariable *Klass, bool &HasRef, uint32_t &AS, bool &,
+Type *getAllocaType(GlobalVariable *Klass, bool &HasRef, uint32_t &AS,
                     Instruction *Val);
 void setEscapeMeta(Instruction *I);
 

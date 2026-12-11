@@ -1,4 +1,4 @@
-;RUN: opt '-passes=cj-pea' -S < %s | FileCheck %s
+; RUN: opt -passes=cj-pea -S < %s | FileCheck %s
 
 ; ModuleID = '/home/dingshenke/DTS/64KBArray/BenchmarkLoop.bc'
 source_filename = "default"
@@ -30,10 +30,16 @@ entry:
 }
 
 define fastcc void @_ZN7default15benchmarkLoopD4Ev() unnamed_addr #8 gc "cangjie" personality i32 (...)* @"__cj_personality_v0$" {
-; CHECK-LABEL: @_ZN7default15benchmarkLoopD4Ev
-; CHECK-LABEL: entry
-; CHECK-NEXT: %0 = alloca { %TypeInfo*, %ObjLayout._ZN7default3ObjE }, align 8
-; CHECK-NEXT: %1 = bitcast { %TypeInfo*, %ObjLayout._ZN7default3ObjE }* %0 to i8**
+; CHECK-LABEL: define fastcc void @_ZN7default15benchmarkLoopD4Ev(
+; CHECK-NOT: alloca
+; CHECK: [[OBJ:%.*]] = call noalias i8 addrspace(1)* @CJ_MCC_NewObject(
+; CHECK-NOT: alloca
+; CHECK: [[ARRAY:%.*]] = call noalias i8 addrspace(1)* @CJ_MCC_NewArray({{.*}}i64 65536)
+; CHECK-NOT: alloca
+; CHECK: @llvm.cj.gcwrite.ref(i8 addrspace(1)* [[OBJ]], i8 addrspace(1)* [[ARRAY]],
+; CHECK-NOT: alloca
+; CHECK: ret void
+; CHECK-NEXT: }
 
 entry:
   %0 = call noalias i8 addrspace(1)* @CJ_MCC_NewObject(i8* bitcast (%TypeInfo* @_ZN7default3ObjE.ti to i8*), i32 16)
