@@ -269,6 +269,14 @@ void RuntimePointerChecking::insert(Loop *Lp, Value *Ptr, const SCEV *PtrExpr,
                         NeedsFreeze);
 }
 
+namespace llvm {
+extern cl::opt<bool> CJPipeline;
+}
+
+bool llvm::usesGCManagedAddressSpace(const Loop &L) {
+  return CJPipeline || L.getHeader()->getParent()->hasGC();
+}
+
 void RuntimePointerChecking::tryToCreateDiffCheck(
     const RuntimeCheckingPtrGroup &CGI, const RuntimeCheckingPtrGroup &CGJ) {
   if (!CanUseDiffCheck)
@@ -289,9 +297,10 @@ void RuntimePointerChecking::tryToCreateDiffCheck(
   // DataLayout does not mark it non-integral. A diff check materializes
   // ptrtoint of the base pointers, which LICM may hoist above a safepoint and
   // leave stale after relocation. Fall back to pointer-typed bound checks.
-  if (CGI.AddressSpace == 1 || CGJ.AddressSpace == 1 ||
-      Src->PointerValue->getType()->getPointerAddressSpace() == 1 ||
-      Sink->PointerValue->getType()->getPointerAddressSpace() == 1) {
+  if (usesGCManagedAddressSpace(*DC.getInnermostLoop()) &&
+      (CGI.AddressSpace == 1 || CGJ.AddressSpace == 1 ||
+       Src->PointerValue->getType()->getPointerAddressSpace() == 1 ||
+       Sink->PointerValue->getType()->getPointerAddressSpace() == 1)) {
     CanUseDiffCheck = false;
     return;
   }

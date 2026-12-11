@@ -31,6 +31,9 @@ class SCEV;
 class SCEVUnionPredicate;
 class Value;
 
+/// Whether address space 1 can carry relocatable references in this loop.
+bool usesGCManagedAddressSpace(const Loop &L);
+
 /// Collection of parameters shared beetween the Loop Vectorizer and the
 /// Loop Access Analysis.
 struct VectorizerParams {

@@ -325,6 +325,30 @@ public:
       Ref->setMetadata("cj.heap.slot", MD);
   }
 
+  // InsertCJTBAA describes a struct read using its destination's layout.
+  // On an opaque pointer, retain the existing access tag of an exact field
+  // when that layout describes the entire copy. A tag for a containing
+  // alloca or for a partially covered field cannot be used this way.
+  MDNode *getReadFieldTag(uint64_t Offset, Type *Ty) const {
+    MDNode *Fields = Barrier->getMetadata(LLVMContext::MD_tbaa_struct);
+    auto *AI = dyn_cast<AllocaInst>(Dst->stripPointerCasts());
+    if (!Fields || !AI || AI->isArrayAllocation() ||
+        !AI->getAllocatedType()->isStructTy() ||
+        !AI->getAllocatedType()->isSized() ||
+        (Barrier->getMetadata(LLVMContext::MD_cj_agg) &&
+         getCJPointeeType(Dst, Barrier) != AI->getAllocatedType()) ||
+        DL.getTypeAllocSize(AI->getAllocatedType()) != Size)
+      return nullptr;
+    for (unsigned I = 0; I + 2 < Fields->getNumOperands(); I += 3) {
+      auto *Off = mdconst::dyn_extract<ConstantInt>(Fields->getOperand(I));
+      auto *Len = mdconst::dyn_extract<ConstantInt>(Fields->getOperand(I + 1));
+      if (Off && Len && Off->equalsInt(Offset) &&
+          Len->equalsInt(DL.getTypeStoreSize(Ty).getFixedSize()))
+        return dyn_cast_or_null<MDNode>(Fields->getOperand(I + 2));
+    }
+    return nullptr;
+  }
+
   void createReadRefByOffset(uint64_t RefPos) {
     auto [DstPtr, SrcPtr] = maybeCreateGEPByOffset(RefPos);
     Type *Int8AS1Ty = IRB.getInt8PtrTy(1);
@@ -346,7 +370,10 @@ public:
       ReadRef->setMetadata(LLVMContext::MD_untrusted_ref,
                            MDNode::get(ReadRef->getContext(), {}));
     }
-    if (!SrcPtr->getType()->isOpaquePointerTy())
+    if (SrcPtr->getType()->isOpaquePointerTy())
+      ReadRef->setMetadata(LLVMContext::MD_tbaa,
+                           getReadFieldTag(RefPos, Int8AS1Ty));
+    else
       updateTBAA(DL, ReadRef);
 
     ReadRef->setDebugLoc(Barrier->getDebugLoc());

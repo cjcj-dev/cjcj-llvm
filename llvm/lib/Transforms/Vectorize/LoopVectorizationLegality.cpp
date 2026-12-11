@@ -689,6 +689,7 @@ static bool isCJPrimitiveAS1AddressOnly(Instruction *I, const Loop *L,
 }
 
 bool LoopVectorizationLegality::canVectorizeInstrs() {
+  const bool Managed = usesGCManagedAddressSpace(*TheLoop);
   BasicBlock *Header = TheLoop->getHeader();
 
   // For each block in the loop.
@@ -841,11 +842,6 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
       // Also, we can't vectorize extractelement instructions.
       // Do not vectorize GC-managed pointer types (addrspace(1)); creating
       // vectors of such pointers causes CJRewriteStatepoint to fail.
-      auto isGCPointerType = [](Type *T) -> bool {
-        if (auto *PT = dyn_cast<PointerType>(T))
-          return PT->getAddressSpace() == 1;
-        return false;
-      };
       // Cangjie: a scalar addrspace(1) element address (e.g. the GEP of a
       // primitive Array<Int64>/Array<Float64> element) is allowed when it only
       // feeds contiguous unit-stride primitive loads/stores. Such accesses are
@@ -853,7 +849,7 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
       // pointers is ever created and nothing derived is live across a
       // safepoint. Gathers/scatters and strided/indexed accesses stay rejected.
       bool IsCJPrimitiveAS1Address = false;
-      if (isGCPointerType(I.getType())) {
+      if (Managed && isGCPointerType(I.getType())) {
         SmallVector<Instruction *, 4> MemUsers;
         IsCJPrimitiveAS1Address =
             isCJPrimitiveAS1AddressOnly(&I, TheLoop, MemUsers) &&
@@ -865,7 +861,7 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
       if ((!VectorType::isValidElementType(I.getType()) &&
            !I.getType()->isVoidTy()) ||
           isa<ExtractElementInst>(I) ||
-          (isGCPointerType(I.getType()) && !IsCJPrimitiveAS1Address)) {
+          (Managed && isGCPointerType(I.getType()) && !IsCJPrimitiveAS1Address)) {
         reportVectorizationFailure("Found unvectorizable type",
             "instruction return type cannot be vectorized",
             "CantVectorizeInstructionReturnType", ORE, TheLoop, &I);
@@ -875,7 +871,7 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
       // Check that the stored type is vectorizable.
       if (auto *ST = dyn_cast<StoreInst>(&I)) {
         Type *T = ST->getValueOperand()->getType();
-        if (!VectorType::isValidElementType(T) || isGCPointerType(T)) {
+        if (!VectorType::isValidElementType(T) || (Managed && isGCPointerType(T))) {
           reportVectorizationFailure("Store instruction cannot be vectorized",
                                      "store instruction cannot be vectorized",
                                      "CantVectorizeStore", ORE, TheLoop, ST);

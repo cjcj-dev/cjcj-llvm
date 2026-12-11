@@ -1559,8 +1559,7 @@ static void eraseReplacedInst(Instruction *I) {
 // heap. Two slots reached from one SSA pointer through bitcasts and inbounds
 // GEPs address the same allocation (the rule hasHeapAllocationOrigin already
 // applies to allocation results), so they share one slot domain. The key is
-// the slot address, never the barrier's owner operand, and stops at phis,
-// selects, relocations, address-space casts and non-inbounds GEPs.
+// the slot address, never the barrier's owner operand.
 static Value *getSlotDomainKey(Value *Slot) {
   for (unsigned Depth = 0; Depth != 32; ++Depth) {
     if (auto *GEP = dyn_cast<GEPOperator>(Slot)) {
@@ -1569,6 +1568,15 @@ static Value *getSlotDomainKey(Value *Slot) {
       Slot = GEP->getPointerOperand();
     } else if (auto *Cast = dyn_cast<BitCastOperator>(Slot)) {
       Slot = Cast->getOperand(0);
+    } else if (auto *Reloc = dyn_cast<GCRelocateInst>(Slot)) {
+      // Relocating an object preserves heap membership. Reuse only the i1
+      // domain decision: the barrier still uses the relocated slot and the
+      // current thread's masks. Do not infer an interior pointer's domain
+      // from its relocation base.
+      if (Reloc->getIntrinsicID() != Intrinsic::cj_gc_relocate ||
+          Reloc->getBasePtr() != Reloc->getDerivedPtr())
+        break;
+      Slot = Reloc->getDerivedPtr();
     } else {
       break;
     }

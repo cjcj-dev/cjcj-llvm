@@ -1432,7 +1432,8 @@ public:
       return false;
     // Cangjie: a gather/scatter would need a <VF x ptr addrspace(1)> vector
     // of derived GC pointers, which CJRewriteStatepoint cannot track.
-    if (getLoadStorePointerOperand(V)->getType()->getPointerAddressSpace() == 1)
+    if (getLoadStorePointerOperand(V)->getType()->getPointerAddressSpace() == 1 &&
+        usesGCManagedAddressSpace(*TheLoop))
       return false;
     auto *Ty = getLoadStoreType(V);
     Align Align = getLoadStoreAlignment(V);
@@ -4586,7 +4587,8 @@ bool LoopVectorizationCostModel::isScalarWithPredication(
     const Align Alignment = getLoadStoreAlignment(I);
     // Cangjie: like isLegalGatherOrScatter, never count on a masked
     // gather/scatter through an addrspace(1) GC pointer.
-    const bool AllowGS = Ptr->getType()->getPointerAddressSpace() != 1;
+    const bool AllowGS = Ptr->getType()->getPointerAddressSpace() != 1 ||
+                         !usesGCManagedAddressSpace(*TheLoop);
     return isa<LoadInst>(I)
                ? !(isLegalMaskedLoad(Ty, Ptr, Alignment) ||
                    (AllowGS && TTI.isLegalMaskedGather(VTy, Alignment)))

@@ -1,6 +1,7 @@
 ; RUN: opt -passes=loop-vectorize -force-vector-width=4 -force-vector-interleave=1 -S < %s | FileCheck %s
 ; RUN: opt -passes='loop-vectorize,loop-mssa(licm)' -force-vector-width=4 -force-vector-interleave=1 -S < %s | FileCheck %s --check-prefix=RTCHK
 ; RUN: opt -mtriple=x86_64-unknown-linux-gnu -mattr=+avx2 -passes=loop-vectorize -force-vector-width=4 -force-vector-interleave=1 -S < %s | FileCheck %s --check-prefix=MASK
+; RUN: sed 's/ gc "cangjie"//g' %s | opt --cangjie-pipeline -passes=loop-vectorize -force-vector-width=4 -force-vector-interleave=1 -S | FileCheck %s
 ;
 ; Cangjie primitive arrays live in addrspace(1). A scalar element GEP that only
 ; feeds contiguous primitive loads/stores is widened from one scalar lane-0
@@ -14,7 +15,7 @@
 ; CHECK: load <4 x i64>, ptr addrspace(1)
 ; CHECK-NOT: x ptr addrspace(1)>
 ; CHECK: ret i64
-define i64 @sum_i64(ptr addrspace(1) %a, i64 %n) {
+define i64 @sum_i64(ptr addrspace(1) %a, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 
@@ -41,7 +42,7 @@ exit:
 ; CHECK: store <4 x double> {{.*}}, ptr addrspace(1)
 ; CHECK-NOT: x ptr addrspace(1)>
 ; CHECK: ret void
-define void @add_f64(ptr addrspace(1) noalias %c, ptr addrspace(1) noalias %a, ptr addrspace(1) noalias %b, i64 %n) {
+define void @add_f64(ptr addrspace(1) noalias %c, ptr addrspace(1) noalias %a, ptr addrspace(1) noalias %b, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 
@@ -67,7 +68,7 @@ exit:
 ; CHECK-NOT: vector.body:
 ; CHECK-NOT: x ptr addrspace(1)>
 ; CHECK: ret void
-define void @copy_refs(ptr addrspace(1) noalias %dst, ptr addrspace(1) noalias %src, i64 %n) {
+define void @copy_refs(ptr addrspace(1) noalias %dst, ptr addrspace(1) noalias %src, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 
@@ -90,7 +91,7 @@ exit:
 ; CHECK-NOT: vector.body:
 ; CHECK-NOT: x ptr addrspace(1)>
 ; CHECK: ret i64
-define i64 @gather_sum(ptr addrspace(1) noalias %a, ptr addrspace(1) noalias %idx, i64 %n) {
+define i64 @gather_sum(ptr addrspace(1) noalias %a, ptr addrspace(1) noalias %idx, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 
@@ -115,7 +116,7 @@ exit:
 ; CHECK-NOT: vector.body:
 ; CHECK-NOT: x ptr addrspace(1)>
 ; CHECK: ret i64
-define i64 @strided_sum(ptr addrspace(1) %a, i64 %n) {
+define i64 @strided_sum(ptr addrspace(1) %a, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 
@@ -139,7 +140,7 @@ exit:
 ; CHECK-NOT: vector.body:
 ; CHECK-NOT: x ptr addrspace(1)>
 ; CHECK: ret ptr addrspace(1)
-define ptr addrspace(1) @escaping_addr(ptr addrspace(1) %a, i64 %n) {
+define ptr addrspace(1) @escaping_addr(ptr addrspace(1) %a, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 
@@ -162,7 +163,7 @@ exit:
 ; CHECK: shufflevector <4 x i64>
 ; CHECK-NOT: x ptr addrspace(1)>
 ; CHECK: ret i64
-define i64 @reverse_sum(ptr addrspace(1) %a, i64 %n) {
+define i64 @reverse_sum(ptr addrspace(1) %a, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 
@@ -202,7 +203,7 @@ exit:
 ; RTCHK: ret void
 declare void @cj_safepoint()
 
-define void @outer_copy(ptr addrspace(1) %dst, ptr addrspace(1) %src, i64 %n, i64 %m) {
+define void @outer_copy(ptr addrspace(1) %dst, ptr addrspace(1) %src, i64 %n, i64 %m) gc "cangjie" {
 entry:
   br label %outer
 
@@ -240,7 +241,7 @@ exit:
 ; MASK-NOT: x ptr addrspace(1)>
 ; MASK-NOT: masked.scatter
 ; MASK: ret void
-define void @masked_store(ptr addrspace(1) noalias %b, ptr addrspace(1) noalias %a, i64 %n) {
+define void @masked_store(ptr addrspace(1) noalias %b, ptr addrspace(1) noalias %a, i64 %n) gc "cangjie" {
 entry:
   br label %loop
 

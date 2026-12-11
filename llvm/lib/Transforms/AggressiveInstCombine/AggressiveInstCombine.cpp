@@ -472,6 +472,71 @@ foldSqrt(Instruction &I, TargetTransformInfo &TTI, TargetLibraryInfo &TLI) {
   return false;
 }
 
+/// Fully unrolled bit-count loops sum individual bits extracted from one
+/// integer. Each bit must occur exactly once in the sum for ctpop to apply.
+static bool foldSumOfExtractedBits(Instruction &I, TargetTransformInfo &TTI) {
+  auto *Ty = dyn_cast<IntegerType>(I.getType());
+  if (!Ty || Ty->getBitWidth() > 64 ||
+      !match(&I, m_c_Add(m_And(m_Value(), m_One()), m_Value())))
+    return false;
+
+  // Let the outer add collect the whole reduction before folding a prefix.
+  if (I.hasOneUse() &&
+      match(*I.user_begin(), m_c_Add(m_Specific(&I), m_And(m_Value(), m_One()))))
+    return false;
+
+  SmallVector<Value *, 8> Pending(I.op_begin(), I.op_end());
+  Value *Source = nullptr;
+  APInt Mask(Ty->getBitWidth(), 0);
+  unsigned NumBits = 0;
+  while (!Pending.empty()) {
+    Value *Op = Pending.pop_back_val();
+    Value *LHS, *RHS;
+    if (match(Op, m_OneUse(m_Add(m_Value(LHS), m_Value(RHS))))) {
+      if (Pending.size() + NumBits + 2 > Ty->getBitWidth())
+        return false;
+      Pending.push_back(LHS);
+      Pending.push_back(RHS);
+      continue;
+    }
+
+    Value *X;
+    if (!match(Op, m_OneUse(m_And(m_Value(X), m_One()))))
+      return false;
+    const APInt *Shift;
+    unsigned Bit = 0;
+    if (match(X, m_LShr(m_Value(LHS), m_APInt(Shift)))) {
+      if (Shift->uge(Ty->getBitWidth()))
+        return false;
+      Bit = Shift->getZExtValue();
+      X = LHS;
+    }
+    if ((Source && Source != X) || Mask[Bit])
+      return false;
+    Source = X;
+    Mask.setBit(Bit);
+    ++NumBits;
+  }
+
+  // Short sums can be cheaper than masking and counting. Without hardware
+  // support an expansion can also lose to the shifts shared across lanes.
+  if (NumBits < 6)
+    return false;
+  unsigned CountWidth = std::max<uint64_t>(8, PowerOf2Ceil(Mask.getActiveBits()));
+  unsigned Width = std::min(Ty->getBitWidth(), CountWidth);
+  if (!isPowerOf2_32(Width) ||
+      TTI.getPopcntSupport(Width) != TargetTransformInfo::PSK_FastHardware)
+    return false;
+  IRBuilder<> Builder(&I);
+  Type *CountTy = Builder.getIntNTy(Width);
+  Value *Bits = Builder.CreateTruncOrBitCast(Source, CountTy);
+  Bits = Builder.CreateAnd(Bits,
+                           ConstantInt::get(CountTy, Mask.zextOrTrunc(Width)));
+  I.replaceAllUsesWith(Builder.CreateZExtOrBitCast(
+      Builder.CreateIntrinsic(Intrinsic::ctpop, {CountTy}, {Bits}), Ty));
+  return true;
+}
+
 /// This is the entry point for folds that could be implemented in regular
 /// InstCombine, but they are separated because they are not expected to
 /// occur frequently and/or have more than a constant-length pattern match.
@@ -493,6 +558,7 @@ static bool foldUnusualPatterns(Function &F, DominatorTree &DT,
       MadeChange |= foldAnyOrAllBitsSet(I);
       MadeChange |= foldGuardedFunnelShift(I, DT);
       MadeChange |= tryToRecognizePopCount(I);
+      MadeChange |= foldSumOfExtractedBits(I, TTI);
       MadeChange |= tryToFPToSat(I, TTI);
       MadeChange |= foldSqrt(I, TTI, TLI);
     }
