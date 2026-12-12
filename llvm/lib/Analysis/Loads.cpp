@@ -93,7 +93,10 @@ static bool isDereferenceableAndAlignedPointer(
       Type *Ty = V->getType();
       assert(Ty->isSized() && "must be sized");
       APInt Offset(DL.getTypeStoreSizeInBits(Ty), 0);
-      return isAligned(V, Offset, Alignment, DL);
+      // A size attribute may be weaker than the alignment and extent
+      // established together by a dominating assume below.
+      if (isAligned(V, Offset, Alignment, DL))
+        return true;
     }
 
   if (CtxI) {
@@ -111,7 +114,7 @@ static bool isDereferenceableAndAlignedPointer(
               if (RK.AttrKind == Attribute::Dereferenceable)
                 DerefRK = std::max(DerefRK, RK);
               if (AlignRK && DerefRK && AlignRK.ArgValue >= Alignment.value() &&
-                  DerefRK.ArgValue >= Size.getZExtValue())
+                  Size.ule(DerefRK.ArgValue))
                 return true; // We have found what we needed so we stop looking
               return false;  // Other assumes may have better information. so
                              // keep looking
@@ -139,9 +142,14 @@ static bool isDereferenceableAndAlignedPointer(
 
     // Offset and Size may have different bit widths if we have visited an
     // addrspacecast, so we can't do arithmetic directly on the APInt values.
-    return isDereferenceableAndAlignedPointer(
-        Base, Alignment, Offset + Size.sextOrTrunc(Offset.getBitWidth()), DL,
-        CtxI, DT, TLI, Visited, MaxDepth);
+    if (!Size.isIntN(Offset.getBitWidth()))
+      return false;
+    bool Overflow;
+    APInt End = Offset.uadd_ov(Size.zextOrTrunc(Offset.getBitWidth()), Overflow);
+    if (Overflow)
+      return false;
+    return isDereferenceableAndAlignedPointer(Base, Alignment, End, DL, CtxI,
+                                              DT, TLI, Visited, MaxDepth);
   }
 
   // For gc.relocate, look through relocations
