@@ -15,6 +15,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Optional.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -817,15 +818,43 @@ void StructLiveAnalysis::moveInitializerAfterLifetime(Value *V, Instruction *I,
   }
 }
 
-// For an alloca that contains a gcptr and is used by phi/select or referenced
-// from another stack object, we need to insert an initializer in entry and
-// lifetime.start.
+// A branch-local initializer (e.g. for a PHI input) can be hoisted only
+// if it precedes every access and cannot run twice in the same lifetime.
+static StoreInst *findScalarInitializer(AllocaInst *Slot, CallInst *Start,
+                                        DominatorTree &DT) {
+  for (User *U : Slot->users()) {
+    auto *SI = dyn_cast<StoreInst>(U);
+    if (!SI || !SI->isSimple() ||
+        !isa<ConstantPointerNull>(SI->getValueOperand()) ||
+        SI->getValueOperand()->getType() != Slot->getAllocatedType() ||
+        !DT.dominates(Start, SI))
+      continue;
+    for (Use &Access : Slot->uses()) {
+      User *Other = Access.getUser();
+      if (Other == SI || Other == Start || DT.dominates(SI, Access))
+        continue;
+      if (isa<BitCastInst>(Other) && onlyUsedByLifetimeMarkers(Other))
+        continue;
+      return nullptr;
+    }
+    if (SI->getParent() != Start->getParent()) {
+      SmallPtrSet<BasicBlock *, 1> Restart{Start->getParent()};
+      if (isPotentiallyReachable(SI->getNextNode(), SI, &Restart))
+        return nullptr;
+    }
+    return SI;
+  }
+  return nullptr;
+}
+
+// Field liveness merges paths even when the store and load are guarded by
+// the same condition. A scalar GC slot can therefore be scanned before its
+// first store, both at entry and on each new lifetime.
 void StructLiveAnalysis::insertMemsetForStackStructs() {
   SetVector<Value *> AllocaStructs;
   SetVector<Value *> AllocaGCPtrs;
   MapVector<Value *, SmallVector<CallInst *, 2>> LifetimeStarts;
   MapVector<Value *, SmallVector<CallInst *, 2>> Memsets;
-  MapVector<Value *, SmallVector<StoreInst *, 2>> StoreNulls;
   for (auto &I : instructions(F)) {
     if (CallInst *CI = dyn_cast<CallInst>(&I)) {
       if (CI->getIntrinsicID() == Intrinsic::lifetime_start) {
@@ -847,13 +876,11 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
       continue;
     }
 
-    if (StoreInst *SI = dyn_cast<StoreInst>(&I)) {
-      Constant *C = dyn_cast<Constant>(SI->getValueOperand());
-      if (C && C->isNullValue() && isGCPointerType(C->getType())) {
-        Value *Base = SI->getPointerOperand()->stripPointerCasts();
-        if (isa<AllocaInst>(Base))
-          StoreNulls[Base].push_back(SI);
-      }
+    if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+      if (isGCPointerType(AI->getAllocatedType()) && !AI->isArrayAllocation())
+        AllocaGCPtrs.insert(AI);
+      else if (AllocaData.LargeStructs.contains(AI))
+        AllocaStructs.insert(AI);
       continue;
     }
 
@@ -876,8 +903,6 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
         }
       }
     }
-    if (isa<AllocaInst>(&I) && AllocaData.LargeStructs.contains(&I))
-      AllocaStructs.insert(&I);
   }
 
   for (Value *V : StackPointeeObjects) {
@@ -932,34 +957,19 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
     }
     if (AllocaGCPtrs.contains(V)) {
       for (CallInst *Lifetime : P.second) {
-        StoreInst *SI = nullptr;
-        for (StoreInst *Candidate : StoreNulls[V]) {
-          if (ConsumedInitializers.contains(Candidate))
-            continue;
-          if (Candidate->getParent() == Lifetime->getParent() &&
-              Candidate->comesBefore(Lifetime))
-            continue;
-          SI = Candidate;
-          if (Candidate->getParent() == Lifetime->getParent())
-            break;
-        }
-        // Do nothing if the lifetime region is already initialized.
-        if (SI && SI->getParent() == Lifetime->getParent()) {
-          ConsumedInitializers.insert(SI);
+        // A later null store may clear a live value or follow a safepoint.
+        auto Write = getGCWrite(*Lifetime->getNextNonDebugInstruction(), DL,
+                                /*RequireZero=*/true);
+        if (Write && Write->AI == V && Write->covers(0, DL.getPointerSize(1)))
           continue;
-        }
-        if (SI && SI->getParent()->isEntryBlock()) {
+        auto *AI = cast<AllocaInst>(V);
+        StoreInst *Init = P.second.size() == 1
+                              ? findScalarInitializer(AI, Lifetime, DT)
+                              : nullptr;
+        if (Init)
+          moveInitializerAfterLifetime(V, Init, Lifetime);
+        else
           insertInitializerAfterLifetime(V, Lifetime);
-          continue;
-        }
-        if (SI) {
-          // Move the existing store null into this lifetime region.
-          moveInitializerAfterLifetime(V, SI, Lifetime);
-          ConsumedInitializers.insert(SI);
-        } else {
-          // Create a store null for alloca gcptr.
-          insertInitializerAfterLifetime(V, Lifetime);
-        }
       }
     }
   }
@@ -967,12 +977,14 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
   // Filter out the alloca that has been initialized in the entry.  An
   // initialization only counts if it precedes every safepoint in the entry
   // block: a store that appears after a call cannot keep the GC from
-  // scanning uninitialized memory at that call.  Stop the scan at the first
-  // call that is not a lifetime marker or a memory-init intrinsic.
+  // scanning uninitialized memory at that call. Stack checks have no roots.
   DenseMap<Value *, SmallDenseSet<uint64_t, 8>> Covered;
   const unsigned PtrSize = DL.getPointerSize(1);
   for (auto &I : F.getEntryBlock()) {
     if (auto *CB = dyn_cast<CallBase>(&I)) {
+      Function *Callee = CB->getCalledFunction();
+      if (isa<DbgInfoIntrinsic>(CB) || (Callee && Callee->isCangjieStackCheck()))
+        continue;
       auto *II = dyn_cast<IntrinsicInst>(CB);
       bool IsInitOrMarker =
           II && (isa<MemIntrinsic>(II) ||
@@ -981,6 +993,10 @@ void StructLiveAnalysis::insertMemsetForStackStructs() {
       if (!IsInitOrMarker)
         break;
     }
+    // A direct scalar assignment also fully initializes the slot.
+    if (auto *SI = dyn_cast<StoreInst>(&I))
+      if (isGCPointerType(SI->getValueOperand()->getType()))
+        AllocaGCPtrs.remove(SI->getPointerOperand());
     auto Write = getGCWrite(I, DL, /*RequireZero=*/true);
     if (!Write)
       continue;
@@ -2379,8 +2395,7 @@ void LivenessData::computeGCFieldLiveness(
 
   StructLA.computeStackPointeeStates();
 
-  // In the case of phi struct or a stack field publishing another stack
-  // object, we need to ensure the pointee is zero-initialized.
+  // Initialize stack roots before computing the definitions that kill liveness.
   StructLA.insertMemsetForStackStructs();
 
   StructLA.computeLiveness();

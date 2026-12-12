@@ -19,7 +19,8 @@
 %"ObjLayout.std.random:Random" = type { i8 addrspace(1)*, i64, %"enum.std.core:Option<Float64>" }
 
 ; Gaussian second memcpy: %this.debug spill, a call, then reload as dest root
-; of a p1<-p0 no-ref memcpy.  Pipeline mem2reg lifts the slot to SSA %this.
+; of a p1<-p0 no-ref memcpy. At O0 the pipeline keeps the slot and registers
+; it in struct-live across the call.
 define void @allow_this_debug_across_call(i8 addrspace(1)* %this) gc "cangjie" {
 entry:
   %this.debug = alloca i8 addrspace(1)*, align 8

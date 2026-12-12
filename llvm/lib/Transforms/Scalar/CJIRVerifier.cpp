@@ -22,6 +22,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
@@ -1114,12 +1115,9 @@ public:
       if (auto *Copy = dyn_cast<MemTransferInst>(&Call))
         if (isConstantDataToPrimitiveArrayTransfer(*Copy))
           break;
-      if (isNoReferenceMemTransfer(Dst, Src, SizeArg)) {
-        // Both sides are complete typed regions selected from AS0
-        // declarations: no heap carrier, no selected base and no cast
-        // between the declaration and its field selection.  The multi-index
-        // GEP is then a proven subobject, not an interior heap view.
-        if (isAS0DeclaredRootNoReferenceTransfer(Dst, Src, SizeArg))
+      bool KnownRoots = false;
+      if (isNoReferenceMemTransfer(Dst, Src, SizeArg, KnownRoots)) {
+        if (KnownRoots)
           break;
         // MULTI-index GEP / select-or-phi base can still recover a Plain
         // region and used to leave with rc=0 and empty stderr.  Fold that
@@ -2086,7 +2084,13 @@ private:
           !View->getName().startswith("ArrayLayout."))
         continue;
       Value *Base = getObjectBeforeHeader(Ptr);
-      Type *Known = getCJPointeeType(Base ? Base : Ptr);
+      Value *Root = Base ? Base : Ptr;
+      Type *Known = getCJPointeeType(Root);
+      if (isa<LoadInst>(Root)) {
+        StructType *Layout = nullptr;
+        if (getKnownHeapAllocation(Root, Layout))
+          Known = Layout;
+      }
       if (auto *ST = dyn_cast_or_null<StructType>(Known))
         if (!hasIdenticalStructLayout(ST, View))
           return true;
@@ -2434,79 +2438,96 @@ private:
     }
   }
 
-  bool isCanonicalHeapBaseArgument(Value *Base) {
-    SmallPtrSet<Value *, 8> Visited;
-    return isCanonicalHeapBaseArgumentImpl(Base, Visited);
-  }
-
-  bool isCanonicalHeapBaseArgumentImpl(Value *Base,
-                                       SmallPtrSetImpl<Value *> &Visited) {
-    if (!Base || !Visited.insert(Base).second)
+  // Follow the last definition on each path to a private scalar spill. A
+  // lifetime boundary or entry without a store leaves the reload unproven.
+  // Null contributes no layout, so at least one real root must reach the load.
+  bool getReachingSpillStores(LoadInst &Load,
+                              SmallVectorImpl<Instruction *> &Stores) {
+    auto *AI = dyn_cast<AllocaInst>(Load.getPointerOperand());
+    if (!AI || Load.getPointerAddressSpace() != 0 || !AI->isStaticAlloca() ||
+        AI->isArrayAllocation() ||
+        AI->getAllocatedType() != Type::getInt8PtrTy(C, 1) ||
+        !isAllocaPromotable(AI))
       return false;
 
+    SmallVector<Instruction *, 8> Worklist{&Load};
+    SmallPtrSet<BasicBlock *, 8> Visited;
+    while (!Worklist.empty()) {
+      Instruction *End = Worklist.pop_back_val();
+      BasicBlock *BB = End->getParent();
+      StoreInst *Def = nullptr;
+      for (Instruction *I = End->getPrevNode(); I; I = I->getPrevNode()) {
+        if (auto *SI = dyn_cast<StoreInst>(I)) {
+          if (SI->getPointerOperand() == AI) {
+            Def = SI;
+            break;
+          }
+        } else if (I->isLifetimeStartOrEnd() &&
+                   I->getOperand(1)->stripPointerCasts() == AI) {
+          return false;
+        }
+      }
+      if (Def) {
+        if (!isa<ConstantPointerNull>(Def->getValueOperand()))
+          Stores.push_back(Def);
+        continue;
+      }
+      if (pred_empty(BB))
+        return false;
+      // Revisit the load block from its end on a backedge: stores after
+      // the load can supply the next iteration.
+      for (BasicBlock *Pred : predecessors(BB))
+        if (Visited.insert(Pred).second)
+          Worklist.push_back(Pred->getTerminator());
+    }
+    if (Stores.empty())
+      return false;
+
+    // CJRewriteStatepoint records live scalar slots in struct-live. Without
+    // that guarantee, retain the standalone dominance and freshness checks.
+    if (CJPipeline && Load.getFunction()->hasCangjieGC())
+      return true;
+    DominatorTree DT(*Load.getFunction());
+    for (Instruction *Store : Stores)
+      if (!DT.dominates(Store, &Load))
+        return false;
+    if (hasSafepointCapableCallBeforeLoad(Stores, Load, DT)) {
+      LastHeapRootRejectWasSafepointStale = true;
+      return false;
+    }
+    return true;
+  }
+
+  // Follow chains of debug spills without treating a cycle as a root.
+  bool getSpillRoots(LoadInst *Load, SmallSetVector<Value *, 4> &Roots) {
+    SmallSetVector<LoadInst *, 4> Loads;
+    Loads.insert(Load);
+    for (unsigned I = 0; I != Loads.size(); ++I) {
+      SmallVector<Instruction *, 4> Stores;
+      if (!getReachingSpillStores(*Loads[I], Stores))
+        return false;
+      for (Instruction *Store : Stores) {
+        Value *Stored = cast<StoreInst>(Store)->getValueOperand();
+        if (auto *LI = dyn_cast<LoadInst>(Stored))
+          Loads.insert(LI);
+        else
+          Roots.insert(Stored);
+      }
+    }
+    return !Roots.empty();
+  }
+
+  bool isCanonicalHeapBaseArgument(Value *Base) {
+    if (auto *LI = dyn_cast<LoadInst>(Base)) {
+      SmallSetVector<Value *, 4> Roots;
+      if (!getSpillRoots(LI, Roots))
+        return false;
+      return llvm::all_of(Roots, [&](Value *Root) {
+        return isCanonicalHeapBaseArgument(Root);
+      });
+    }
     if (isBarrieredHeapRefResult(Base))
       return true;
-
-    if (auto *LI = dyn_cast<LoadInst>(Base)) {
-      // Require a private AS0 spill slot whose stores all dominate the reload
-      // and supply canonical AS1 roots. Bare loads from heap slots stay rejected.
-      if (LI->isVolatile() || LI->getPointerAddressSpace() != 0)
-        return false;
-      Value *Ptr = LI->getPointerOperand()->stripPointerCasts();
-      auto *AI = dyn_cast<AllocaInst>(Ptr);
-      if (!AI || !AI->isStaticAlloca() ||
-          AI->getAllocatedType() != Type::getInt8PtrTy(C, 1))
-        return false;
-      SmallVector<StoreInst *, 4> Stores;
-      for (User *U : AI->users()) {
-        if (isa<LoadInst>(U) || isa<DbgInfoIntrinsic>(U))
-          continue;
-        if (auto *SI = dyn_cast<StoreInst>(U)) {
-          if (SI->isVolatile() ||
-              SI->getPointerOperand()->stripPointerCasts() != AI)
-            return false;
-          if (!isCanonicalHeapBaseArgumentImpl(SI->getValueOperand(), Visited))
-            return false;
-          Stores.push_back(SI);
-          continue;
-        }
-        if (auto *II = dyn_cast<IntrinsicInst>(U)) {
-          switch (II->getIntrinsicID()) {
-          case Intrinsic::lifetime_start:
-          case Intrinsic::lifetime_end:
-          case Intrinsic::dbg_declare:
-          case Intrinsic::dbg_value:
-          case Intrinsic::dbg_addr:
-            continue;
-          default:
-            return false;
-          }
-        }
-        return false;
-      }
-      if (Stores.empty())
-        return false;
-
-      DominatorTree DT(*LI->getFunction());
-      for (StoreInst *SI : Stores)
-        if (!DT.dominates(SI, LI))
-          return false;
-
-      // At O0 the Cangjie pipeline keeps promotable slots for dbg.declare.
-      // CJRewriteStatepoint records live scalar reference slots in struct-live
-      // so the GC can update them across calls. Standalone verification has
-      // no such guarantee.
-      if (CJPipeline && !AI->isArrayAllocation() && isAllocaPromotable(AI))
-        return true;
-
-      SmallVector<Instruction *, 4> FreshnessAnchors;
-      llvm::append_range(FreshnessAnchors, Stores);
-      if (hasSafepointCapableCallBeforeLoad(FreshnessAnchors, *LI, DT)) {
-        LastHeapRootRejectWasSafepointStale = true;
-        return false;
-      }
-      return true;
-    }
 
     auto *BaseArg = dyn_cast<Argument>(Base);
     if (!BaseArg || BaseArg->getType() != Type::getInt8PtrTy(C, 1))
@@ -2532,6 +2553,14 @@ private:
   IntrinsicInst *getKnownHeapAllocation(Value *Base,
                                         StructType *&LayoutTy) {
     LayoutTy = nullptr;
+    // Preserve allocation identity, including the TypeInfo and size operands.
+    // A reload of different allocations cannot borrow one of their layouts.
+    if (auto *LI = dyn_cast<LoadInst>(Base)) {
+      SmallSetVector<Value *, 4> Roots;
+      if (!getSpillRoots(LI, Roots) || Roots.size() != 1)
+        return nullptr;
+      Base = Roots.front();
+    }
     auto *Allocation = dyn_cast<IntrinsicInst>(Base);
     if (!Allocation)
       return nullptr;
@@ -3019,20 +3048,8 @@ private:
            isa<GlobalVariable>(Current);
   }
 
-  // Both copy ends independently recover the same-size complete typed region
-  // (constant in-bounds selections, exact size) rooted at an AS0 declaration,
-  // and neither region holds a GC pointer.
-  bool isAS0DeclaredRootNoReferenceTransfer(Value *Dst, Value *Src,
-                                            Value *SizeValue) {
-    if (!isAS0DeclaredRootRegion(Dst) || !isAS0DeclaredRootRegion(Src))
-      return false;
-    Type *DstRegionTy = recoverCompleteTypedRegionType(Dst, SizeValue);
-    Type *SrcRegionTy = recoverCompleteTypedRegionType(Src, SizeValue);
-    return DstRegionTy && SrcRegionTy && !containsGCPtrType(DstRegionTy) &&
-           !containsGCPtrType(SrcRegionTy);
-  }
-
-  bool isNoReferenceMemTransfer(Value *Dst, Value *Src, Value *SizeValue) {
+  bool isNoReferenceMemTransfer(Value *Dst, Value *Src, Value *SizeValue,
+                                bool &KnownRoots) {
     // Recover the exact copied region on both sides before consulting the
     // provenance fallbacks below.  A complete region whose own layout has no
     // managed-reference slots is safe to move regardless of whether its
@@ -3041,8 +3058,17 @@ private:
     Type *DstRegionTy = recoverCompleteTypedRegionType(Dst, SizeValue);
     Type *SrcRegionTy = recoverCompleteTypedRegionType(Src, SizeValue);
     if (DstRegionTy && SrcRegionTy && !containsGCPtrType(DstRegionTy) &&
-        !containsGCPtrType(SrcRegionTy))
+        !containsGCPtrType(SrcRegionTy)) {
+      // For an AS1 reload, typed recovery has proved the slot and every
+      // reaching root. A field GEP on that slot needs no unknown-root report.
+      auto IsDeclarationOrSpill = [&](Value *Ptr) {
+        return isAS0DeclaredRootRegion(Ptr) ||
+               (CJPipeline && isGCPointerType(Ptr->getType()) &&
+                isa<LoadInst>(getUnderlyingObject(Ptr)));
+      };
+      KnownRoots = IsDeclarationOrSpill(Dst) && IsDeclarationOrSpill(Src);
       return true;
+    }
 
     // std.core write lowers a proven primitive ArrayLayout byte span into an
     // AS0 native i8* argument with a dynamic size.  Permit only that repeated
