@@ -1819,6 +1819,26 @@ static void analyzeSlotDomainLeaders(Function &F,
         CallInst *RootLeader =
             Root != Domains.LeaderOf.end() ? Root->second : Leader;
         Domains.LeaderOf[CI] = RootLeader;
+
+        // Reuse the preheader hit directly for strong array reads. This
+        // avoids carrying the leader's merged domain flag around an
+        // unrolled loop. On a miss CJ_MCC_ReadRefField classifies the actual
+        // slot, including other heap reservations. Weak reads and stores
+        // still need the exact domain. Keep the frozen base common to the
+        // test and both inbounds GEPs, even for an undef input.
+        Value *Hit = Domains.InteriorHits.lookup(RootLeader);
+        auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
+        if (Hit && ID == Intrinsic::cj_gcread_ref && GEP &&
+            GEP->isInBounds() && GEP->getPointerOperand() == Key &&
+            DT->dominates(cast<Instruction>(Hit), GEP)) {
+          auto *First = cast<GetElementPtrInst>(
+              RootLeader->getArgOperand(GCReadRef::FieldPtr));
+          auto *Base = dyn_cast<FreezeInst>(First->getPointerOperand());
+          if (Base && Base->getOperand(0) == Key) {
+            GEP->setOperand(0, Base);
+            Domains.LoopDomains[CI] = Hit;
+          }
+        }
       }
     }
     if (HeapSlots.count(CI) || Checked)
