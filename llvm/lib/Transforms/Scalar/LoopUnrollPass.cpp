@@ -942,6 +942,28 @@ static Optional<unsigned> shouldFullUnroll(
   return None;
 }
 
+// Duplicating a triangular nest gives each copy of the inner loop a
+// different latch expression and splits the history of its store branch.
+// For long outer loops these costs outweigh saving an outer backedge.
+static bool hasVaryingStoreLoop(Loop *Outer, ScalarEvolution &SE,
+                                DominatorTree &DT) {
+  for (Loop *Inner : Outer->getSubLoops()) {
+    BasicBlock *Latch = Inner->getLoopLatch();
+    if (!Inner->isInnermost() || !Latch || Inner->getExitingBlock() != Latch)
+      continue;
+    const SCEV *Count = SE.getBackedgeTakenCount(Inner);
+    if (isa<SCEVCouldNotCompute>(Count) || SE.isLoopInvariant(Count, Outer))
+      continue;
+    for (BasicBlock *BB : Inner->blocks()) {
+      if (DT.dominates(BB, Latch))
+        continue;
+      if (llvm::any_of(*BB, [](Instruction &I) { return isa<StoreInst>(I); }))
+        return true;
+    }
+  }
+  return false;
+}
+
 static Optional<unsigned>
 shouldPartialUnroll(const unsigned LoopSize, const unsigned TripCount,
                     const UnrollCostEstimator UCE,
@@ -1101,6 +1123,13 @@ bool llvm::computeUnrollCount(
   // if user explicitly asked  for unrolling
   if (TripCount)
     UP.Partial |= ExplicitUnroll;
+
+  if (CJPipeline && UP.Partial && TripCount > 128 && !ExplicitUnroll &&
+      !UnrollAllowPartial.getNumOccurrences() &&
+      !UnrollPartialThreshold.getNumOccurrences() &&
+      L->getHeader()->getParent()->hasCangjieGC() &&
+      hasVaryingStoreLoop(L, SE, DT))
+    UP.Partial = false;
 
   // 6th priority is partial unrolling.
   // Try partial unroll only when TripCount could be statically calculated.
