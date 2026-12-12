@@ -5801,12 +5801,14 @@ SDValue TargetLowering::BuildSDIV(SDNode *N, SelectionDAG &DAG,
     return BuildExactSDIV(*this, N, dl, DAG, Created);
 
   SmallVector<SDValue, 16> MagicFactors, Factors, Shifts, ShiftMasks;
+  bool AllPositiveNonUnit = true;
 
   auto BuildSDIVPattern = [&](ConstantSDNode *C) {
     if (C->isZero())
       return false;
 
     const APInt &Divisor = C->getAPIntValue();
+    AllPositiveNonUnit &= Divisor.getBitWidth() == EltBits && Divisor.sgt(1);
     SignedDivisionByConstantInfo magics = SignedDivisionByConstantInfo::get(Divisor);
     int NumeratorFactor = 0;
     int ShiftMask = -1;
@@ -5862,6 +5864,13 @@ SDValue TargetLowering::BuildSDIV(SDNode *N, SelectionDAG &DAG,
     ShiftMask = ShiftMasks[0];
   }
 
+  // Test the original use count before constructing the multiply.
+  bool ShareSign =
+      AllPositiveNonUnit && SVT == MVT::i8 && VT.isVector() &&
+      !N0.hasOneUse() && !isOperationLegal(ISD::SRL, VT) &&
+      isOperationLegalOrCustom(ISD::SRA, VT, IsAfterLegalization) &&
+      isOperationLegalOrCustom(ISD::SUB, VT, IsAfterLegalization);
+
   // Multiply the numerator (operand 0) by the magic value.
   // FIXME: We should support doing a MUL in a wider type.
   auto GetMULHS = [&](SDValue X, SDValue Y) {
@@ -5904,6 +5913,15 @@ SDValue TargetLowering::BuildSDIV(SDNode *N, SelectionDAG &DAG,
 
   // Extract the sign bit, mask it and add it to the quotient.
   SDValue SignShift = DAG.getConstant(EltBits - 1, dl, ShVT);
+  // For d > 1 the effective magic multiplier (including the optional
+  // numerator add) is positive. Rounding down therefore preserves the
+  // numerator's sign even when the final quotient truncates to zero.
+  // Independent divides can share this mask, e.g. one PCMPGTB on SSE2.
+  if (ShareSign) {
+    SDValue Sign = DAG.getNode(ISD::SRA, dl, VT, N0, SignShift);
+    Created.push_back(Sign.getNode());
+    return DAG.getNode(ISD::SUB, dl, VT, Q, Sign);
+  }
   SDValue T = DAG.getNode(ISD::SRL, dl, VT, Q, SignShift);
   Created.push_back(T.getNode());
   T = DAG.getNode(ISD::AND, dl, VT, T, ShiftMask);
