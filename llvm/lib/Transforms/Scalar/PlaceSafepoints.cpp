@@ -59,6 +59,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -124,6 +125,7 @@ struct PlaceBackedgeSafepointsImpl : public FunctionPass {
   /// The output of the pass - gives a list of each backedge (described by
   /// pointing at the branch) which need a poll inserted.
   std::vector<Instruction *> PollLocations;
+  SmallVector<PHINode *, 4> ReferenceScans;
 
   /// True unless we're running spp-no-calls in which case we need to disable
   /// the call-dependent placement opts.
@@ -584,6 +586,93 @@ static void scanInlinedCode(Instruction *Start, Instruction *End,
   }
 }
 
+static constexpr unsigned ScanChunkBits = 10;
+
+// A poll in a small reference scan forces the array base to be relocated
+// and the barrier masks to be fetched on every iteration. Keep the scan
+// between polls small enough for the counted-loop budget.
+static PHINode *getReferenceScanIndex(Loop *L) {
+  BasicBlock *Pre = L->getLoopPreheader();
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Pre || !Latch || !isa<BranchInst>(Pre->getTerminator()) ||
+      !L->isInnermost() || L->getNumBlocks() < 2 || L->getNumBlocks() > 6)
+    return nullptr;
+  PHINode *IV = L->getCanonicalInductionVariable();
+  ICmpInst *Cmp = L->getLatchCmpInst();
+  if (!IV || !IV->getType()->isIntegerTy(64) ||
+      !hasSingleElement(L->getHeader()->phis()) || !Cmp ||
+      !Cmp->isEquality() || !Cmp->hasOneUse() ||
+      Cmp->getParent() != Latch ||
+      Cmp->getOperand(0) != IV->getIncomingValueForBlock(Latch) ||
+      !L->isLoopInvariant(Cmp->getOperand(1)))
+    return nullptr;
+  auto *Br = cast<BranchInst>(Latch->getTerminator());
+  unsigned Backedge = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0;
+  if (Br->getSuccessor(Backedge) != L->getHeader() || !L->isLoopExiting(Latch))
+    return nullptr;
+
+  bool Found = false;
+  unsigned Size = 0;
+  for (BasicBlock *BB : L->blocks()) {
+    if (BB->isEHPad() || !isa<BranchInst>(BB->getTerminator()))
+      return nullptr;
+    for (Instruction &I : *BB) {
+      if (++Size > 32 || I.mayWriteToMemory())
+        return nullptr;
+      if (!isa<CallBase>(I) || isa<DbgInfoIntrinsic>(I))
+        continue;
+      auto *Read = dyn_cast<IntrinsicInst>(&I);
+      if (Found || !Read || Read->getIntrinsicID() != Intrinsic::cj_gcread_ref ||
+          BB != L->getHeader())
+        return nullptr;
+      auto *Slot = dyn_cast<GetElementPtrInst>(
+          Read->getArgOperand(cangjie::GCReadRef::FieldPtr));
+      if (!Slot || !Slot->isInBounds() ||
+          !L->isLoopInvariant(Slot->getPointerOperand()) ||
+          Slot->getOperand(Slot->getNumOperands() - 1) != IV)
+        return nullptr;
+      Found = true;
+    }
+  }
+  return Found ? IV : nullptr;
+}
+
+static void stripMineReferenceScan(PHINode *IV) {
+  BasicBlock *Header = IV->getParent();
+  unsigned Entry = isa<ConstantInt>(IV->getIncomingValue(0)) ? 0 : 1;
+  BasicBlock *Pre = IV->getIncomingBlock(Entry);
+  BasicBlock *Latch = IV->getIncomingBlock(1 - Entry);
+  Value *Next = IV->getIncomingValue(1 - Entry);
+  auto *Br = cast<BranchInst>(Latch->getTerminator());
+  auto *Cmp = cast<ICmpInst>(Br->getCondition());
+
+  IRBuilder<> B(Pre->getTerminator());
+  Value *Limit = B.CreateFreeze(Cmp->getOperand(1), "scan.limit");
+  Cmp->setOperand(1, Limit);
+  BasicBlock *Chunk = Pre->splitBasicBlock(Pre->getTerminator(), "scan.chunk");
+  BasicBlock *Poll = Latch->splitBasicBlock(Br, "scan.poll");
+  Cmp->moveBefore(Br);
+  Br->replaceSuccessorWith(Header, Chunk);
+  B.SetInsertPoint(Chunk->getTerminator());
+  PHINode *Start = B.CreatePHI(IV->getType(), 2, "scan.start");
+  Start->addIncoming(B.getInt64(0), Pre);
+  Start->addIncoming(Next, Poll);
+  IV->setIncomingValue(Entry, Start);
+  IV->setIncomingBlock(1 - Entry, Latch);
+
+  // Zero is a full wrap for an equality latch. Compare inclusive last
+  // indices so even that case polls every 1024 iterations. Each new chunk
+  // starts at a multiple of 1024, including the first.
+  Value *Last = B.CreateSub(Limit, B.getInt64(1));
+  Value *ChunkLast = B.CreateOr(Start, B.getInt64((1u << ScanChunkBits) - 1));
+  Value *End = B.CreateBinaryIntrinsic(Intrinsic::umin, Last, ChunkLast);
+  Value *Stop = B.CreateAdd(End, B.getInt64(1), "scan.stop");
+  Instruction *Jump = Latch->getTerminator();
+  B.SetInsertPoint(Jump);
+  B.CreateCondBr(B.CreateICmpEQ(Next, Stop), Poll, Header);
+  Jump->eraseFromParent();
+}
+
 bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
   // Loop through all loop latches (branches controlling backedges).  We need
   // to place a safepoint on every backedge (potentially).
@@ -636,10 +725,10 @@ bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
       }
     }
 
-    // TODO: We can create an inner loop which runs a finite number of
-    // iterations with an outer loop which contains a safepoint.  This would
-    // not help runtime performance that much, but it might help our ability to
-    // optimize the inner loop.
+    if (CJPipeline && !SplitBackedge && !AllBackedges && !InvokeGC &&
+        TripWidth >= ScanChunkBits && isCangjieFunc(Header->getParent()))
+      if (PHINode *Index = getReferenceScanIndex(L))
+        ReferenceScans.push_back(Index);
 
     // Safepoint insertion would involve creating a new basic block (as the
     // target of the current backedge) which does the safepoint (of all live
@@ -838,6 +927,11 @@ static bool placeSafepoint(Function &F, const TargetLibraryInfo &TLI,
         CanAssumeCallSafepoints, TripWidth ? TripWidth : CountedLoopTripWidth);
     FPM.add(PBS);
     FPM.run(F);
+
+    // Finish all loop and dominance queries before changing the CFG. The
+    // original latch terminator remains the polling location.
+    for (PHINode *Index : PBS->ReferenceScans)
+      stripMineReferenceScan(Index);
 
     // We preserve dominance information when inserting the poll, otherwise
     // we'd have to recalculate this on every insert

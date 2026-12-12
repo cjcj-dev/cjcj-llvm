@@ -38,7 +38,9 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
@@ -1816,6 +1818,57 @@ static Value *getLoopInteriorHit(Loop &L, BasicBlock *Pre, Value *Key,
   return Hit;
 }
 
+static bool isSmallReferenceScan(Loop &L, CallInst *Read) {
+  if (!L.isInnermost() || L.getNumBlocks() < 2 || L.getNumBlocks() > 6 ||
+      !L.isSafeToClone())
+    return false;
+  unsigned Size = 0;
+  for (BasicBlock *BB : L.blocks()) {
+    if (BB->isEHPad() || BB->hasAddressTaken() ||
+        !isa<BranchInst>(BB->getTerminator()))
+      return false;
+    for (Instruction &I : *BB)
+      if (++Size > 32 || I.mayWriteToMemory() ||
+          (&I != Read && isa<CallBase>(I) && !isa<DbgInfoIntrinsic>(I)))
+        return false;
+  }
+  return true;
+}
+
+// The frozen payload lies strictly inside a reservation on the hot edge.
+// All inbounds slots in this chunk therefore use the heap barrier. On a
+// miss leave the cloned read for doLowering: CJ_MCC_ReadRefField checks the
+// actual slot, including secondary reservations and non-heap storage.
+static void versionReferenceScan(Loop &L, Value *Hit) {
+  BasicBlock *Pre = L.getLoopPreheader();
+  Function *F = Pre->getParent();
+  BasicBlock *Fast = Pre->splitBasicBlock(Pre->getTerminator(), "scan.heap");
+  ValueToValueMapTy Map;
+  SmallVector<BasicBlock *, 8> Copies;
+  auto Clone = [&](BasicBlock *BB) {
+    BasicBlock *Copy = CloneBasicBlock(BB, Map, ".fallback", F);
+    Map[BB] = Copy;
+    Copies.push_back(Copy);
+  };
+  Clone(Fast);
+  for (BasicBlock *BB : L.blocks())
+    Clone(BB);
+  remapInstructionsInBlocks(Copies, Map);
+
+  SmallVector<Loop::Edge, 4> Edges;
+  L.getExitEdges(Edges);
+  for (const auto &Edge : Edges)
+    for (PHINode &PN : Edge.second->phis()) {
+      Value *V = PN.getIncomingValueForBlock(Edge.first);
+      Value *Copy = Map.lookup(V);
+      PN.addIncoming(Copy ? Copy : V, cast<BasicBlock>(Map.lookup(Edge.first)));
+    }
+  Pre->getTerminator()->eraseFromParent();
+  IRBuilder<> B(Pre);
+  B.CreateCondBr(Hit, Fast, Copies.front(),
+                 MDBuilder(F->getContext()).createBranchWeights(2000, 1));
+}
+
 // Pair each reference access with the nearest dominating access to the same
 // object. A statically proven leader proves its follower (no CFG change); an
 // unproven leader lends its run-time decision. The leader dominates in the
@@ -1836,6 +1889,7 @@ static void analyzeSlotDomainLeaders(Function &F,
   };
   MapVector<BasicBlock *, LoopProbeGroup> LoopProbes;
   SmallVector<CallInst *, 8> ReadProbes;
+  SmallVector<std::pair<Loop *, CallInst *>, 4> Scans;
   const DataLayout &DL = F.getParent()->getDataLayout();
   for (CallInst *CI : Barriers) {
     if (!CI->getParent())
@@ -1954,6 +2008,9 @@ static void analyzeSlotDomainLeaders(Function &F,
         (Key != Slot && !getKnownSlotExtent(Key, DL))) {
       if (Read) {
         if (Value *Hit = getLoopInteriorHit(*L, Pre, Key, Slot)) {
+          if (ID == Intrinsic::cj_gcread_ref && L->isLoopInvariant(Hit) &&
+              L->getHeader() == CI->getParent() && isSmallReferenceScan(*L, CI))
+            Scans.emplace_back(L, CI);
           Domains.InteriorHits[CI] = Hit;
           continue;
         }
@@ -2018,6 +2075,16 @@ static void analyzeSlotDomainLeaders(Function &F,
       ShareRange(Group.first->getTerminator(), Group.second.Probes,
                  "cj.loop.size");
     }
+  }
+
+  // Make all live-outs explicit while the dominator tree is current. After
+  // cloning, the original read is heap-only and publishes no shared domain
+  // decision to any follower outside the scan.
+  for (auto &Scan : Scans)
+    formLCSSA(*Scan.first, *DT, &*LI, nullptr);
+  for (auto &Scan : Scans) {
+    versionReferenceScan(*Scan.first, Domains.InteriorHits.lookup(Scan.second));
+    HeapSlots.insert(Scan.second);
   }
 
   // Emitting a range check splits its insertion block. Keep the original
@@ -2100,9 +2167,14 @@ public:
     Rec.GCDataLoad = GCDataLoad;
     Rec.MaskLoad = MaskLoad;
     Rec.PrimaryMaskSlot = Weak ? ES_MarkBad : ES_LoadBad;
+    bool Versioned = HeapSlot && Domains && Domains->InteriorHits.count(ReadBarrier);
     const bool Erased = splitFastPathAndSlowPath(FastTestBB, CmpEQ, PtrToInt,
                                                  RefFieldPtr, Domain, InHeap,
                                                  Rec);
+    // Keep the single-read scan contiguous even when its mask is hoisted.
+    if (Versioned)
+      FastTestBB->getTerminator()->setMetadata(
+          LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
     if (InHeap && !ReusedDomain)
       threadReservedHeapSlot(InHeap);
     if (Domain && Domains && Domains->ReceiverReads.contains(ReadBarrier) &&

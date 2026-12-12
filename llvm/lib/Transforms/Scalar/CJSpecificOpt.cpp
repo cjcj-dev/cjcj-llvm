@@ -28,6 +28,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/InitializePasses.h"
@@ -35,6 +36,8 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/CallPromotionUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 using namespace llvm;
@@ -758,6 +761,83 @@ static bool generateLocalAliasForTIMetadata(Module &M) {
   return changed;
 }
 
+// A closure used as a key extractor can be as small as a single primitive
+// field load. Guard the actual function pointer, so callers can still pass
+// arbitrary closures with the same signature. Do this before placing polls:
+// the direct arm no longer provides a call safepoint.
+static bool promoteLoopGetters(Module &M) {
+  DenseMap<FunctionType *, Function *> Getters;
+  for (Function &F : M) {
+    if (!F.hasLocalLinkage() || !F.hasCangjieGC() || F.size() != 1 ||
+        F.arg_size() != 3 || F.isVarArg() || F.hasOptNone() ||
+        F.isConvergent() || F.hasFnAttribute(Attribute::NoInline) ||
+        !(F.getReturnType()->isIntegerTy() ||
+          F.getReturnType()->isFloatingPointTy()) ||
+        F.getEntryBlock().size() != 3)
+      continue;
+    // Unary managed closure ABI: environment, object, outer type info.
+    if (!F.getArg(0)->getType()->isPointerTy() ||
+        F.getArg(0)->getType()->getPointerAddressSpace() != 1 ||
+        !F.getArg(2)->getType()->isPointerTy() ||
+        F.getArg(2)->getType()->getPointerAddressSpace() != 0)
+      continue;
+    auto *GEP = dyn_cast<GetElementPtrInst>(&F.getEntryBlock().front());
+    auto *Ret = dyn_cast<ReturnInst>(F.getEntryBlock().getTerminator());
+    auto *Load = Ret ? dyn_cast<LoadInst>(Ret->getReturnValue()) : nullptr;
+    if (!GEP || GEP->getPointerAddressSpace() != 1 ||
+        GEP->getPointerOperand() != F.getArg(1) ||
+        !GEP->hasAllConstantIndices() || !Load || !Load->isSimple() ||
+        Load->getPointerOperand() != GEP || !F.hasAddressTaken())
+      continue;
+    // Without a profile, skip signatures with competing getters.
+    auto Entry = Getters.try_emplace(F.getFunctionType(), &F);
+    if (!Entry.second)
+      Entry.first->second = nullptr;
+  }
+  if (Getters.empty())
+    return false;
+
+  SmallVector<std::pair<CallInst *, Function *>, 8> Calls;
+  for (Function &F : M) {
+    if (F.isDeclaration() || !F.hasCangjieGC() || F.hasOptNone())
+      continue;
+    Optional<DominatorTree> DT;
+    Optional<LoopInfo> LI;
+    for (Instruction &I : instructions(F)) {
+      auto *Call = dyn_cast<CallInst>(&I);
+      if (!Call || !Call->isIndirectCall() || Call->isMustTailCall() ||
+          Call->isConvergent() || Call->cannotDuplicate() ||
+          Call->hasOperandBundles() || Call->isNoInline())
+        continue;
+      Function *Getter = Getters.lookup(Call->getFunctionType());
+      auto *Load = dyn_cast<LoadInst>(Call->getCalledOperand());
+      if (!Getter || !Load || !Load->isSimple() ||
+          Load->getType() != Getter->getType() ||
+          Call->getCallingConv() != Getter->getCallingConv() ||
+          !isLegalToPromote(*Call, Getter))
+        continue;
+      auto *Field = dyn_cast<GetElementPtrInst>(Load->getPointerOperand());
+      if (!Field || Field->getPointerOperand() != Call->getArgOperand(0) ||
+          !Field->hasAllConstantIndices())
+        continue;
+      if (!LI) {
+        DT.emplace(F);
+        LI.emplace(*DT);
+      }
+      if (LI->getLoopFor(Call->getParent()))
+        Calls.emplace_back(Call, Getter);
+    }
+  }
+  for (auto &Site : Calls) {
+    InlineFunctionInfo IFI;
+    auto *Weights = MDBuilder(M.getContext()).createBranchWeights(10, 1);
+    CallBase &Direct =
+        promoteCallWithIfThenElse(*Site.first, Site.second, Weights);
+    InlineFunction(Direct, IFI);
+  }
+  return !Calls.empty();
+}
+
 static bool processCangjieIR(Module &M, unsigned OptLevel) {
   bool Changed = false;
 
@@ -791,6 +871,8 @@ static bool processCangjieIR(Module &M, unsigned OptLevel) {
     Changed |= generateAliasForStaticGI(M);
   }
 
+  if (!CangjieJIT && OptLevel >= 2)
+    Changed |= promoteLoopGetters(M);
   for (Function &F : M) {
     Changed |= runOnFunction(F, OptLevel);
   }
