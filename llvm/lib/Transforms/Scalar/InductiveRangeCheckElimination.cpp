@@ -2071,6 +2071,7 @@ static bool eliminateGuardedIndexCheck(Loop *L, ScalarEvolution &SE) {
   auto *Backedge = dyn_cast<BranchInst>(Latch->getTerminator());
   if (!Check || !Check->isConditional() || !Backedge ||
       !Backedge->isConditional() || Backedge->getSuccessor(0) != Header ||
+      L->contains(Backedge->getSuccessor(1)) ||
       !L->contains(Check->getSuccessor(0)) ||
       L->contains(Check->getSuccessor(1)))
     return false;

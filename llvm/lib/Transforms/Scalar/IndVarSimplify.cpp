@@ -2038,7 +2038,7 @@ bool IndVarSimplify::run(Loop *L) {
     return false;
 
   if (skipSuccessfulChecks(L)) {
-    SE->forgetLoop(L);
+    SE->forgetTopmostLoop(L);
     return true;
   }
 

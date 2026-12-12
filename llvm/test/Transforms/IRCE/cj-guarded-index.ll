@@ -33,4 +33,31 @@ exit:
   ret void
 }
 
+; Both edges reach the header, so %more cannot guard the next index.
+; CHECK-LABEL: @both_edges_back(
+; CHECK: %valid = icmp ult i64 %j, %length
+; CHECK: br i1 %valid, label %body, label %fail
+define void @both_edges_back(i64 %length, ptr %p) gc "cangjie" {
+entry:
+  %enter = icmp slt i64 0, %length
+  br i1 %enter, label %pre, label %exit
+pre:
+  br label %header
+header:
+  %j = phi i64 [ 0, %pre ], [ %next, %body ], [ %next, %body ]
+  %valid = icmp ult i64 %j, %length
+  br i1 %valid, label %body, label %fail
+body:
+  %slot = getelementptr i64, ptr %p, i64 %j
+  store i64 %j, ptr %slot
+  %next = add nuw i64 %j, 1
+  %more = icmp slt i64 %next, %length
+  br i1 %more, label %header, label %header
+fail:
+  call void @raise()
+  unreachable
+exit:
+  ret void
+}
+
 declare void @raise()
