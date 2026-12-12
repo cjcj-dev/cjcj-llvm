@@ -1961,7 +1961,7 @@ InlineCostCallAnalyzer::getHotCallSiteThreshold(CallBase &Call,
 // lengths and slot provenance to the bounds and barrier passes. A constant
 // trip limit can similarly specialize a local array loop.
 static int getCJArrayBonus(CallBase &Call, Function &Callee) {
-  if (!Callee.hasLocalLinkage() || !Callee.hasCangjieGC() ||
+  if (!Callee.hasCangjieGC() ||
       !Call.getCaller()->hasCangjieGC() || Call.getCaller() == &Callee ||
       Callee.hasOptSize() || Callee.hasFnAttribute(Attribute::Cold))
     return 0;
@@ -1980,7 +1980,9 @@ static int getCJArrayBonus(CallBase &Call, Function &Callee) {
   if (!Fresh && !ConstantArg && !Forwarded)
     return 0;
 
-  unsigned Arrays = 0, Accesses = 0, Budget = 512;
+  if (!Callee.hasLocalLinkage() && !ConstantArg)
+    return 0;
+  unsigned Arrays = 0, FixedLengths = 0, Accesses = 0, Budget = 512;
   for (Instruction &I : instructions(Callee)) {
     if (!Budget--)
       return 0;
@@ -1991,13 +1993,31 @@ static int getCJArrayBonus(CallBase &Call, Function &Callee) {
         ++Accesses;
     }
     auto *CB = dyn_cast<CallBase>(&I);
-    if (!Fresh || !CB || !CB->getCalledFunction() || CB->arg_size() < 2 ||
-        (!ConstantArg && !isa<ConstantInt>(CB->getArgOperand(1))))
+    if (!CB || !CB->getCalledFunction() || CB->arg_size() < 2)
       continue;
     StringRef Name = CB->getCalledFunction()->getName();
-    if (Name.startswith("CJ_MCC_NewArray") || Name == "CJ_MCC_NewObjArray")
+    if (!Name.startswith("CJ_MCC_NewArray") && Name != "CJ_MCC_NewObjArray")
+      continue;
+    Value *Length = CB->getArgOperand(1);
+    if (Fresh && (ConstantArg || isa<ConstantInt>(Length)))
       ++Arrays;
+    if (auto *Freeze = dyn_cast<FreezeInst>(Length))
+      Length = Freeze->getOperand(0);
+    auto *Arg = dyn_cast<Argument>(Length);
+    if (!Arg || Arg->getArgNo() >= Call.arg_size())
+      continue;
+    auto *N = dyn_cast<ConstantInt>(Call.getArgOperand(Arg->getArgNo()));
+    if (N && N->getValue().isStrictlyPositive() && N->getValue().ule(64))
+      ++FixedLengths;
   }
+  // Even externally visible kernels can specialize a direct call when a
+  // small constant sizes multiple scratch arrays. Credit the allocation
+  // paths and the indexed accesses whose checks can then disappear.
+  if (FixedLengths >= 2 && Accesses >= 2)
+    return 20 * InlineConstants::InstrCost *
+           std::min(FixedLengths + Accesses, 12u);
+  if (!Callee.hasLocalLinkage())
+    return 0;
   // Credit the checks and slow paths exposed per site. Cap the growth
   // separately for initializers, which can also shed allocation calls.
   return 20 * InlineConstants::InstrCost *

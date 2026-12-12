@@ -254,6 +254,33 @@ static bool hasFoldableInductionUses(Loop *L, ScalarEvolution &SE) {
   return Shifts >= 2 || Tests >= 2;
 }
 
+// A short outer loop often scales an inner problem by powers of two.
+// Folding the shift exposes constant trip counts and allocation lengths
+// to the inner loops. Limit duplication with the normal O3 size budget.
+static bool hasGeometricLoopScale(Loop *L, ScalarEvolution &SE) {
+  if (L->isInnermost() || !L->getLoopPreheader())
+    return false;
+  unsigned Trips = SE.getSmallConstantMaxTripCount(L);
+  if (Trips < 2 || Trips > 4)
+    return false;
+  for (PHINode &Phi : L->getHeader()->phis()) {
+    if (!Phi.getType()->isIntegerTy())
+      continue;
+    auto *IV = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(&Phi));
+    if (!IV || IV->getLoop() != L || !IV->isAffine() ||
+        !isa<SCEVConstant>(IV->getStart()) ||
+        !isa<SCEVConstant>(IV->getStepRecurrence(SE)))
+      continue;
+    for (User *U : Phi.users()) {
+      auto *Shift = dyn_cast<BinaryOperator>(U);
+      if (Shift && Shift->getOpcode() == Instruction::Shl &&
+          isa<ConstantInt>(Shift->getOperand(0)) && L->contains(Shift))
+        return true;
+    }
+  }
+  return false;
+}
+
 // In a two-ended traversal the latch compares the advancing indices, but
 // a bounds check in the header can still give a small constant trip limit.
 // Partial unrolling keeps both indices live and can create a separate
@@ -397,7 +424,7 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
       L->getHeader()->getParent()->hasCangjieGC()) {
     if (hasFoldableInductionUses(L, SE))
       UP.Threshold = 768;
-    else if (hasBoundedOpposingIndices(L, SE))
+    else if (hasBoundedOpposingIndices(L, SE) || hasGeometricLoopScale(L, SE))
       UP.Threshold = UnrollThresholdAggressive;
   }
 
