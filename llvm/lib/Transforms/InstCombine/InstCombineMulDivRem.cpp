@@ -15,6 +15,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/InstructionSimplify.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
@@ -773,6 +774,71 @@ static bool isMultiple(const APInt &C1, const APInt &C2, APInt &Quotient,
   return Remainder.isMinValue();
 }
 
+/// Prove that a zero-based unit-stride counter is below a converted FP
+/// recurrence in the same loop. If F starts at >= 1 and grows by >= 1,
+/// F >= I + 1 by induction, provided every integer through the exit count
+/// is exactly representable. Rounding the addition cannot cross that exact
+/// lower bound, even when the actual FP sum is inexact. An out-of-range
+/// conversion yields poison and cannot give a defined division or remainder.
+static bool isDivisorAboveCounter(BinaryOperator &I) {
+  auto *Counter = dyn_cast<PHINode>(I.getOperand(0));
+  if (!Counter || !I.getType()->isIntegerTy())
+    return false;
+
+  // A large fptoui result can be negative as a signed divisor.
+  Value *Divisor = I.getOperand(1);
+  bool Unsigned = I.getOpcode() == Instruction::UDiv ||
+                  I.getOpcode() == Instruction::URem;
+  if (!isa<FPToSIInst>(Divisor) && !(Unsigned && isa<FPToUIInst>(Divisor)))
+    return false;
+  auto *FP = dyn_cast<PHINode>(cast<CastInst>(Divisor)->getOperand(0));
+  if (!FP || FP->getParent() != Counter->getParent())
+    return false;
+
+  BinaryOperator *Inc;
+  Value *Start, *Step;
+  if (!matchSimpleRecurrence(Counter, Inc, Start, Step) ||
+      Inc->getOpcode() != Instruction::Add || !match(Start, m_Zero()) ||
+      !match(Step, m_One()))
+    return false;
+
+  // The backedge must stop at a positive, reachable count before wrap.
+  unsigned Back = Counter->getIncomingValue(0) == Inc ? 0 : 1;
+  BasicBlock *Latch = Counter->getIncomingBlock(Back);
+  BasicBlock *T, *F;
+  ICmpInst::Predicate Pred;
+  const APInt *Limit;
+  if (!match(Latch->getTerminator(),
+             m_Br(m_ICmp(Pred, m_Specific(Inc), m_APInt(Limit)), T, F)) ||
+      T == F || !ICmpInst::isEquality(Pred) ||
+      (Pred == ICmpInst::ICMP_NE ? T : F) != Counter->getParent() ||
+      !Limit->isStrictlyPositive())
+    return false;
+
+  int Precision = FP->getType()->getFPMantissaWidth();
+  if (Precision < 0 || (*Limit - 1).getActiveBits() > unsigned(Precision))
+    return false;
+
+  Value *Next = FP->getIncomingValueForBlock(Latch);
+  Value *Addend;
+  if (!match(Next, m_c_FAdd(m_Specific(FP), m_Value(Addend))) ||
+      cast<Instruction>(Next)->getFastMathFlags().any() ||
+      cast<Instruction>(Next)->getMetadata(LLVMContext::MD_fpmath))
+    return false;
+
+  auto AtLeastOne = [](Value *V) {
+    auto *C = dyn_cast<ConstantFP>(V);
+    return C && C->getValueAPF().isFiniteNonZero() && !C->isNegative() &&
+           ilogb(C->getValueAPF()) >= 0;
+  };
+  BasicBlock *Entry = Counter->getIncomingBlock(!Back);
+  if (!AtLeastOne(FP->getIncomingValueForBlock(Entry)))
+    return false;
+  if (auto *SI = dyn_cast<SelectInst>(Addend))
+    return AtLeastOne(SI->getTrueValue()) && AtLeastOne(SI->getFalseValue());
+  return AtLeastOne(Addend);
+}
+
 /// This function implements the transforms common to both integer division
 /// instructions (udiv and sdiv). It is called by the visitors to those integer
 /// division instructions.
@@ -784,6 +850,9 @@ Instruction *InstCombinerImpl::commonIDivTransforms(BinaryOperator &I) {
   Value *Op0 = I.getOperand(0), *Op1 = I.getOperand(1);
   bool IsSigned = I.getOpcode() == Instruction::SDiv;
   Type *Ty = I.getType();
+
+  if (isDivisorAboveCounter(I))
+    return replaceInstUsesWith(I, ConstantInt::get(Ty, 0));
 
   // The RHS is known non-zero.
   if (Value *V = simplifyValueKnownNonZero(I.getOperand(1), *this, I))
@@ -1447,6 +1516,9 @@ Instruction *InstCombinerImpl::commonIRemTransforms(BinaryOperator &I) {
     return Phi;
 
   Value *Op0 = I.getOperand(0), *Op1 = I.getOperand(1);
+
+  if (isDivisorAboveCounter(I))
+    return replaceInstUsesWith(I, Op0);
 
   // The RHS is known non-zero.
   if (Value *V = simplifyValueKnownNonZero(I.getOperand(1), *this, I))
