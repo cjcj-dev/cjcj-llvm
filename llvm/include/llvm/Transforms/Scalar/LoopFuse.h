@@ -25,6 +25,12 @@ public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 
+/// Forward a pointwise array update into an adjacent read-only traversal.
+class CJArrayFusionPass : public PassInfoMixin<CJArrayFusionPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 } // end namespace llvm
 
 #endif // LLVM_TRANSFORMS_SCALAR_LOOPFUSE_H

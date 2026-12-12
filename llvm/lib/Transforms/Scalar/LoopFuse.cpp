@@ -46,6 +46,7 @@
 
 #include "llvm/Transforms/Scalar/LoopFuse.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/DependenceAnalysis.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
@@ -67,6 +68,7 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/CodeMoverUtils.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 
 using namespace llvm;
 
@@ -1894,3 +1896,178 @@ INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
 INITIALIZE_PASS_END(LoopFuseLegacy, "loop-fusion", "Loop Fusion", false, false)
 
 FunctionPass *llvm::createLoopFusePass() { return new LoopFuseLegacy(); }
+
+namespace {
+/// Match a post-tested loop over [0, Count). Checking the actual latch avoids
+/// relying on predicated trip counts or introducing a runtime overflow check.
+struct ArrayTraversal {
+  Loop *L;
+  PHINode *IV;
+  ConstantInt *Count;
+
+  bool match(Loop *Candidate) {
+    L = Candidate;
+    if (!L || L->getNumBlocks() != 1 || !L->getLoopPreheader() ||
+        L->getHeader()->hasAddressTaken() || L->getLoopID())
+      return false;
+    IV = L->getCanonicalInductionVariable();
+    auto *Cmp = L->getLatchCmpInst();
+    if (!IV || !Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ ||
+        L->getHeader()->getTerminator()->getSuccessor(1) != L->getHeader() ||
+        Cmp->getOperand(0) != IV->getIncomingValueForBlock(L->getHeader()))
+      return false;
+    Count = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+    return Count && Count->getValue().isStrictlyPositive();
+  }
+};
+
+// Exclude calls (including polls), synchronization and implicit control flow.
+// The producer can read other arrays: its own memory operations retain their
+// relative order. The consumer must have exactly one simple memory access.
+static bool isArrayComputation(Instruction &I) {
+  return isa<BinaryOperator, CastInst, CmpInst, SelectInst, GetElementPtrInst,
+             BranchInst, PHINode>(I);
+}
+
+static bool sameArrayStream(StoreInst &Store, LoadInst &Load,
+                            const ArrayTraversal &Update,
+                            const ArrayTraversal &Read) {
+  auto *Dst = dyn_cast<GetElementPtrInst>(Store.getPointerOperand());
+  auto *Src = dyn_cast<GetElementPtrInst>(Load.getPointerOperand());
+  Type *Ty = Load.getType();
+  if (!Dst || !Src || !Src->hasOneUse() || !Dst->isInBounds() ||
+      !Src->isInBounds() || !Ty->isIntegerTy() ||
+      Store.getValueOperand()->getType() != Ty ||
+      Dst->getResultElementType() != Ty || !Dst->isSameOperationAs(Src) ||
+      Dst->getSourceElementType() != Src->getSourceElementType() ||
+      Dst->getPointerOperand() != Src->getPointerOperand() ||
+      !Dst->getNumIndices())
+    return false;
+
+  // Identical constant prefix and unit-stride final index. In particular,
+  // reject a wide IV that would wrap in the address space's index type.
+  unsigned Last = Dst->getNumOperands() - 1;
+  for (unsigned I = 1; I < Last; ++I)
+    if (!isa<ConstantInt>(Dst->getOperand(I)) ||
+        Dst->getOperand(I) != Src->getOperand(I))
+      return false;
+  if (Dst->getOperand(Last) != Update.IV || Src->getOperand(Last) != Read.IV)
+    return false;
+  const DataLayout &DL = Store.getModule()->getDataLayout();
+  unsigned Bits = DL.getIndexTypeSizeInBits(Dst->getType());
+  uint64_t Max = APInt::getSignedMaxValue(Bits).getLimitedValue();
+  uint64_t Stride = DL.getTypeAllocSize(Ty).getFixedValue();
+  APInt Offset(Bits, 0);
+  Value *Base = Dst->getPointerOperand()->stripAndAccumulateConstantOffsets(
+      DL, Offset, /*AllowNonInbounds=*/true);
+  return Update.Count->getValue().ule(Max / Stride) &&
+         isIdentifiedFunctionLocal(Base);
+}
+
+struct ArrayFusion {
+  ArrayTraversal Update, Read;
+  StoreInst *Store = nullptr;
+  LoadInst *Load = nullptr;
+
+  bool match(Loop *L, LoopInfo &LI, AAResults &AA);
+  void apply(LoopInfo &LI, DominatorTree &DT);
+};
+
+bool ArrayFusion::match(Loop *L, LoopInfo &LI, AAResults &AA) {
+  if (!Update.match(L) || !L->hasDedicatedExits() ||
+      !isa<BranchInst>(L->getLoopPreheader()->getTerminator()))
+    return false;
+  BasicBlock *Between = L->getUniqueExitBlock();
+  if (!Between || !Between->phis().empty() ||
+      !isa<BranchInst>(Between->getTerminator()))
+    return false;
+  BasicBlock *Next = Between->getSingleSuccessor();
+  if (!Next || !Read.match(LI.getLoopFor(Next)) ||
+      Read.L->getLoopPreheader() != Between ||
+      Read.L->getParentLoop() != L->getParentLoop() ||
+      Read.Count != Update.Count)
+    return false;
+
+  BasicBlock *Body = L->getHeader();
+  for (Instruction &I : *Body) {
+    if (I.isUsedOutsideOfBlock(Body) || (isa<PHINode>(I) && &I != Update.IV))
+      return false;
+    if (auto *S = dyn_cast<StoreInst>(&I)) {
+      if (Store || !S->isSimple())
+        return false;
+      Store = S;
+    } else if (auto *R = dyn_cast<LoadInst>(&I)) {
+      if (!R->isSimple())
+        return false;
+    } else if (!isArrayComputation(I))
+      return false;
+  }
+  if (!Store)
+    return false;
+
+  for (Instruction &I : *Next) {
+    if (auto *R = dyn_cast<LoadInst>(&I)) {
+      if (Load || !R->isSimple())
+        return false;
+      Load = R;
+    } else if (!isArrayComputation(I))
+      return false;
+  }
+  if (!Load || !sameArrayStream(*Store, *Load, Update, Read))
+    return false;
+
+  // The reduction seed now executes before every update. Check the entire
+  // destination object, since a seed aliasing even the final element matters.
+  for (Instruction &I : *Between) {
+    if (auto *Seed = dyn_cast<LoadInst>(&I)) {
+      if (!Seed->isSimple() ||
+          !AA.isNoAlias(Seed->getPointerOperand(), Store->getPointerOperand()))
+        return false;
+    } else if (!isArrayComputation(I))
+      return false;
+  }
+
+  auto *Cmp = L->getLatchCmpInst();
+  return Cmp->hasOneUse() && Cmp->getOperand(0)->hasNUses(2);
+}
+
+void ArrayFusion::apply(LoopInfo &LI, DominatorTree &DT) {
+  // Keep the consumer's loop-carried state and exit. Move the update intact
+  // to the point of the read and forward the value directly to its users.
+  auto *Cmp = Update.L->getLatchCmpInst();
+  Value *Inc = Cmp->getOperand(0);
+  for (Instruction &I : make_early_inc_range(*Update.L->getHeader())) {
+    if (&I == Update.IV || &I == Cmp || &I == Inc || I.isTerminator())
+      continue;
+    I.replaceUsesOfWith(Update.IV, Read.IV);
+    I.moveBefore(Load);
+  }
+  // A dead AS1 address would prevent the vectorizer proving that all its
+  // uses are contiguous primitive memory operations.
+  auto *Address = cast<GetElementPtrInst>(Load->getPointerOperand());
+  Load->replaceAllUsesWith(Store->getValueOperand());
+  Load->eraseFromParent();
+  Address->eraseFromParent();
+  deleteDeadLoop(Update.L, &DT, nullptr, &LI);
+}
+} // namespace
+
+PreservedAnalyses CJArrayFusionPass::run(Function &F,
+                                         FunctionAnalysisManager &AM) {
+  if (!F.hasCangjieGC())
+    return PreservedAnalyses::all();
+  auto &LI = AM.getResult<LoopAnalysis>(F);
+  auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+  auto &AA = AM.getResult<AAManager>(F);
+  // Finish alias queries before changing the CFG. Pairs are disjoint since
+  // the producer stores and the consumer is read-only.
+  SmallVector<ArrayFusion, 4> Pairs;
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    ArrayFusion Pair;
+    if (Pair.match(L, LI, AA))
+      Pairs.push_back(Pair);
+  }
+  for (ArrayFusion &Pair : Pairs)
+    Pair.apply(LI, DT);
+  return Pairs.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
+}
