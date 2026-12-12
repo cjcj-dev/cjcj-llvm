@@ -1527,6 +1527,12 @@ public:
   /// Returns true if all loop blocks should be masked to fold tail loop.
   bool foldTailByMasking() const { return FoldTailByMasking; }
 
+  bool reserveCJScalarTail(ElementCount VF) const {
+    return CJPipeline && TheLoop->getHeader()->getParent()->hasCangjieGC() &&
+           VF.isVector() && !VF.isScalable() && requiresScalarEpilogue(VF) &&
+           !foldTailByMasking();
+  }
+
   /// Returns true if were tail-folding and want to use the active lane mask
   /// for vector loop control flow.
   bool useActiveLaneMaskForControlFlow() const {
@@ -2896,6 +2902,12 @@ InnerLoopVectorizer::getOrCreateVectorTripCount(BasicBlock *InsertBlock) {
   // iterations are not required for correctness, or N - Step, otherwise. Step
   // is equal to the vectorization factor (number of SIMD elements) times the
   // unroll factor (number of SIMD instructions).
+  // Reserve the mandatory scalar iteration *before* rounding down. The
+  // vector entry guard proves TC > Step. This exposes a bounded, aligned
+  // count to SCEV when deciding whether CJ backedge polls are necessary.
+  bool ReserveLast = Cost->reserveCJScalarTail(VF);
+  if (ReserveLast)
+    TC = Builder.CreateSub(TC, ConstantInt::get(Ty, 1), "n.full");
   Value *R = Builder.CreateURem(TC, Step, "n.mod.vf");
 
   // There are cases where we *must* run at least one iteration in the remainder
@@ -2904,7 +2916,7 @@ InnerLoopVectorizer::getOrCreateVectorTripCount(BasicBlock *InsertBlock) {
   // the step does not evenly divide the trip count, no adjustment is necessary
   // since there will already be scalar iterations. Note that the minimum
   // iterations check ensures that N >= Step.
-  if (Cost->requiresScalarEpilogue(VF)) {
+  if (!ReserveLast && Cost->requiresScalarEpilogue(VF)) {
     auto *IsZero = Builder.CreateICmpEQ(R, ConstantInt::get(R->getType(), 0));
     R = Builder.CreateSelect(IsZero, Step, R);
   }
@@ -3721,6 +3733,21 @@ void InnerLoopVectorizer::fixVectorizedLoop(VPTransformState &State,
   VPBasicBlock *LatchVPBB = Plan.getVectorLoopRegion()->getExitingBasicBlock();
   Loop *VectorLoop = LI->getLoopFor(State.CFG.VPBB2IRBB[LatchVPBB]);
   if (Cost->requiresScalarEpilogue(VF)) {
+    // The guarded vector count is an exact multiple of the step. Use
+    // an ordered comparison for non-wrapping indices so SCEV can bound
+    // the backedge count even if its range for n.vec includes zero.
+    if (Cost->reserveCJScalarTail(VF)) {
+      using namespace PatternMatch;
+      auto *Br = dyn_cast<BranchInst>(
+          State.CFG.VPBB2IRBB[LatchVPBB]->getTerminator());
+      auto *Cmp = Br && Br->isConditional()
+                      ? dyn_cast<ICmpInst>(Br->getCondition())
+                      : nullptr;
+      if (Cmp && Cmp->getPredicate() == ICmpInst::ICMP_EQ &&
+          Cmp->getOperand(1) == VectorTripCount &&
+          match(Cmp->getOperand(0), m_NUWAdd(m_Value(), m_Value())))
+        Cmp->setPredicate(ICmpInst::ICMP_UGE);
+    }
     // No edge from the middle block to the unique exit block has been inserted
     // and there is nothing to fix from vector loop; phis should have incoming
     // from scalar loop only.
@@ -5793,7 +5820,16 @@ unsigned LoopVectorizationCostModel::selectInterleaveCount(ElementCount VF,
   // enabled, and the code has scalar reductions(HasReductions && VF = 1),
   // because with the above conditions interleaving can expose ILP and break
   // cross iteration dependences for reductions.
-  if (BestKnownTC && (*BestKnownTC < TinyTripCountInterleaveThreshold) &&
+  // A peeled bounds check can put an otherwise long vector loop just
+  // below the tiny-loop threshold. Amortize the CJ backedge poll when
+  // there is room for at least sixteen full vectors.
+  bool AmortizePoll =
+      BestKnownTC && reserveCJScalarTail(VF) &&
+      *BestKnownTC / VF.getFixedValue() >= 16 && Legal->getNumStores() == 1 &&
+      !Legal->getNumLoads() && !TheLoop->HasGCWriteInLoop &&
+      !TinyTripCountInterleaveThreshold.getNumOccurrences();
+  if (!AmortizePoll && BestKnownTC &&
+      (*BestKnownTC < TinyTripCountInterleaveThreshold) &&
       !(InterleaveSmallLoopScalarReduction && HasReductions && VF.isScalar()))
     return 1;
 
@@ -5899,6 +5935,9 @@ unsigned LoopVectorizationCostModel::selectInterleaveCount(ElementCount VF,
     IC = std::max(1u, IC);
 
   assert(IC > 0 && "Interleave count must be greater than 0.");
+
+  if (AmortizePoll)
+    return IC;
 
   // Interleave if we vectorized this loop and there is a reduction that could
   // benefit from interleaving.

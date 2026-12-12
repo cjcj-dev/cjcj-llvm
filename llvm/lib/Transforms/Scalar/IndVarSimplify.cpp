@@ -1885,6 +1885,70 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
   return Changed;
 }
 
+// After dead stores disappear, a loop may do nothing but check a unit-stride
+// index against several array lengths. Start at the first failing index (or
+// the last iteration). Keep the original tests in order, including their
+// LCSSA values, so tied bounds still report the same exception.
+static bool skipSuccessfulChecks(Loop *L) {
+  BasicBlock *Header = L->getHeader();
+  if (!CJPipeline || !Header->getParent()->hasCangjieGC() ||
+      !L->isInnermost() || L->getNumBlocks() < 2 ||
+      !hasSingleElement(Header->phis()))
+    return false;
+
+  PHINode &IV = *Header->phis().begin();
+  BasicBlock *Pre = L->getLoopPreheader();
+  BasicBlock *Latch = L->getLoopLatch();
+  auto *Start = dyn_cast<ConstantInt>(IV.getIncomingValueForBlock(Pre));
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  Value *Next = IV.getIncomingValueForBlock(Latch);
+  const APInt *End;
+  ICmpInst::Predicate Pred;
+  if (!Start || !Br || !Br->isConditional() || Br->getSuccessor(1) != Header ||
+      L->contains(Br->getSuccessor(0)) ||
+      !match(Next, m_Add(m_Specific(&IV), m_One())) ||
+      !match(Br->getCondition(), m_ICmp(Pred, m_Specific(Next), m_APInt(End))) ||
+      Pred != ICmpInst::ICMP_EQ || End->isNegative() ||
+      Start->getValue().uge(*End))
+    return false;
+
+  SmallVector<ICmpInst *, 4> Checks;
+  for (BasicBlock *BB : L->blocks()) {
+    for (Instruction &I : *BB)
+      if (&I != &IV && &I != Next &&
+          !isa<ICmpInst, ZExtInst, SExtInst, BranchInst, DbgInfoIntrinsic>(I))
+        return false;
+    if (BB == Latch)
+      continue;
+    auto *Test = cast<BranchInst>(BB->getTerminator());
+    if (!Test->isConditional() || !L->contains(Test->getSuccessor(0)) ||
+        L->contains(Test->getSuccessor(1)))
+      return false;
+    auto *Cmp = dyn_cast<ICmpInst>(Test->getCondition());
+    if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_UGT ||
+        !L->isLoopInvariant(Cmp->getOperand(0)) ||
+        !match(Cmp->getOperand(1), m_ZExtOrSExtOrSelf(m_Specific(&IV))))
+      return false;
+    Checks.push_back(Cmp);
+  }
+
+  IRBuilder<> B(Pre->getTerminator());
+  Value *Index = ConstantInt::get(IV.getType(), *End - 1);
+  for (ICmpInst *Cmp : Checks) {
+    // A later length may be poison if an earlier check fails. Freeze
+    // before using it unconditionally and use the same value in the test.
+    Value *Limit = B.CreateFreeze(Cmp->getOperand(0));
+    Cmp->setOperand(0, Limit);
+    Index = B.CreateZExtOrTrunc(Index, Limit->getType());
+    Index = B.CreateBinaryIntrinsic(Intrinsic::umin, Index, Limit);
+  }
+  Index = B.CreateZExtOrTrunc(Index, IV.getType());
+  Index = B.CreateBinaryIntrinsic(Intrinsic::umax, Index, Start);
+  IV.setIncomingValueForBlock(Pre, Index);
+  Br->setCondition(B.getTrue());
+  return true;
+}
+
 // Break the long dependency through a constant remainder in a modular affine
 // recurrence. For f(x) = (A*x + B) % M, four rotating IVs can advance by
 // f^4 instead of waiting for the preceding multiply and remainder each time.
@@ -1972,6 +2036,11 @@ bool IndVarSimplify::run(Loop *L) {
   //  - LFTR relies on having a single backedge.
   if (!L->isLoopSimplifyForm())
     return false;
+
+  if (skipSuccessfulChecks(L)) {
+    SE->forgetLoop(L);
+    return true;
+  }
 
 #ifndef NDEBUG
   // Used below for a consistency check only

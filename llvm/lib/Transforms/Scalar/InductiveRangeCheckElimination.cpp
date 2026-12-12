@@ -2057,10 +2057,54 @@ static bool eliminateCountdownCheck(Loop *L, ScalarEvolution &SE) {
   return true;
 }
 
+// A rotated signed loop often repeats its entry and backedge predicates
+// as an unsigned array check. A nonnegative index below the signed bound
+// can always advance by one without crossing the sign bit. Prove this by
+// induction before IRCE splits off a redundant checked post-loop.
+static bool eliminateGuardedIndexCheck(Loop *L, ScalarEvolution &SE) {
+  BasicBlock *Header = L->getHeader();
+  BasicBlock *Latch = L->getLoopLatch();
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!Latch || !Preheader || Header == Latch)
+    return false;
+  auto *Check = dyn_cast<BranchInst>(Header->getTerminator());
+  auto *Backedge = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!Check || !Check->isConditional() || !Backedge ||
+      !Backedge->isConditional() || Backedge->getSuccessor(0) != Header ||
+      !L->contains(Check->getSuccessor(0)) ||
+      L->contains(Check->getSuccessor(1)))
+    return false;
+
+  PHINode *Index;
+  Value *Limit;
+  ICmpInst::Predicate Pred;
+  if (!match(Check->getCondition(),
+             m_ICmp(Pred, bind_ty<PHINode>(Index), m_Value(Limit))) ||
+      Pred != ICmpInst::ICMP_ULT || !Index->getType()->isIntegerTy() ||
+      Index->getParent() != Header || !L->isLoopInvariant(Limit))
+    return false;
+
+  Value *Next = Index->getIncomingValueForBlock(Latch);
+  if (!match(Next, m_Add(m_Specific(Index), m_One())) ||
+      !match(Backedge->getCondition(),
+             m_ICmp(Pred, m_Specific(Next), m_Specific(Limit))) ||
+      Pred != ICmpInst::ICMP_SLT)
+    return false;
+
+  const SCEV *Start = SE.getSCEV(Index->getIncomingValueForBlock(Preheader));
+  if (!SE.isKnownNonNegative(Start) ||
+      !SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_SLT, Start,
+                                   SE.getSCEV(Limit)))
+    return false;
+  Check->setCondition(ConstantInt::getTrue(Check->getContext()));
+  SE.forgetTopmostLoop(L);
+  return true;
+}
+
 bool InductiveRangeCheckElimination::run(
     Loop *L, function_ref<void(Loop *, bool)> LPMAddNewLoop) {
   if (CJPipeline) {
-    if (foldLockstepLatch(L, SE))
+    if (foldLockstepLatch(L, SE) || eliminateGuardedIndexCheck(L, SE))
       return true;
     const SCEV *MaxTrips = SE.getConstantMaxBackedgeTakenCount(L);
     if (!isa<SCEVCouldNotCompute>(MaxTrips) &&
