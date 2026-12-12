@@ -75,6 +75,12 @@ static unsigned getSpreadOffsetBound(const CJEscapeAnalysis &EA) {
 enum InitializeState : unsigned { NotInitialize, Initializing, Initialized };
 static cl::opt<unsigned> CJMaxStackObject("cj-max-stack-obj", cl::Hidden,
                                           cl::init(1024));
+static cl::opt<unsigned> CJPEAMaxBlocks(
+    "cj-pea-max-blocks", cl::Hidden, cl::init(4096),
+    cl::desc("Maximum blocks per function for CJ partial escape analysis"));
+static cl::opt<unsigned> CJPEAMaxLivenessFacts(
+    "cj-pea-max-liveness-facts", cl::Hidden, cl::init(1U << 18),
+    cl::desc("Maximum local and incoming reaching definitions per CJ PEA SCC"));
 namespace llvm {
 cl::opt<bool> CJDisablePEA("cj-disable-partial-ea",
                                   cl::Hidden, cl::init(false));
@@ -2593,6 +2599,23 @@ class EscapeAnalysisImpl : public InstVisitor<EscapeAnalysisImpl>,
                            public CJEscapeAnalysis {
   friend class InstVisitor<EscapeAnalysisImpl>;
 
+  // Most locations have just one definition. Key by the complete location
+  // to avoid allocating a separate offset table for every reaching base.
+  using Location = std::pair<Value *, int>;
+  using DefMap = DenseMap<Location, SmallSetVector<GCPtr *, 2>>;
+  using DefBBMap = DenseMap<BasicBlock *, DefMap>;
+
+  static ArrayRef<GCPtr *> lookupDefs(const DefBBMap &Map, BasicBlock *BB,
+                                      Location Loc) {
+    auto Block = Map.find(BB);
+    if (Block == Map.end())
+      return {};
+    auto It = Block->second.find(Loc);
+    if (It == Block->second.end())
+      return {};
+    return It->second.getArrayRef();
+  }
+
 public:
   EscapeAnalysisImpl(CallGraphUpdater &CGUpdater, Module *M,
                      function_ref<LoopInfo &(Function &)> LookLoop)
@@ -2634,28 +2657,16 @@ public:
         }
       }
     }
-    if (BeforeRun) {
-      LLVM_DEBUG(dbgs() << "    defs:\n");
-      for (const auto &DefInfo : Def[&BB]) {
-        for (const auto &ValueVec : DefInfo.second) {
-          LLVM_DEBUG(dbgs() << "      " << *DefInfo.first
-                            << " offset :" << ValueVec.first << "\n");
-          for (auto Value : ValueVec.second) {
-            LLVM_DEBUG(dbgs() << "        " << *(Value->P) << "\n");
-          }
-        }
-      }
-    } else {
-      LLVM_DEBUG(dbgs() << "    ins:\n");
-      for (const auto &InInfo : In[&BB]) {
-        for (const auto &ValueVec : InInfo.second) {
-          LLVM_DEBUG(dbgs() << "      " << *InInfo.first
-                            << " offset :" << ValueVec.first << "\n");
-          for (auto Value : ValueVec.second) {
-            LLVM_DEBUG(dbgs() << "        " << *(Value->P) << "\n");
-          }
-        }
-      }
+    const auto &Map = BeforeRun ? Def : In;
+    auto Block = Map.find(&BB);
+    if (Block == Map.end())
+      return;
+    LLVM_DEBUG(dbgs() << (BeforeRun ? "    defs:\n" : "    ins:\n"));
+    for (const auto &Entry : Block->second) {
+      LLVM_DEBUG(dbgs() << "      " << *Entry.first.first
+                        << " offset :" << Entry.first.second << "\n");
+      for (auto *Value : Entry.second)
+        LLVM_DEBUG(dbgs() << "        " << *Value->P << "\n");
     }
   }
 
@@ -2714,13 +2725,14 @@ public:
     }
     for (unsigned Index = 0; Index < BaseMemValues.size(); Index++) {
       MemPtr *MemBasePtr = BaseMemValues[Index];
-      if (In[VBB][MemBasePtr->P][MemBasePtr->Offset].size() == 0) {
+      auto Reaching = lookupDefs(In, VBB, {MemBasePtr->P, MemBasePtr->Offset});
+      if (Reaching.empty()) {
         LoadPtr->BaseValue[MemBasePtr].insert(0);
       } else {
         LoadPtr->BaseValue.erase(MemBasePtr);
       }
-      auto findMemBasePtr = [&] (int CurOff) {
-        for (GCPtr *MemVal : In[VBB][MemBasePtr->P][CurOff]) {
+      auto findMemBasePtr = [&](ArrayRef<GCPtr *> Values) {
+        for (GCPtr *MemVal : Values) {
           if (LoadPtr->BaseValue.count(MemVal) || !Visited.insert(MemVal)) {
             continue;
           }
@@ -2734,8 +2746,8 @@ public:
           }
         }
       };
-      findMemBasePtr(MemBasePtr->Offset);
-      findMemBasePtr(-1);
+      findMemBasePtr(Reaching);
+      findMemBasePtr(lookupDefs(In, VBB, {MemBasePtr->P, -1}));
     }
     for (unsigned Index = 0; Index < BaseLoadValues.size(); Index++) {
       GCPtr *LoadBasePtr = BaseLoadValues[Index];
@@ -2837,56 +2849,43 @@ public:
     }
   }
 
-  void handleLiveness(Function *F) {
-    bool Changed = true;
-    bool NotInitialize = true;
-    while (Changed) {
-      Changed = false;
-      for (auto &BB : *F) {
-        auto &SuccBBInfo = Def[&BB];
-        auto &SuccOut = Out[&BB];
-        auto &InInfo = In[&BB];
-        if (NotInitialize) { // first time to initialize.
-          for (const auto &SuccDefs : Def[&BB]) {
-            for (const auto &SuccDef : SuccDefs.second) {
-              SuccOut[SuccDefs.first][SuccDef.first].insert(
-                  SuccDef.second.begin(), SuccDef.second.end());
-            }
-          }
-        }
-        for (auto *Pred : predecessors(&BB)) {
-          for (const auto &LivVal : Out[Pred]) {
-            for (const auto &ValVec : LivVal.second) {
-              for (auto Val : ValVec.second) {
-                if (!InInfo[LivVal.first][ValVec.first].count(Val)) {
-                  InInfo[LivVal.first][ValVec.first].insert(Val);
-                  Changed = true;
-                }
-              }
-            }
-          }
-          if (Pred == &BB) {
-            continue;
-          }
-          for (const auto &LivVal : Out[Pred]) {
-            for (const auto &ValVec : LivVal.second) {
-              for (auto Val : ValVec.second) {
-                if (SuccBBInfo[LivVal.first].count(ValVec.first) &&
-                    SuccBBInfo[LivVal.first][ValVec.first].size() != 0) {
-                  continue;
-                }
-                if ((!SuccOut[LivVal.first].count(ValVec.first)) ||
-                    !SuccOut[LivVal.first][ValVec.first].count(Val)) {
-                  Changed = true;
-                  SuccOut[LivVal.first][ValVec.first].insert(Val);
-                }
-              }
-            }
-          }
-        }
+  // Out is the union of local definitions and incoming values that survive
+  // the block. Propagating just the new facts avoids storing a separate Out.
+  bool propagateDefinition(BasicBlock *BB, Location Loc, GCPtr *Val,
+                           unsigned &RemainingFacts) {
+    SmallVector<BasicBlock *, 16> Worklist{BB};
+    while (!Worklist.empty()) {
+      BasicBlock *From = Worklist.pop_back_val();
+      for (BasicBlock *Succ : successors(From)) {
+        if (!In[Succ][Loc].insert(Val))
+          continue;
+        if (!RemainingFacts)
+          return false;
+        --RemainingFacts;
+        // A local store kills the incoming value on exit only. Loads before
+        // the store still need it, including on a self-edge.
+        if (lookupDefs(Def, Succ, Loc).empty())
+          Worklist.push_back(Succ);
       }
-      NotInitialize = false;
     }
+    return true;
+  }
+
+  bool handleLiveness(Function *F, unsigned &RemainingFacts) {
+    for (BasicBlock &BB : *F) {
+      auto Block = Def.find(&BB);
+      if (Block == Def.end())
+        continue;
+      for (const auto &Entry : Block->second) {
+        if (Entry.second.size() > RemainingFacts)
+          return false;
+        RemainingFacts -= Entry.second.size();
+        for (GCPtr *Val : Entry.second)
+          if (!propagateDefinition(&BB, Entry.first, Val, RemainingFacts))
+            return false;
+      }
+    }
+    return true;
   }
 
   // Aggregate the object size of G from its defining instruction without
@@ -2976,13 +2975,25 @@ public:
       cleanupAnalysisState();
       return Changed;
     }
+    // Load resolution and rewriting share SCC state. Discard incomplete
+    // results before resolving any load or promoting any allocation.
+    unsigned RemainingFacts = CJPEAMaxLivenessFacts;
     for (Function *Func : SCCFunctions) {
-      ProcessedFunc = Func;
-      handleLiveness(Func);
+      if (!handleLiveness(Func, RemainingFacts)) {
+        LLVM_DEBUG(dbgs() << "PEA: liveness budget exceeded in "
+                          << Func->getName() << "\n");
+        cleanupAnalysisState();
+        return false;
+      }
     }
+    Def.clear();
     for (auto LoadPtr : LoadValues) {
       processLoadNew(LoadPtr);
     }
+#ifdef NDEBUG
+    // Assertion builds still need In for dumpAnalysisInfo below.
+    In.clear();
+#endif
     // Compute per-object sizes before propagation so MemPtr offset saturation
     // uses each object's own bound. MemPtrs created during initialize /
     // processLoadNew come from direct IR accesses and are intentionally left
@@ -3089,10 +3100,10 @@ public:
     }
 
     StoreRelations[BB][P].insert(V);
-    if (Offset >= 0 && !Def[BB][BaseP][Offset].empty()) {
-      Def[BB][BaseP][Offset].clear();
-    }
-    Def[BB][BaseP][Offset].insert(GV);
+    auto &Values = Def[BB][{BaseP, Offset}];
+    if (Offset >= 0)
+      Values.clear();
+    Values.insert(GV);
   }
 
   void handleGCWrite(IntrinsicInst *II) {
@@ -3271,10 +3282,9 @@ public:
         continue;
       MemPtr *MP = MemPtr::create(Base, PVOffset, *this, LI);
       MP->insertDefine(I->getParent(), SrcMP);
-      if (!Def[I->getParent()][Base][PVOffset].empty()) {
-        Def[I->getParent()][Base][PVOffset].clear();
-      }
-      Def[I->getParent()][Base][PVOffset].insert(SrcMP);
+      auto &Values = Def[I->getParent()][{Base, static_cast<int>(PVOffset)}];
+      Values.clear();
+      Values.insert(SrcMP);
     }
   }
 
@@ -3298,20 +3308,9 @@ public:
   }
 
   GCPtr *findSrcMP(Value *BaseV, uint64_t VPOffset, BasicBlock *CurBB) {
-    auto BBIt = Def.find(CurBB);
-    if (BBIt == Def.end())
-      return MemPtr::create(BaseV, VPOffset, *this, LI);
-    auto &BBDefs = BBIt->second;
-
-    auto FindInMap = [&BBDefs, this](Value *BaseV,
-                                     uint64_t VPOffset) -> GCPtr * {
-      auto BaseIt = BBDefs.find(BaseV);
-      if (BaseIt == BBDefs.end())
-        return nullptr;
-      auto OffIt = BaseIt->second.find(VPOffset);
-      if (OffIt == BaseIt->second.end() || OffIt->second.empty())
-        return nullptr;
-      return *OffIt->second.begin();
+    auto FindInMap = [&](Value *Base, uint64_t Offset) -> GCPtr * {
+      auto Values = lookupDefs(Def, CurBB, {Base, static_cast<int>(Offset)});
+      return Values.empty() ? nullptr : Values.front();
     };
 
     GCPtr *Temp = FindInMap(BaseV, VPOffset);
@@ -3545,11 +3544,11 @@ public:
       const DataLayout &DL = M->getDataLayout();
       SrcOffset = EVT->getIndexOffset(DL);
     }
-    if (Def[CurBB][BaseSrc].count(-1)) {
-      auto DefValueAny = *Def[CurBB][BaseSrc][-1].begin();
-      processLoadBase(DefValueAny, LoadPtr, CurBB);
-    }
-    if (SrcOffset < 0 || Def[CurBB][BaseSrc][SrcOffset].size() == 0) {
+    auto Any = lookupDefs(Def, CurBB, {BaseSrc, -1});
+    if (!Any.empty())
+      processLoadBase(Any.front(), LoadPtr, CurBB);
+    auto Values = lookupDefs(Def, CurBB, {BaseSrc, SrcOffset});
+    if (SrcOffset < 0 || Values.empty()) {
       MemPtr *MP = MemPtr::create(BaseSrc, SrcOffset, *this, LI);
       if (MP) {
         LoadPtr->BaseValue[MP].insert(0);
@@ -3557,9 +3556,7 @@ public:
       }
       return;
     }
-    auto DefValue =
-        *Def[CurBB][BaseSrc][SrcOffset].begin();
-    processLoadBase(DefValue, LoadPtr, CurBB);
+    processLoadBase(Values.front(), LoadPtr, CurBB);
   }
 
   void visitLoadInst(LoadInst &I) {
@@ -3719,15 +3716,14 @@ private:
       DenseMap<uint64_t, SmallVector<uint64_t, 8>>;
   DenseMap<StructType *, StructRefOffsetsBySize> StructRefOffsetsCache;
 
-  using DefOffsetMap = DenseMap<int, SmallSetVector<GCPtr *, 8>>;
-  using DefBaseMap = DenseMap<Value *, DefOffsetMap>;
-  using DefBBMap = std::map<BasicBlock *, DefBaseMap>;
   DefBBMap Def;
-  DefBBMap Out;
   DefBBMap In;
 };
 
 static bool skipLargeFunction(Function *F) {
+  if (F->size() > CJPEAMaxBlocks)
+    return true;
+
   uint32_t AllocaCount = 0;
   for (const Instruction &I : F->getEntryBlock()) {
     if (isa<AllocaInst>(I)) {
