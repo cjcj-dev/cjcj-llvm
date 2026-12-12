@@ -50147,6 +50147,48 @@ static SDValue combineFaddCFmul(SDNode *N, SelectionDAG &DAG,
   return DAG.getBitcast(VT, CFmul);
 }
 
+// A factor-two unroll of a sum of quotients exposes independent divisions,
+// even when the additions must stay in source order. Form DIVPD while
+// leaving the reduction scalar. Require adjacent loads so one side of the
+// divide can be packed without another shuffle.
+static SDValue combineOrderedDivisions(SDNode *N, SelectionDAG &DAG,
+                                       const X86Subtarget &Subtarget) {
+  if (N->getValueType(0) != MVT::f64 || !Subtarget.hasSSE2() ||
+      !Subtarget.is64Bit())
+    return SDValue();
+  SDValue Sum = N->getOperand(0), Hi = N->getOperand(1);
+  if (Sum.getOpcode() != ISD::FADD || Hi.getOpcode() != ISD::FDIV ||
+      !Sum.hasOneUse() || !Hi.hasOneUse())
+    return SDValue();
+  SDValue Lo = Sum.getOperand(1);
+  const Function &F = DAG.getMachineFunction().getFunction();
+  if (Lo.getOpcode() != ISD::FDIV || !Lo.hasOneUse() || !F.hasCangjieGC() ||
+      F.hasOptSize() || F.hasFnAttribute(Attribute::NoImplicitFloat) ||
+      F.hasFnAttribute(Attribute::StrictFP) ||
+      !DAG.getTargetLoweringInfo().isOperationLegal(ISD::FDIV, MVT::v2f64))
+    return SDValue();
+  auto *A = dyn_cast<LoadSDNode>(Lo.getOperand(0));
+  auto *B = dyn_cast<LoadSDNode>(Hi.getOperand(0));
+  if (!A || !B || !A->isSimple() || A->getMemoryVT() != MVT::f64 ||
+      B->getMemoryVT() != MVT::f64 ||
+      !DAG.areNonVolatileConsecutiveLoads(B, A, 8, 1))
+    return SDValue();
+
+  SDLoc DL(N);
+  auto Pack = [&](unsigned Idx) {
+    return DAG.getBuildVector(MVT::v2f64, DL,
+                              {Lo.getOperand(Idx), Hi.getOperand(Idx)});
+  };
+  SDValue Div = DAG.getNode(ISD::FDIV, DL, MVT::v2f64, Pack(0), Pack(1));
+  auto Lane = [&](unsigned Idx) {
+    return DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, MVT::f64, Div,
+                       DAG.getVectorIdxConstant(Idx, DL));
+  };
+  SDValue Partial = DAG.getNode(ISD::FADD, SDLoc(Sum), MVT::f64,
+                                Sum.getOperand(0), Lane(0), Sum->getFlags());
+  return DAG.getNode(ISD::FADD, DL, MVT::f64, Partial, Lane(1), N->getFlags());
+}
+
 /// Do target-specific dag combines on floating-point adds/subs.
 static SDValue combineFaddFsub(SDNode *N, SelectionDAG &DAG,
                                const X86Subtarget &Subtarget) {
@@ -55166,6 +55208,10 @@ SDValue X86TargetLowering::PerformDAGCombine(SDNode *N,
   case ISD::STRICT_UINT_TO_FP:
     return combineUIntToFP(N, DAG, Subtarget);
   case ISD::FADD:
+    if (DCI.isBeforeLegalizeOps())
+      if (SDValue Div = combineOrderedDivisions(N, DAG, Subtarget))
+        return Div;
+    LLVM_FALLTHROUGH;
   case ISD::FSUB:           return combineFaddFsub(N, DAG, Subtarget);
   case X86ISD::VFCMULC:
   case X86ISD::VFMULC:      return combineFMulcFCMulc(N, DAG, Subtarget);

@@ -10186,6 +10186,112 @@ PreservedAnalyses SLPVectorizerPass::run(Function &F, FunctionAnalysisManager &A
   return PA;
 }
 
+namespace {
+// A conditional bit set followed by an early exit on a full mask:
+//   if (pred) { mask |= bit; if (mask == full) break; }
+struct MaskUpdate {
+  BranchInst *Test;
+  BinaryOperator *Set;
+  BasicBlock *Exit;
+  PHINode *Result;
+  uint64_t Bit;
+
+  bool matchUpdate(BasicBlock *BB, BasicBlock *Join) {
+    Test = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Test || !Test->isConditional() || Test->getSuccessor(1) != Join ||
+        !isa<FCmpInst>(Test->getCondition()) ||
+        !Test->getCondition()->hasOneUse())
+      return false;
+    BasicBlock *Then = Test->getSuccessor(0);
+    auto *Br = dyn_cast<BranchInst>(Then->getTerminator());
+    if (Then->getSinglePredecessor() != BB || Then->sizeWithoutDebug() != 3 ||
+        !Br || !Br->isConditional() || Br->getSuccessor(1) != Join ||
+        !Join->hasNPredecessors(2) || !isa<PHINode>(Join->front()))
+      return false;
+    Exit = Br->getSuccessor(0);
+    Result = cast<PHINode>(&Join->front());
+    Set = dyn_cast<BinaryOperator>(Result->getIncomingValueForBlock(Then));
+    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+    return Set && Set->getParent() == Then && Set->hasNUses(2) &&
+           match(Set, m_Or(m_Specific(Result->getIncomingValueForBlock(BB)),
+                           m_ConstantInt(Bit))) &&
+           (Bit == 1 || Bit == 2) && Cmp && Cmp->getParent() == Then &&
+           Cmp->hasOneUse() && Cmp->getPredicate() == ICmpInst::ICMP_EQ &&
+           Cmp->getOperand(0) == Set &&
+           match(Cmp->getOperand(1), m_SpecificInt(3));
+  }
+};
+} // namespace
+
+// Expose independent FP recurrences to the normal SLP tree builder. Starting
+// at zero, the loop can never start an iteration with a full mask. Once the
+// first test fills it, setting the other bit cannot change the exit value.
+static bool combineMaskUpdates(Loop *L, TargetTransformInfo &TTI) {
+  if (L->getNumBlocks() != 5 || !L->isInnermost() || !L->getLoopPreheader())
+    return false;
+  BasicBlock *Header = L->getHeader();
+  BasicBlock *Latch = L->getLoopLatch();
+  auto *Br = dyn_cast<BranchInst>(Header->getTerminator());
+  if (!Latch || !Br || !Br->isConditional())
+    return false;
+  BasicBlock *Mid = Br->getSuccessor(1);
+  MaskUpdate A, B;
+  if (!L->contains(Mid) || !A.matchUpdate(Header, Mid) ||
+      !B.matchUpdate(Mid, Latch) || A.Bit == B.Bit || A.Exit != B.Exit ||
+      L->contains(A.Exit) || !A.Result->hasNUses(2) ||
+      B.Set->getOperand(0) != A.Result || isa<PHINode>(B.Result->getNextNode()))
+    return false;
+  auto *Mask = dyn_cast<PHINode>(A.Set->getOperand(0));
+  if (!Mask || Mask->getParent() != Header ||
+      Mask->getNumIncomingValues() != 2 ||
+      !match(Mask->getIncomingValueForBlock(L->getLoopPreheader()), m_Zero()) ||
+      Mask->getIncomingValueForBlock(Latch) != B.Result)
+    return false;
+  for (PHINode &Phi : A.Exit->phis())
+    if (Phi.getIncomingValueForBlock(A.Set->getParent()) !=
+        Phi.getIncomingValueForBlock(B.Set->getParent()))
+      return false;
+
+  auto *First = cast<FCmpInst>(A.Test->getCondition());
+  auto *Second = cast<FCmpInst>(B.Test->getCondition());
+  Type *Ty = First->getOperand(0)->getType();
+  if (First->getParent() != Header || Second->getParent() != Mid ||
+      Second->getOperand(0)->getType() != Ty ||
+      First->getPredicate() != Second->getPredicate() ||
+      !TTI.isTypeLegal(FixedVectorType::get(Ty, 2)))
+    return false;
+
+  // Only speculate ordinary FP arithmetic. In particular, constrained FP
+  // operations, memory accesses and extra merge PHIs must stay conditional.
+  auto H = Header->getFirstNonPHI()->getIterator();
+  for (Instruction &I : *Mid) {
+    if (&I == A.Result || &I == Second || &I == B.Test)
+      continue;
+    if (!isa<BinaryOperator>(I) || I.getType() != Ty ||
+        !I.isSameOperationAs(&*H) || !isSafeToSpeculativelyExecute(&I))
+      return false;
+    ++H;
+  }
+  if (&*H != First)
+    return false;
+  for (Instruction &I : make_early_inc_range(*Mid))
+    if (&I != A.Result && &I != B.Test)
+      I.moveBefore(A.Test);
+
+  IRBuilder<> Builder(A.Test);
+  Value *Bits = PoisonValue::get(FixedVectorType::get(Builder.getInt1Ty(), 2));
+  Bits = Builder.CreateInsertElement(Bits, Second, B.Bit - 1);
+  Bits = Builder.CreateInsertElement(Bits, First, A.Bit - 1);
+  // The second comparison may be poison on a first-test exit.
+  Bits = Builder.CreateFreeze(Bits);
+  Bits = Builder.CreateBitCast(Bits, Builder.getIntNTy(2));
+  A.Set->setOperand(1, Builder.CreateZExtOrTrunc(Bits, Mask->getType()));
+  // Preserve the CFG for SLP. SimplifyCFG will fold the constant branches.
+  A.Test->setCondition(Builder.getTrue());
+  B.Test->setCondition(Builder.getFalse());
+  return true;
+}
+
 bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
                                 TargetTransformInfo *TTI_,
                                 TargetLibraryInfo *TLI_, AAResults *AA_,
@@ -10222,6 +10328,14 @@ bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
     return false;
 
   LLVM_DEBUG(dbgs() << "SLP: Analyzing blocks in " << F.getName() << ".\n");
+
+  if (CJPipeline && F.hasCangjieGC() && !F.hasOptSize() &&
+      !F.hasFnAttribute(Attribute::StrictFP) && DL->isLittleEndian())
+    for (Loop *L : LI->getLoopsInPreorder())
+      if (combineMaskUpdates(L, *TTI)) {
+        SE->forgetLoop(L);
+        Changed = true;
+      }
 
   // Use the bottom up slp vectorizer to construct chains that start with
   // store instructions.

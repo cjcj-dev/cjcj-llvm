@@ -32,6 +32,7 @@
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -253,6 +254,89 @@ static bool hasFoldableInductionUses(Loop *L, ScalarEvolution &SE) {
   return Shifts >= 2 || Tests >= 2;
 }
 
+// In a two-ended traversal the latch compares the advancing indices, but
+// a bounds check in the header can still give a small constant trip limit.
+// Partial unrolling keeps both indices live and can create a separate
+// address recurrence for each copy. Full unrolling folds one side to
+// constant offsets and exposes redundant bounds checks to simplification.
+static bool hasBoundedOpposingIndices(Loop *L, ScalarEvolution &SE) {
+  BasicBlock *Header = L->getHeader();
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!L->isInnermost() || !Latch || Header == Latch ||
+      !L->isLoopExiting(Header) || !L->isLoopExiting(Latch))
+    return false;
+  unsigned Limit = SE.getSmallConstantTripCount(L, Header);
+  if (!Limit || Limit > 16)
+    return false;
+
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!Br || !Br->isConditional())
+    return false;
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || Cmp->isEquality())
+    return false;
+  auto IsIndex = [&](Value *Next, bool Descending) {
+    auto *Add = dyn_cast<BinaryOperator>(Next);
+    if (!Add || Add->getOpcode() != Instruction::Add)
+      return false;
+    auto *Step = dyn_cast<ConstantInt>(Add->getOperand(1));
+    if (!Step || !(Descending ? Step->isMinusOne() : Step->isOne()))
+      return false;
+    auto *Phi = dyn_cast<PHINode>(Add->getOperand(0));
+    return Phi && Phi->getParent() == Header &&
+           Phi->getIncomingValueForBlock(Latch) == Add &&
+           llvm::any_of(Phi->users(), [](User *U) {
+             return isa<GetElementPtrInst>(U);
+           });
+  };
+  if (!IsIndex(Cmp->getOperand(0), /*Descending=*/false) ||
+      !IsIndex(Cmp->getOperand(1), /*Descending=*/true))
+    return false;
+  for (BasicBlock *BB : L->blocks())
+    for (Instruction &I : *BB)
+      if (isa<CallBase>(I) && !isa<DbgInfoIntrinsic>(I))
+        return false;
+  return true;
+}
+
+// Expose a pair of independent divisions to instruction selection without
+// making multiple accumulators or changing the order of the reduction.
+static bool hasOrderedDivisionSum(Loop *L, ScalarEvolution &SE,
+                                  const TargetTransformInfo &TTI) {
+  BasicBlock *BB = L->getHeader();
+  if (L->getNumBlocks() != 1)
+    return false;
+  LoadInst *Load = nullptr;
+  for (Instruction &I : *BB) {
+    if (auto *LI = dyn_cast<LoadInst>(&I)) {
+      if (Load || !LI->isSimple() || !LI->getType()->isDoubleTy())
+        return false;
+      Load = LI;
+    } else if (I.mayHaveSideEffects() || isa<CallBase>(I)) {
+      return false;
+    }
+  }
+  if (!Load || !Load->hasOneUse())
+    return false;
+  auto *Div = dyn_cast<BinaryOperator>(*Load->user_begin());
+  if (!Div || Div->getParent() != BB || Div->getOpcode() != Instruction::FDiv ||
+      Div->getOperand(0) != Load || !Div->hasOneUse())
+    return false;
+  auto *Sum = dyn_cast<BinaryOperator>(*Div->user_begin());
+  if (!Sum || Sum->getParent() != BB || Sum->getOpcode() != Instruction::FAdd ||
+      Sum->getOperand(1) != Div || Sum->hasAllowReassoc())
+    return false;
+  auto *Acc = dyn_cast<PHINode>(Sum->getOperand(0));
+  if (!Acc || Acc->getParent() != BB || !Acc->hasOneUse() ||
+      Acc->getIncomingValueForBlock(BB) != Sum)
+    return false;
+  auto *Ptr = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Load->getPointerOperand()));
+  return Ptr && Ptr->getLoop() == L && Ptr->isAffine() &&
+         Ptr->getStepRecurrence(SE) == SE.getConstant(Ptr->getType(), 8) &&
+         TTI.isTypeLegal(FixedVectorType::get(Load->getType(), 2)) &&
+         !isa<SCEVCouldNotCompute>(SE.getBackedgeTakenCount(L));
+}
+
 // At O2 the CJ pipeline places a backedge poll unless the iteration
 // count fits in 16 bits. Amortize that poll in long, counted inner loops.
 static bool isCJCountedPollLoop(Loop *L, ScalarEvolution &SE, int OptLevel) {
@@ -310,9 +394,12 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
   TTI.getUnrollingPreferences(L, SE, UP, &ORE);
 
   if (CJPipeline && OptLevel == 2 && UP.Threshold == UnrollThresholdDefault &&
-      L->getHeader()->getParent()->hasCangjieGC() &&
-      hasFoldableInductionUses(L, SE))
-    UP.Threshold = 768;
+      L->getHeader()->getParent()->hasCangjieGC()) {
+    if (hasFoldableInductionUses(L, SE))
+      UP.Threshold = 768;
+    else if (hasBoundedOpposingIndices(L, SE))
+      UP.Threshold = UnrollThresholdAggressive;
+  }
 
   // For bit extraction the generic budget allows useful partial unrolling
   // without forcing a factor or adding a runtime-unroll preference.
@@ -324,6 +411,15 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
     } else if (hasRepeatedInductionBitExtracts(L, SE)) {
       UP.PartialThreshold = DefaultPartialThreshold;
     }
+  }
+
+  if (CJPipeline && OptLevel == 2 && UP.PartialThreshold && UP.MaxCount >= 2 &&
+      L->getHeader()->getParent()->hasCangjieGC() &&
+      !L->getHeader()->getParent()->hasFnAttribute(Attribute::StrictFP) &&
+      hasOrderedDivisionSum(L, SE, TTI)) {
+    UP.Runtime = true;
+    UP.DefaultUnrollRuntimeCount = 2;
+    UP.PartialThreshold = std::max(UP.PartialThreshold, DefaultPartialThreshold);
   }
 
   // Apply size attributes

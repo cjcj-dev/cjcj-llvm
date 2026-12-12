@@ -86,6 +86,10 @@
 using namespace llvm;
 using namespace PatternMatch;
 
+namespace llvm {
+extern cl::opt<bool> CJPipeline;
+}
+
 #define DEBUG_TYPE "indvars"
 
 STATISTIC(NumWidened     , "Number of indvars widened");
@@ -1881,6 +1885,73 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
   return Changed;
 }
 
+// Break the long dependency through a constant remainder in a modular affine
+// recurrence. For f(x) = (A*x + B) % M, four rotating IVs can advance by
+// f^4 instead of waiting for the preceding multiply and remainder each time.
+static bool interleaveModularIV(Loop *L, ScalarEvolution &SE) {
+  Function *F = L->getHeader()->getParent();
+  if (!CJPipeline || !F->hasCangjieGC() || F->hasOptSize() ||
+      !L->isInnermost() || !L->getCanonicalInductionVariable())
+    return false;
+  BasicBlock *Latch = L->getLoopLatch();
+  BasicBlock *Preheader = L->getLoopPreheader();
+  for (PHINode &IV : L->getHeader()->phis()) {
+    if (!IV.getType()->isIntegerTy(32) || !IV.hasOneUse())
+      continue;
+    Value *Next = IV.getIncomingValueForBlock(Latch);
+    uint64_t A, B, M;
+    auto Mul = m_ExtractValue<0>(m_Intrinsic<Intrinsic::umul_with_overflow>(
+        m_Specific(&IV), m_ConstantInt(A)));
+    auto Add = m_ExtractValue<0>(m_Intrinsic<Intrinsic::uadd_with_overflow>(
+        Mul, m_ConstantInt(B)));
+    if (!match(Next, m_URem(Add, m_ConstantInt(M))) || M < 2 ||
+        isPowerOf2_64(M) || A < 2 || !isUInt<32>(A * (M - 1) + B))
+      continue;
+
+    constexpr unsigned Width = 4;
+    unsigned MaxTrips = SE.getSmallConstantMaxTripCount(L);
+    if (MaxTrips && MaxTrips <= 2 * Width)
+      continue;
+
+    // Reduce coefficients after every composition. All products fit i64
+    // because the input constants and the residues fit i32.
+    uint64_t Scale = A, Offset = B;
+    for (unsigned I = 1; I < Width; ++I) {
+      Scale = (Scale * A) % M;
+      Offset = (Offset * A + B) % M;
+    }
+    if (!isUInt<32>(Scale * (M - 1) + Offset))
+      continue;
+
+    // The initial input need not be a residue. Reproduce the low 32 bits
+    // of both original operations and leave their overflow flags and exits
+    // intact. Every subsequent input lies in [0, M).
+    SE.forgetLoop(L);
+    IRBuilder<> Builder(Preheader->getTerminator());
+    Value *Seed = Builder.CreateFreeze(IV.getIncomingValueForBlock(Preheader));
+    IV.setIncomingValueForBlock(Preheader, Seed);
+    auto Advance = [&](Value *X, uint64_t Factor, uint64_t Bias) {
+      Value *Product = Builder.CreateMul(X, Builder.getInt32(Factor));
+      Value *Sum = Builder.CreateAdd(Product, Builder.getInt32(Bias));
+      return Builder.CreateURem(Sum, Builder.getInt32(M));
+    };
+    PHINode *Lanes[Width];
+    for (PHINode *&Lane : Lanes) {
+      Seed = Advance(Seed, A, B);
+      Lane = PHINode::Create(IV.getType(), 2, "mod.iv", &IV);
+      Lane->addIncoming(Seed, Preheader);
+    }
+    for (unsigned I = 1; I < Width; ++I)
+      Lanes[I - 1]->addIncoming(Lanes[I], Latch);
+    Builder.SetInsertPoint(Latch->getTerminator());
+    Lanes[Width - 1]->addIncoming(Advance(Lanes[0], Scale, Offset), Latch);
+    Next->replaceAllUsesWith(Lanes[0]);
+    cast<Instruction>(Next)->eraseFromParent();
+    return true;
+  }
+  return false;
+}
+
 //===----------------------------------------------------------------------===//
 //  IndVarSimplify driver. Manage several subpasses of IV simplification.
 //===----------------------------------------------------------------------===//
@@ -2051,6 +2122,8 @@ bool IndVarSimplify::run(Loop *L) {
   // trip count and therefore can further simplify exit values in addition to
   // rewriteLoopExitValues.
   Changed |= rewriteFirstIterationLoopExitValues(L);
+
+  Changed |= interleaveModularIV(L, *SE);
 
   // Clean up dead instructions.
   Changed |= DeleteDeadPHIs(L->getHeader(), TLI, MSSAU.get());
