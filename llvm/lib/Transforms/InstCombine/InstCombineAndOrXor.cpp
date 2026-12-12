@@ -1783,6 +1783,25 @@ Instruction *InstCombinerImpl::visitAnd(BinaryOperator &I) {
 
   const APInt *C;
   if (match(Op1, m_APInt(C))) {
+    // Let K be the lowest bit in the mask. If D <= K + 1, then
+    // (X urem D) & Mask is zero unless D == K + 1. Expose a constant
+    // divisor so the remainder can be computed independently of D.
+    if (Ty->isIntegerTy() &&
+        match(Op0, m_OneUse(m_URem(m_Value(X), m_Value(Y)))) &&
+        !isa<Constant>(Y)) {
+      APInt K = *C & -*C;
+      APInt MaxD = computeKnownBits(Y, 0, &I).getMaxValue();
+      if (MaxD.ule(K))
+        return replaceInstUsesWith(I, ConstantInt::get(Ty, 0));
+      if (MaxD == K + 1 && !MinimizeSize && !I.getFunction()->hasOptSize()) {
+        Constant *Divisor = ConstantInt::get(Ty, MaxD);
+        Value *Rem = Builder.CreateURem(X, Divisor);
+        Value *Masked = Builder.CreateAnd(Rem, K);
+        Value *IsMax = Builder.CreateICmpEQ(Y, Divisor);
+        return SelectInst::Create(IsMax, Masked, ConstantInt::get(Ty, 0));
+      }
+    }
+
     const APInt *XorC;
     if (match(Op0, m_OneUse(m_Xor(m_Value(X), m_APInt(XorC))))) {
       // (X ^ C1) & C2 --> (X & C2) ^ (C1&C2)
