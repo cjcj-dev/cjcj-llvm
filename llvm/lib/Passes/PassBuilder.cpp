@@ -1167,8 +1167,9 @@ static void addCangjieFrontendPasses(ModulePassManager &MPM,
                                      OptimizationLevel Level) {
   // Check allocation sizes even on targets where CJIRVerifier is skipped.
   MPM.addPass(CJAllocationSizeCheck());
-  // Normalize load/store/debug-only spill slots before verifying frontend IR.
-  MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
+  // Keep dbg.declare stack locations through statepoint rewriting at O0.
+  if (Level != OptimizationLevel::O0)
+    MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
   MPM.addPass(CJIRVerifier());
   if (Level.getSpeedupLevel() >= 2)
     MPM.addPass(createModuleToFunctionPassAdaptor(InsertCJTBAA()));

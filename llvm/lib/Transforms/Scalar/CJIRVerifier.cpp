@@ -51,6 +51,7 @@
 #include "llvm/Transforms/Scalar/CJRuntimeLowering.h"
 #include "llvm/Transforms/Scalar/ReflectionInfo.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 
 #include <algorithm>
 #include <cassert>
@@ -59,6 +60,10 @@
 
 using namespace llvm;
 using namespace cangjie;
+
+namespace llvm {
+extern cl::opt<bool> CJPipeline;
+}
 
 #define Assert(C, ...)                                                         \
   do {                                                                         \
@@ -2413,10 +2418,6 @@ private:
   // failing condition was a safepoint-capable call between the store and the
   // reload.  Sticky within one memcpy/memmove evaluation; the memcpy case
   // clears it before classifying.  Used only to sharpen the diagnostic.
-  // After PromotePass runs immediately before this verifier in
-  // --cangjie-pipeline, load/store/dbg-only slots are already SSA Arguments,
-  // so this path is dead for those slots.  It remains for unpromotable
-  // allocas (bitcast/memcpy users) and for `-passes=cj-ir-verifier` alone.
   bool LastHeapRootRejectWasSafepointStale = false;
 
   bool isBarrieredHeapRefResult(Value *Base) {
@@ -2447,17 +2448,8 @@ private:
       return true;
 
     if (auto *LI = dyn_cast<LoadInst>(Base)) {
-      // A non-volatile reload of an AS1 pointer from an AS0 static spill slot
-      // is bit-identical to a canonical root only when the slot's stored value
-      // provably *is* such a root and cannot have gone stale.  A relocating GC
-      // (zBarrier.inline.hpp load barrier) rewrites SSA roots at safepoints,
-      // but not memory slots, so a safepoint-capable call between the store
-      // and the reload would leave the reloaded pointer at its pre-move
-      // address.  Require: the slot holds exactly i8 addrspace(1)*, every user
-      // is a load/store/dbg/lifetime, every store's value is itself a
-      // canonical root, every store dominates this load, and no
-      // safepoint-capable call lies on any store-to-load path.  Bare loads
-      // from heap slots (AS1 pointer operand) stay rejected.
+      // Require a private AS0 spill slot whose stores all dominate the reload
+      // and supply canonical AS1 roots. Bare loads from heap slots stay rejected.
       if (LI->isVolatile() || LI->getPointerAddressSpace() != 0)
         return false;
       Value *Ptr = LI->getPointerOperand()->stripPointerCasts();
@@ -2499,6 +2491,14 @@ private:
       for (StoreInst *SI : Stores)
         if (!DT.dominates(SI, LI))
           return false;
+
+      // At O0 the Cangjie pipeline keeps promotable slots for dbg.declare.
+      // CJRewriteStatepoint records live scalar reference slots in struct-live
+      // so the GC can update them across calls. Standalone verification has
+      // no such guarantee.
+      if (CJPipeline && !AI->isArrayAllocation() && isAllocaPromotable(AI))
+        return true;
+
       SmallVector<Instruction *, 4> FreshnessAnchors;
       llvm::append_range(FreshnessAnchors, Stores);
       if (hasSafepointCapableCallBeforeLoad(FreshnessAnchors, *LI, DT)) {
