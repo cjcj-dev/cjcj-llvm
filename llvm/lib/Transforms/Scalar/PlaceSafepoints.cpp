@@ -63,6 +63,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -345,6 +346,64 @@ static bool containsUnconditionalCallSafepoint(Loop *L, BasicBlock *Header,
   return false;
 }
 
+// SCEV cannot express a bisection as an add recurrence. Recognize a
+// rotated search with a loop-carried midpoint. On each incoming edge of
+// the latch exactly one endpoint moves past the midpoint. The signed
+// latch test rejects empty intervals, so the number of remaining elements
+// at least halves on every backedge.
+static unsigned getBisectionTripBound(Loop *L, BasicBlock *Latch) {
+  using namespace PatternMatch;
+  BasicBlock *Pre = L->getLoopPreheader();
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!Pre || L->getLoopLatch() != Latch || !Br || !Br->isConditional() ||
+      !L->isLoopExiting(Latch))
+    return 0;
+
+  ICmpInst::Predicate Pred;
+  PHINode *NextLo, *NextHi;
+  if (!match(Br->getCondition(), m_ICmp(Pred, bind_ty<PHINode>(NextLo),
+                                        bind_ty<PHINode>(NextHi))) ||
+      NextLo->getParent() != Latch || NextHi->getParent() != Latch ||
+      NextLo->getNumIncomingValues() != 2)
+    return 0;
+  if (Br->getSuccessor(1) == L->getHeader())
+    Pred = ICmpInst::getInversePredicate(Pred);
+  if (Pred != ICmpInst::ICMP_SLE)
+    return 0;
+
+  // Identify the unchanged endpoints and the midpoint on the two edges.
+  BasicBlock *Left = NextLo->getIncomingBlock(0);
+  BasicBlock *Right = NextLo->getIncomingBlock(1);
+  if (isa<PHINode>(NextLo->getIncomingValue(1)))
+    std::swap(Left, Right);
+  auto *Lo = dyn_cast<PHINode>(NextLo->getIncomingValueForBlock(Left));
+  auto *Hi = dyn_cast<PHINode>(NextHi->getIncomingValueForBlock(Right));
+  PHINode *Mid;
+  if (!Lo || !Hi || Lo->getParent() != L->getHeader() ||
+      Hi->getParent() != L->getHeader() ||
+      !match(NextLo->getIncomingValueForBlock(Right),
+             m_Add(bind_ty<PHINode>(Mid), m_One())) ||
+      Mid->getParent() != L->getHeader() ||
+      !match(NextHi->getIncomingValueForBlock(Left),
+             m_Add(m_Specific(Mid), m_AllOnes())) ||
+      Lo->getIncomingValueForBlock(Latch) != NextLo ||
+      Hi->getIncomingValueForBlock(Latch) != NextHi ||
+      !match(Mid->getIncomingValueForBlock(Latch),
+             m_AShr(m_c_Add(m_Specific(NextLo), m_Specific(NextHi)), m_One())))
+    return 0;
+
+  const APInt *First, *Last, *Center;
+  if (!match(Lo->getIncomingValueForBlock(Pre), m_APInt(First)) ||
+      !match(Hi->getIncomingValueForBlock(Pre), m_APInt(Last)) ||
+      !match(Mid->getIncomingValueForBlock(Pre), m_APInt(Center)) ||
+      First->isNegative() || First->ugt(*Last) ||
+      Last->getActiveBits() + 2 > Last->getBitWidth() ||
+      *Center != (*First + *Last).lshr(1))
+    return 0;
+  // Twice Last fits in the signed type, as do Mid +/- 1.
+  return (*Last - *First + 1).getActiveBits();
+}
+
 static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
                                       BasicBlock *Pred, APInt &LoopCount,
                                       unsigned TripWidth) {
@@ -364,24 +423,29 @@ static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
     }
   }
 
-  const SCEV *MaxTrips = SE->getConstantMaxBackedgeTakenCount(L);
-  if (!isa<SCEVCouldNotCompute>(MaxTrips)) {
-    APInt LCount = SE->getUnsignedRange(MaxTrips).getUnsignedMax();
-    APInt SumCount(64, LCount.getZExtValue() * MaxSubLoopCount.getZExtValue());
-    if (SumCount.isIntN(TripWidth)) {
-      LoopCount = SumCount;
-      return true;
-    }
-  }
+  auto FitsBudget = [&](const SCEV *Backedges) {
+    if (isa<SCEVCouldNotCompute>(Backedges))
+      return false;
+    APInt Count = SE->getUnsignedRange(Backedges).getUnsignedMax();
+    if (!Count.isIntN(64))
+      return false;
+    bool Overflow;
+    APInt Trips = Count.zextOrTrunc(64).uadd_ov(APInt(64, 1), Overflow);
+    if (Overflow)
+      return false;
+    LoopCount = Trips.umul_ov(MaxSubLoopCount, Overflow);
+    return !Overflow && (LoopCount - 1).isIntN(TripWidth);
+  };
+  if (FitsBudget(SE->getConstantMaxBackedgeTakenCount(L)))
+    return true;
 
   if (L->isLoopExiting(Pred)) {
-    const SCEV *MaxExec = SE->getExitCount(L, Pred);
-    if (!isa<SCEVCouldNotCompute>(MaxExec)) {
-      APInt LCount = SE->getUnsignedRange(MaxExec).getUnsignedMax();
-      APInt SumCount(64, LCount.getZExtValue() * MaxSubLoopCount.getZExtValue());
-      if (SumCount.isIntN(TripWidth)) {
-        LoopCount = SumCount;
-        return true;
+    if (FitsBudget(SE->getExitCount(L, Pred)))
+      return true;
+    if (L->isInnermost()) {
+      if (unsigned Trips = getBisectionTripBound(L, Pred)) {
+        LoopCount = APInt(64, Trips);
+        return (LoopCount - 1).isIntN(TripWidth);
       }
     }
     if (!CJAggressiveSafepoint)
@@ -499,6 +563,15 @@ bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
     if (!AllBackedges) {
       APInt LoopCount(64, 1);
       if (CJPipeline) {
+        // Subloops are visited first. An unsplit latch poll also runs on
+        // exit, so a dominating poll inside this loop covers every path
+        // from the header to this backedge, including the first iteration.
+        if (!SplitBackedge && !L->isInnermost() &&
+            llvm::any_of(PollLocations, [&](Instruction *Poll) {
+              BasicBlock *BB = Poll->getParent();
+              return L->contains(BB) && DT->dominates(BB, Pred);
+            }))
+          continue;
         if (mustBeCJFiniteCountedLoop(L, SE, Pred, LoopCount, TripWidth)) {
           LLVM_DEBUG(dbgs() << "skipping safepoint placement in finite loop\n");
           FiniteExecution++;
