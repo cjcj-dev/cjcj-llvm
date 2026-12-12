@@ -18,6 +18,9 @@ target triple = "x86_64-unknown-linux-gnu"
 ; CHECK: %cj.read.inheap.first.start = load i64
 ; CHECK-NOT: %cj.read.inheap.first.start{{[0-9]+}} = load
 ; CHECK: br i1 %cj.read.inheap.first.hit, label %loadFast{{[0-9]*}}, label %cj.read.inheap.scan{{[0-9]*}}, !prof ![[BW:[0-9]+]]
+; CHECK: br i1 {{.*}}, label %gcNoMarked, label %gcMarked, !prof ![[BW]]
+; CHECK: call {{.*}}@CJ_MCC_LoadBarrierOnOopFieldPreloaded
+; CHECK: call {{.*}}@CJ_MCC_ReadRefField
 ; CHECK: %cj.inheap.known = phi i1 {{.*}}false
 ; CHECK-NOT: %cj.read.inheap.first.start{{[0-9]+}} = load
 ; CHECK: br i1 %cj.inheap.known, label %loadFast{{[0-9]*}}, label %loadAccessor{{[0-9]*}}, !prof ![[BW]]

@@ -341,14 +341,20 @@ static Function *getHeapRangeScanSlow(Module *M, const Function &Caller) {
   return F;
 }
 
+static Value *loadFirstHeapBound(IRBuilder<> &B, Module *M, StringRef TableName,
+                                 const Twine &Name = "") {
+  auto *Ty = ArrayType::get(B.getInt64Ty(), kCjHeapRangeCap);
+  Constant *Table = M->getOrInsertGlobal(TableName, Ty);
+  Value *Zero = B.getInt64(0);
+  return B.CreateLoad(B.getInt64Ty(),
+                      B.CreateInBoundsGEP(Ty, Table, {Zero, Zero}), Name);
+}
+
 static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *PlaceI,
                                    const Twine &Name,
-                                   bool CompareBounds = false) {
+                                   bool CompareBounds = false,
+                                   Value *InteriorHit = nullptr) {
   LLVMContext &C = M->getContext();
-  Type *I64 = Type::getInt64Ty(C);
-  ArrayType *ArrTy = ArrayType::get(I64, kCjHeapRangeCap);
-  Constant *Starts = M->getOrInsertGlobal("g_cjHeapRangeStart", ArrTy);
-  Constant *Ends = M->getOrInsertGlobal("g_cjHeapRangeEnd", ArrTy);
 
   // Keep the decision at this helper's original read/store call sites.
   BasicBlock *Entry = Builder.GetInsertBlock();
@@ -357,14 +363,18 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
   BasicBlock *Done = Entry->splitBasicBlock(ResumeAt, Name + ".done");
   BasicBlock *Scan = BasicBlock::Create(C, Name + ".scan", F, Done);
   Entry->getTerminator()->eraseFromParent();
-  Builder.SetInsertPoint(Entry);
-  Value *Zero = Builder.getInt64(0);
-  Value *FirstStart = Builder.CreateLoad(
-      I64, Builder.CreateInBoundsGEP(ArrTy, Starts, {Zero, Zero}),
-      Name + ".first.start");
-  Value *FirstEnd = Builder.CreateLoad(
-      I64, Builder.CreateInBoundsGEP(ArrTy, Ends, {Zero, Zero}),
-      Name + ".first.end");
+  BasicBlock *Probe = Entry;
+  if (InteriorHit) {
+    Probe = BasicBlock::Create(C, Name + ".check", F, Scan);
+    Builder.SetInsertPoint(Entry);
+    Builder.CreateCondBr(InteriorHit, Done, Probe,
+                         MDBuilder(C).createBranchWeights(2000, 1));
+  }
+  Builder.SetInsertPoint(Probe);
+  Value *FirstStart = loadFirstHeapBound(Builder, M, "g_cjHeapRangeStart",
+                                         Name + ".first.start");
+  Value *FirstEnd = loadFirstHeapBound(Builder, M, "g_cjHeapRangeEnd",
+                                       Name + ".first.end");
   // Multiple checks in an x86 loop or its peeled prefix compete with loop
   // operands for registers. Direct comparisons can use memory operands and
   // leave the slot address live for the subsequent load or store.
@@ -393,8 +403,11 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
   Builder.CreateBr(Done);
 
   Builder.SetInsertPoint(ResumeAt);
-  PHINode *In = Builder.CreatePHI(Builder.getInt1Ty(), 2, Name + ".result");
-  In->addIncoming(Builder.getTrue(), Entry);
+  PHINode *In = Builder.CreatePHI(Builder.getInt1Ty(), InteriorHit ? 3 : 2,
+                                 Name + ".result");
+  if (InteriorHit)
+    In->addIncoming(Builder.getTrue(), Entry);
+  In->addIncoming(Builder.getTrue(), Probe);
   In->addIncoming(Slow, Scan);
   return In;
 }
@@ -1663,6 +1676,7 @@ struct SlotDomainCache {
   DenseMap<CallInst *, CallInst *> LeaderOf;
   DenseMap<CallInst *, Decision> Decisions;
   DenseMap<CallInst *, Value *> LoopDomains;
+  DenseMap<CallInst *, Value *> InteriorHits;
   bool CompareBounds = false;
 
   void record(CallInst *CI, BasicBlock *Join, BasicBlock *Plain) {
@@ -1696,6 +1710,40 @@ struct SlotDomainCache {
     return D.InHeap;
   }
 };
+
+// A varying inbounds slot shares its allocation with the base, but the base
+// can be one past it. Strict interior membership proves a heap hit even in
+// that case. On a miss, test the actual slot at the access, including the
+// first reservation. Only the table loads and arithmetic are speculative.
+static Value *getLoopInteriorHit(Loop &L, BasicBlock *Pre, Value *Key,
+                                 Value *Slot) {
+  auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
+  if (!GEP || !GEP->isInBounds() || GEP->getPointerOperand() != Key ||
+      !L.contains(GEP) || GEP->hasAllConstantIndices())
+    return nullptr;
+
+  // Statepoint rewriting can rematerialize a constant payload offset
+  // inside the loop. Check the payload itself, never the owner of a
+  // non-inbounds GEP.
+  if (!L.isLoopInvariant(Key)) {
+    auto *Payload = dyn_cast<GetElementPtrInst>(Key);
+    if (!Payload || !Payload->hasOneUse() || !Payload->hasAllConstantIndices() ||
+        !L.isLoopInvariant(Payload->getPointerOperand()))
+      return nullptr;
+    Payload->moveBefore(Pre->getTerminator());
+  }
+
+  // The comparison and the slot must use the same base even for undef.
+  IRBuilder<> B(Pre->getTerminator());
+  Value *Base = B.CreateFreeze(Key, "cj.loop.base");
+  GEP->setOperand(0, Base);
+  Value *Addr = B.CreatePtrToInt(Base, B.getInt64Ty());
+  Module *M = Pre->getModule();
+  Value *Start = loadFirstHeapBound(B, M, "g_cjHeapRangeStart");
+  Value *End = loadFirstHeapBound(B, M, "g_cjHeapRangeEnd");
+  return B.CreateAnd(B.CreateICmpUGT(Addr, Start), B.CreateICmpULT(Addr, End),
+                     "cj.loop.interior");
+}
 
 // Pair each reference access with the nearest dominating access to the same
 // object. A statically proven leader proves its follower (no CFG change); an
@@ -1786,12 +1834,19 @@ static void analyzeSlotDomainLeaders(Function &F,
     if (!LI)
       LI.emplace(*DT);
     Loop *L = LI->getLoopFor(CI->getParent());
-    if (!L || L->getHeader() != CI->getParent() || !L->isLoopInvariant(Key))
+    if (!L)
       continue;
     BasicBlock *Pre = L->getLoopPreheader();
-    if (!Pre || !isa<BranchInst>(Pre->getTerminator()) ||
-        (Key != Slot && !getKnownSlotExtent(Key, DL)))
+    if (!Pre || !isa<BranchInst>(Pre->getTerminator()))
       continue;
+
+    if (L->getHeader() != CI->getParent() || !L->isLoopInvariant(Key) ||
+        (Key != Slot && !getKnownSlotExtent(Key, DL))) {
+      if (Read)
+        if (Value *Hit = getLoopInteriorHit(*L, Pre, Key, Slot))
+          Domains.InteriorHits[CI] = Hit;
+      continue;
+    }
     if (llvm::all_of(make_range(CI->getParent()->begin(), CI->getIterator()),
                      [](Instruction &I) {
                        return isGuaranteedToTransferExecutionToSuccessor(&I);
@@ -1854,8 +1909,10 @@ public:
       if (!ReusedDomain) {
         Value *PlaceI = Builder.CreatePtrToInt(
             RefFieldPtr, Builder.getInt64Ty(), "cj.read.place.i");
-        InHeap = emitReservedHeapSlot(Builder, M, PlaceI, "cj.read.inheap",
-                                      Domains && Domains->CompareBounds);
+        InHeap = emitReservedHeapSlot(
+            Builder, M, PlaceI, "cj.read.inheap",
+            Domains && Domains->CompareBounds,
+            Domains ? Domains->InteriorHits.lookup(ReadBarrier) : nullptr);
       }
       Domain = ReadInst->getParent();
       Domain->splitBasicBlock(ReadInst, "loadFast");
@@ -2770,6 +2827,18 @@ static void optimizeGCEpoch(Function &F, BarrierEpochTracker &Tracker) {
     return;
   SmallPtrSet<BasicBlock *, 32> HoistedLoopBlocks;
   hoistCallFreeLoopsGCEpoch(F, Tracker, HoistedLoopBlocks);
+  // Keep the fast path contiguous with the read. In loops with hoisted
+  // masks the extra loop-carried values increase register pressure. Leave
+  // their weights alone so cold splitting doesn't spill accumulators on the
+  // fast path to save reloads around a rare runtime call.
+  for (const auto &Rec : Tracker.Records) {
+    if (Rec.BarrierKind != LoweredBarrierRecord::ReadFast ||
+        HoistedLoopBlocks.contains(Rec.FastTestBB))
+      continue;
+    Rec.FastTestBB->getTerminator()->setMetadata(
+        LLVMContext::MD_prof,
+        MDBuilder(F.getContext()).createBranchWeights(2000, 1));
+  }
   cacheSameBlockGCEpoch(F, Tracker, HoistedLoopBlocks);
 }
 
