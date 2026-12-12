@@ -137,6 +137,7 @@
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/LoopVersioning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 #include "llvm/Transforms/Utils/SizeOpts.h"
 #include "llvm/Transforms/Vectorize/LoopVectorizationLegality.h"
@@ -10598,6 +10599,235 @@ bool LoopVectorizePass::processLoop(Loop *L) {
   return true;
 }
 
+namespace {
+// Checked arithmetic turns an otherwise straight-line reduction into a loop
+// with a side exit per operation. For small read-only loops, prove the whole
+// chain safe under a single preheader guard. Leave the checked version intact
+// so overflow and bounds failures still occur in the original order.
+struct CheckedLoop {
+  static constexpr const char *Versioned = "llvm.loop.cj.checked.versioned";
+  // Two 30-bit indices can be added and their sum squared in signed i64.
+  static constexpr int64_t Limit = int64_t(1) << 30;
+  SmallVector<BasicBlock *, 8> Path;
+  SmallVector<Value *, 4> Inputs;
+  DenseMap<Value *, int64_t> Maxima;
+  SmallPtrSet<Instruction *, 4> Halves;
+  Value *End = nullptr;
+  Value *Bound = nullptr;
+  ConstantInt *Start = nullptr;
+
+  // Only propagate [0, Max] through monotone operations.
+  Optional<int64_t> maximum(Value *V, Loop &L) {
+    if (auto *C = dyn_cast<ConstantInt>(V)) {
+      if (C->isNegative())
+        return None;
+      return C->getSExtValue();
+    }
+    auto It = Maxima.find(V);
+    if (It != Maxima.end())
+      return It->second;
+    if (L.isLoopInvariant(V) && !isa<Constant>(V)) {
+      if (!is_contained(Inputs, V))
+        Inputs.push_back(V);
+      return Limit - 1;
+    }
+    return None;
+  }
+
+  bool recordCheck(WithOverflowInst &WO, Loop &L) {
+    if (!WO.getLHS()->getType()->isIntegerTy(64))
+      return false;
+    auto A = maximum(WO.getLHS(), L);
+    auto B = maximum(WO.getRHS(), L);
+    if (!A || !B)
+      return false;
+    int64_t Max;
+    switch (WO.getIntrinsicID()) {
+    case Intrinsic::sadd_with_overflow:
+      if (AddOverflow(*A, *B, Max))
+        return false;
+      break;
+    case Intrinsic::smul_with_overflow:
+      if (MulOverflow(*A, *B, Max))
+        return false;
+      break;
+    default:
+      return false;
+    }
+    for (User *U : WO.users()) {
+      auto *EV = dyn_cast<ExtractValueInst>(U);
+      if (!EV)
+        return false;
+      if (EV->getIndices()[0] == 0)
+        Maxima[EV] = Max;
+    }
+    return true;
+  }
+
+  bool analyze(Loop &L) {
+    using namespace PatternMatch;
+    BasicBlock *Latch = L.getLoopLatch();
+    if (!L.isInnermost() || !L.isLoopSimplifyForm() || L.getNumBlocks() < 4 ||
+        L.getNumBlocks() > 10 || !Latch || findOptionMDForLoop(&L, Versioned) ||
+        hasDisableAllTransformsHint(&L) ||
+        (hasVectorizeTransformation(&L) & TM_Disable))
+      return false;
+    auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+    Value *Next, *Index;
+    ICmpInst::Predicate Pred;
+    if (!Br || !Br->isConditional() || L.contains(Br->getSuccessor(0)) ||
+        Br->getSuccessor(1) != L.getHeader() ||
+        !match(Br->getCondition(), m_ICmp(Pred, m_Value(Next), m_Value(End))) ||
+        Pred != ICmpInst::ICMP_EQ || !End->getType()->isIntegerTy(64) ||
+        !L.isLoopInvariant(End) || isa<Constant>(End) ||
+        !match(Next, m_Add(m_Value(Index), m_One())))
+      return false;
+    auto *IV = dyn_cast<PHINode>(Index);
+    if (!IV || IV->getParent() != L.getHeader() ||
+        IV->getIncomingValueForBlock(Latch) != Next)
+      return false;
+    Start = dyn_cast<ConstantInt>(
+        IV->getIncomingValueForBlock(L.getLoopPreheader()));
+    if (!Start || Start->getValue().uge(Limit))
+      return false;
+    Maxima[IV] = Limit - 1;
+    Inputs.push_back(End);
+
+    unsigned Cost = 0, Checks = 0;
+    bool HasMul = false;
+    for (BasicBlock *BB = L.getHeader();; BB = Br->getSuccessor(1)) {
+      if (!L.contains(BB) || Path.size() == L.getNumBlocks() ||
+          (BB != L.getHeader() && !BB->phis().empty()))
+        return false;
+      Path.push_back(BB);
+      WithOverflowInst *Check = nullptr;
+      for (Instruction &I : *BB) {
+        if (++Cost > 64 || I.mayWriteToMemory() || isa<AllocaInst>(I))
+          return false;
+        if (auto *WO = dyn_cast<WithOverflowInst>(&I)) {
+          if (Check || !recordCheck(*WO, L))
+            return false;
+          HasMul |= WO->getIntrinsicID() == Intrinsic::smul_with_overflow;
+          Check = WO;
+          ++Checks;
+        } else if (isa<CallBase>(I)) {
+          return false;
+        } else if (I.getType()->isIntegerTy(64) &&
+                   match(&I, m_SDiv(m_Value(), m_SpecificInt(2)))) {
+          if (auto Max = maximum(I.getOperand(0), L)) {
+            Maxima[&I] = *Max / 2;
+            Halves.insert(&I);
+          }
+        }
+      }
+      if (BB == Latch)
+        return !Check && HasMul && Checks >= 3 && Inputs.size() <= 3;
+      Br = dyn_cast<BranchInst>(BB->getTerminator());
+      if (!Br || !Br->isConditional() || L.contains(Br->getSuccessor(0)))
+        return false;
+      if (Check) {
+        if (!match(Br->getCondition(), m_ExtractValue<1>(m_Specific(Check))))
+          return false;
+      } else if (Bound || !match(Br->getCondition(),
+                                 m_ICmp(Pred, m_Specific(IV), m_Value(Bound))) ||
+                 Pred != ICmpInst::ICMP_EQ || !L.isLoopInvariant(Bound) ||
+                 isa<Constant>(Bound))
+        return false;
+    }
+  }
+
+  Loop *version(Loop &L, LoopInfo &LI, DominatorTree &DT, ScalarEvolution &SE) {
+    BasicBlock *Guard = L.getLoopPreheader();
+    BasicBlock *Latch = L.getLoopLatch();
+    BasicBlock *Exit = cast<BranchInst>(Latch->getTerminator())->getSuccessor(0);
+    SE.forgetTopmostLoop(&L);
+    BasicBlock *SlowPH = SplitBlock(Guard, Guard->getTerminator(), &DT, &LI,
+                                    nullptr, "arith.slow.ph");
+    IRBuilder<> B(Guard->getTerminator());
+    ValueToValueMapTy Map;
+    // Use the same frozen inputs in the guard and in the fast loop, even
+    // when a caller passes undef. The unsigned comparisons exclude negatives.
+    Value *N = B.CreateFreeze(End);
+    Map[End] = N;
+    Value *Safe = B.CreateICmpUGT(N, Start);
+    Value *Bits = N;
+    for (Value *Input : drop_begin(Inputs)) {
+      Value *Frozen = B.CreateFreeze(Input);
+      Map[Input] = Frozen;
+      Bits = B.CreateOr(Bits, Frozen);
+    }
+    Safe = B.CreateAnd(Safe, B.CreateICmpULT(Bits, B.getInt64(Limit)));
+    if (Bound) {
+      if (!Map.count(Bound))
+        Map[Bound] = B.CreateFreeze(Bound);
+      Safe = B.CreateAnd(Safe, B.CreateICmpUGE(Map[Bound], N));
+    }
+
+    auto *FastPH = BasicBlock::Create(B.getContext(), "arith.fast.ph",
+                                      Guard->getParent(), SlowPH);
+    auto *Fast = BasicBlock::Create(B.getContext(), "arith.fast",
+                                    Guard->getParent(), SlowPH);
+    B.CreateCondBr(Safe, FastPH, SlowPH);
+    Guard->getTerminator()->eraseFromParent();
+    BranchInst::Create(Fast, FastPH);
+    Map[SlowPH] = FastPH;
+    Map[Latch] = Fast;
+    Map[L.getHeader()] = Fast;
+    B.SetInsertPoint(Fast);
+    for (BasicBlock *BB : Path) {
+      for (Instruction &I : *BB) {
+        if (I.isTerminator() && BB != Latch)
+          continue;
+        if (auto *WO = dyn_cast<WithOverflowInst>(&I)) {
+          auto *Op = BinaryOperator::Create(WO->getBinaryOp(), WO->getLHS(),
+                                             WO->getRHS());
+          Op->setHasNoSignedWrap();
+          B.Insert(Op);
+          Op->setDebugLoc(I.getDebugLoc());
+          for (User *U : WO->users()) {
+            auto *EV = cast<ExtractValueInst>(U);
+            Map[EV] = EV->getIndices()[0] ? static_cast<Value *>(B.getFalse())
+                                         : Op;
+          }
+          continue;
+        }
+        if (Map.count(&I))
+          continue;
+        Instruction *Copy = Halves.contains(&I)
+                                ? BinaryOperator::CreateLShr(I.getOperand(0),
+                                                             B.getInt64(1))
+                                : I.clone();
+        B.Insert(Copy);
+        Copy->setDebugLoc(I.getDebugLoc());
+        Map[&I] = Copy;
+      }
+    }
+    for (Instruction &I : *Fast)
+      RemapInstruction(&I, Map, RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+    for (PHINode &Phi : Exit->phis()) {
+      Value *V = Phi.getIncomingValueForBlock(Latch);
+      if (Map.count(V))
+        V = Map[V];
+      Phi.addIncoming(V, Fast);
+    }
+    Loop *FastLoop = LI.AllocateLoop();
+    if (Loop *Parent = L.getParentLoop()) {
+      Parent->addChildLoop(FastLoop);
+      Parent->addBasicBlockToLoop(FastPH, LI);
+    } else
+      LI.addTopLevelLoop(FastLoop);
+    FastLoop->addBasicBlockToLoop(Fast, LI);
+    DT.addNewBlock(FastPH, Guard);
+    DT.addNewBlock(Fast, FastPH);
+    DT.insertEdge(Fast, Exit);
+    formDedicatedExitBlocks(&L, &DT, &LI, nullptr, true);
+    formDedicatedExitBlocks(FastLoop, &DT, &LI, nullptr, true);
+    addStringMetadataToLoop(&L, Versioned);
+    return FastLoop;
+  }
+};
+} // end anonymous namespace
+
 LoopVectorizeResult LoopVectorizePass::runImpl(
     Function &F, ScalarEvolution &SE_, LoopInfo &LI_, TargetTransformInfo &TTI_,
     DominatorTree &DT_, BlockFrequencyInfo &BFI_, TargetLibraryInfo *TLI_,
@@ -10656,6 +10886,14 @@ LoopVectorizeResult LoopVectorizePass::runImpl(
     // For the inner loops we actually process, form LCSSA to simplify the
     // transform.
     Changed |= formLCSSARecursively(*L, *DT, LI, SE);
+    if (F.hasCangjieGC() && !F.hasOptSize() && !F.hasMinSize() &&
+        !VectorizeOnlyWhenForced) {
+      CheckedLoop Candidate;
+      if (Candidate.analyze(*L)) {
+        L = Candidate.version(*L, *LI, *DT, *SE);
+        Changed = CFGChanged = true;
+      }
+    }
     L->IsInVectorizedProcess = true;
     Changed |= CFGChanged |= processLoop(L);
     L->IsInVectorizedProcess = false;
