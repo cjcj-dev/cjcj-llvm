@@ -750,9 +750,17 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
 
   void onCallPenalty() override { addCost(CallPenalty); }
   void onCallArgumentSetup(const CallBase &Call) override {
-    // Pay the price of the argument setup. We account for the average 1
-    // instruction per call argument setup here.
-    addCost(Call.arg_size() * InlineConstants::InstrCost);
+    // Estimate instructions materialized inside the inline body. Cangjie
+    // keeps unused ABI slots (type information, empty results) as poison.
+    // NewArray's third operand is compiler bookkeeping even on the fast path.
+    unsigned Args = Call.arg_size();
+    if (CJPipeline && Call.getCalledFunction() &&
+        Call.getCalledFunction()->getName().startswith("CJ_MCC_NewArray"))
+      Args = 2;
+    else if (CJPipeline && Call.getCaller()->hasCangjieGC())
+      Args -= llvm::count_if(Call.args(),
+                            [](Value *V) { return isa<PoisonValue>(V); });
+    addCost(Args * InlineConstants::InstrCost);
   }
   void onLoadRelativeIntrinsic() override {
     // This is normally lowered to 4 LLVM instructions.
@@ -760,16 +768,7 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   }
   void onLoweredCall(Function *F, CallBase &Call,
                      bool IsIndirectCall) override {
-    // We account for the average 1 instruction per call argument setup here.
-    addCost(Call.arg_size() * InlineConstants::InstrCost);
-
-    // Operand(2) of NewArray is poison, and it is fake argument.
-    if (CJPipeline && Call.getCalledFunction() &&
-        Call.getCalledFunction()->getName().startswith("CJ_MCC_NewArray")) {
-      addCost(-Call.arg_size() * InlineConstants::InstrCost);
-      // 2: valid operand num
-      addCost(2 * InlineConstants::InstrCost);
-    }
+    onCallArgumentSetup(Call);
 
     // If we have a constant that we are calling as a function, we can peer
     // through it and see the function target. This happens not infrequently

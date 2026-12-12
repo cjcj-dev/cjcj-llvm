@@ -1768,7 +1768,11 @@ static void analyzeSlotDomainLeaders(Function &F,
   Optional<DominatorTree> DT;
   Optional<LoopInfo> LI;
   MapVector<std::pair<Instruction *, Value *>, SmallVector<CallInst *, 2>> Hoist;
-  MapVector<BasicBlock *, SmallVector<CallInst *, 4>> FieldProbes;
+  struct LoopProbeGroup {
+    SmallVector<CallInst *, 4> Probes;
+    bool IndexedHeaderRead = false;
+  };
+  MapVector<BasicBlock *, LoopProbeGroup> LoopProbes;
   const DataLayout &DL = F.getParent()->getDataLayout();
   for (CallInst *CI : Barriers) {
     if (!CI->getParent())
@@ -1872,12 +1876,28 @@ static void analyzeSlotDomainLeaders(Function &F,
 
     if (L->getHeader() != CI->getParent() || !L->isLoopInvariant(Key) ||
         (Key != Slot && !getKnownSlotExtent(Key, DL))) {
-      if (auto *Field = dyn_cast<GetElementPtrInst>(Slot))
-        if (Field->hasAllConstantIndices() && !L->isLoopInvariant(Field))
-          FieldProbes[Pre].push_back(CI);
-      if (Read)
-        if (Value *Hit = getLoopInteriorHit(*L, Pre, Key, Slot))
+      if (Read) {
+        if (Value *Hit = getLoopInteriorHit(*L, Pre, Key, Slot)) {
           Domains.InteriorHits[CI] = Hit;
+          continue;
+        }
+      }
+      auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
+      if (!GEP || L->isLoopInvariant(GEP))
+        continue;
+      if (GEP->hasAllConstantIndices()) {
+        LoopProbes[Pre].Probes.push_back(CI);
+      } else if (Read && GEP->isInBounds() &&
+                 CI->getParent() == L->getHeader() && isa<PHINode>(Key) &&
+                 GEP->getPointerOperand() == Key && !L->isLoopInvariant(Key) &&
+                 llvm::all_of(Key->users(), [&](User *U) {
+                   return U == GEP || !L->contains(cast<Instruction>(U));
+                 })) {
+        // Limit extra live bounds to a dedicated payload phi. A shared
+        // base can already carry a domain decision to later accesses.
+        LoopProbes[Pre].Probes.push_back(CI);
+        LoopProbes[Pre].IndexedHeaderRead = true;
+      }
       continue;
     }
     if (llvm::all_of(make_range(CI->getParent()->begin(), CI->getIterator()),
@@ -1887,22 +1907,24 @@ static void analyzeSlotDomainLeaders(Function &F,
       Hoist[{Pre->getTerminator(), Key}].push_back(CI);
   }
   const Triple TT(F.getParent()->getTargetTriple());
-  Domains.CompareBounds = LI && !LI->empty() && Barriers.size() > 1 &&
-                          TT.isOSLinux() && TT.getArch() == Triple::x86_64;
+  const bool LinuxX86 = TT.isOSLinux() && TT.getArch() == Triple::x86_64;
+  Domains.CompareBounds = LinuxX86 && LI && !LI->empty() && Barriers.size() > 1;
 
   // The reservation table is published once before mutators start. Share
   // its first interval across independent field probes, even when the
   // owners relocate. Only the bounds are invariant: each probe still uses
   // the current slot, including on the secondary-reservation path.
-  if (Domains.CompareBounds) {
-    for (auto &Group : FieldProbes) {
-      if (Group.second.size() < 2)
+  if (LinuxX86) {
+    for (auto &Group : LoopProbes) {
+      // A single indexed header read executes on every trip, even when
+      // its payload is rematerialized from a relocated loop phi.
+      if (Group.second.Probes.size() < 2 && !Group.second.IndexedHeaderRead)
         continue;
       IRBuilder<> B(Group.first->getTerminator());
       Value *Start = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeStart");
       Value *End = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeEnd");
       FirstReservation Range{Start, B.CreateSub(End, Start, "cj.loop.size")};
-      for (CallInst *CI : Group.second)
+      for (CallInst *CI : Group.second.Probes)
         Domains.LoopRanges[CI] = Range;
     }
   }
