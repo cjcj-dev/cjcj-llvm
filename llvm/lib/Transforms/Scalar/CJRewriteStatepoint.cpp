@@ -3114,6 +3114,30 @@ static void stripNonValidData(Module &M) {
     stripNonValidDataFromBody(F);
 }
 
+// Preserve the in-object relation of direct, constant receiver fields before
+// stripping dereferenceable. Relocation can change the object's address, but
+// preserves its extent. Limit this to one pointer-sized step scaled by a
+// nonnegative index, with no truncation or signed overflow in the GEP.
+static bool markReceiverField(GetElementPtrInst &GEP, const DataLayout &DL) {
+  if (GEP.isInBounds() || GEP.getNumIndices() != 1 ||
+      GEP.getPointerAddressSpace() != 1 ||
+      !GEP.getSourceElementType()->isPointerTy() ||
+      DL.getIndexSizeInBits(1) != 64)
+    return false;
+  auto *Arg = dyn_cast<Argument>(GEP.getPointerOperand());
+  auto *Index = dyn_cast<ConstantInt>(GEP.getOperand(1));
+  if (!Arg || !Index || Index->isNegative() || Index->getBitWidth() != 64)
+    return false;
+  bool CanBeNull, CanBeFreed;
+  uint64_t Bytes = Arg->getPointerDereferenceableBytes(DL, CanBeNull, CanBeFreed);
+  uint64_t Stride = DL.getTypeAllocSize(GEP.getSourceElementType());
+  if (CanBeNull || CanBeFreed || Bytes > INT64_MAX ||
+      Index->getZExtValue() >= Bytes / Stride)
+    return false;
+  GEP.setIsInBounds(true);
+  return true;
+}
+
 bool CJRewriteStatepoint::runOnFunction(Function &F, DominatorTree &DT,
                                         PostDominatorTree &PostDT,
                                         TargetTransformInfo &TTI,
@@ -3184,6 +3208,24 @@ bool CJRewriteStatepoint::runOnFunction(Function &F, DominatorTree &DT,
     if (BB.getUniquePredecessor())
       MadeChange |= FoldSingleEntryPHINodes(&BB);
 
+  // Inlining can leave identical owner and address-base phis. Once the
+  // live set is built, each gets its own root and relocation. Visit the
+  // backedge merges first so their users can also fold in the header.
+  if (OptLevel >= 2) {
+    for (BasicBlock &BB : reverse(F)) {
+      // Keep GC-specific annotations such as noreloc on their original phi.
+      if (llvm::any_of(BB.phis(), [](PHINode &PN) {
+            return PN.hasMetadataOtherThanDebugLoc();
+          }))
+        continue;
+      if (llvm::any_of(BB.phis(), [](PHINode &PN) {
+            return PN.getType()->isPointerTy() &&
+                   PN.getType()->getPointerAddressSpace() == 1;
+          }))
+        MadeChange |= EliminateDuplicatePHINodes(&BB);
+    }
+  }
+
   // Before we start introducing relocations, we want to tweak the IR a bit to
   // avoid unfortunate code generation effects.  The main example is that we
   // want to try to make sure the comparison feeding a branch is after any
@@ -3223,6 +3265,10 @@ bool CJRewriteStatepoint::runOnFunction(Function &F, DominatorTree &DT,
   for (Instruction &I : instructions(F)) {
     if (!isa<GetElementPtrInst>(I))
       continue;
+
+    if (OptLevel >= 2)
+      MadeChange |= markReceiverField(cast<GetElementPtrInst>(I),
+                                     F.getParent()->getDataLayout());
 
     unsigned VF = 0;
     for (unsigned i = 0; i < I.getNumOperands(); i++)

@@ -1670,6 +1670,35 @@ static Value *getSlotDomainKey(Value *Slot, const DataLayout &DL) {
   return Slot;
 }
 
+// Look through merges of the same receiver before and after calls, including
+// loop backedges. Require one concrete entry argument. A different object,
+// an interior relocation or a cycle without an entry cannot supply a key.
+static Argument *getRelocatedReceiver(Value *V) {
+  SmallVector<Value *, 8> Worklist{V};
+  SmallPtrSet<Value *, 16> Seen;
+  Argument *Receiver = nullptr;
+  while (!Worklist.empty()) {
+    Value *Current = Worklist.pop_back_val();
+    if (!Seen.insert(Current).second)
+      continue;
+    if (Seen.size() > 32)
+      return nullptr;
+    if (auto *Phi = dyn_cast<PHINode>(Current)) {
+      append_range(Worklist, Phi->incoming_values());
+    } else if (auto *Reloc = dyn_cast<GCRelocateInst>(Current)) {
+      if (Reloc->getIntrinsicID() != Intrinsic::cj_gc_relocate ||
+          Reloc->getBasePtr() != Reloc->getDerivedPtr())
+        return nullptr;
+      Worklist.push_back(Reloc->getDerivedPtr());
+    } else {
+      if (!isa<Argument>(Current) || (Receiver && Receiver != Current))
+        return nullptr;
+      Receiver = cast<Argument>(Current);
+    }
+  }
+  return Receiver;
+}
+
 // The run-time domain decision of a lowered access, for the accesses to the
 // same object that it dominates. Join is the block every arm of the leader
 // re-enters; Plain is its accessor arm. The table of reservations is fixed
@@ -1686,6 +1715,7 @@ struct SlotDomainCache {
   DenseMap<CallInst *, Value *> LoopDomains;
   DenseMap<CallInst *, Value *> InteriorHits;
   DenseMap<CallInst *, FirstReservation> LoopRanges;
+  SmallPtrSet<CallInst *, 8> ReceiverReads;
   bool CompareBounds = false;
 
   void record(CallInst *CI, BasicBlock *Join, BasicBlock *Plain) {
@@ -1734,7 +1764,21 @@ static Value *getLoopInteriorHit(Loop &L, BasicBlock *Pre, Value *Key,
   // Statepoint rewriting can rematerialize a constant payload offset
   // inside the loop. Check the payload itself, never the owner of a
   // non-inbounds GEP.
-  if (!L.isLoopInvariant(Key)) {
+  Value *Initial = Key;
+  auto *Phi = dyn_cast<PHINode>(Key);
+  if (Phi && Phi->getParent() == L.getHeader()) {
+    // A managed array read followed by a poll commonly has a separate
+    // payload phi. Cache only a numeric interval inside reservation zero.
+    if (GEP->getParent() != L.getHeader())
+      return nullptr;
+    Initial = Phi->getIncomingValueForBlock(Pre);
+    auto *Payload = dyn_cast<GetElementPtrInst>(Initial);
+    if (!Payload || !Payload->hasAllConstantIndices())
+      return nullptr;
+    auto *Read = dyn_cast<IntrinsicInst>(Payload->getPointerOperand());
+    if (!Read || Read->getIntrinsicID() != Intrinsic::cj_gcread_ref)
+      return nullptr;
+  } else if (!L.isLoopInvariant(Key)) {
     auto *Payload = dyn_cast<GetElementPtrInst>(Key);
     if (!Payload || !Payload->hasOneUse() || !Payload->hasAllConstantIndices() ||
         !L.isLoopInvariant(Payload->getPointerOperand()))
@@ -1744,14 +1788,32 @@ static Value *getLoopInteriorHit(Loop &L, BasicBlock *Pre, Value *Key,
 
   // The comparison and the slot must use the same base even for undef.
   IRBuilder<> B(Pre->getTerminator());
-  Value *Base = B.CreateFreeze(Key, "cj.loop.base");
-  GEP->setOperand(0, Base);
+  Value *Base = B.CreateFreeze(Initial, "cj.loop.base");
   Value *Addr = B.CreatePtrToInt(Base, B.getInt64Ty());
   Module *M = Pre->getModule();
   Value *Start = loadFirstHeapBound(B, M, "g_cjHeapRangeStart");
   Value *End = loadFirstHeapBound(B, M, "g_cjHeapRangeEnd");
-  return B.CreateAnd(B.CreateICmpUGT(Addr, Start), B.CreateICmpULT(Addr, End),
-                     "cj.loop.interior");
+  // Compare 64-byte intervals so that the invalid key (-1) is unreachable
+  // after the logical shift. Exclude both boundary intervals, even for an
+  // empty or unaligned reservation. A move outside the cached interval
+  // rechecks the actual slot. No pre-poll pointer is dereferenced.
+  constexpr unsigned Shift = 6;
+  if (Initial != Key) {
+    Addr = B.CreateLShr(Addr, Shift);
+    Start = B.CreateLShr(Start, Shift);
+    End = B.CreateLShr(End, Shift);
+  }
+  Value *Hit = B.CreateAnd(B.CreateICmpUGT(Addr, Start),
+                           B.CreateICmpULT(Addr, End), "cj.loop.interior");
+  if (Initial != Key) {
+    Value *Cached = B.CreateSelect(Hit, Addr, B.getInt64(-1), "cj.loop.key");
+    B.SetInsertPoint(GEP);
+    Base = B.CreateFreeze(Key, "cj.loop.current");
+    Value *Current = B.CreatePtrToInt(Base, B.getInt64Ty());
+    Hit = B.CreateICmpEQ(B.CreateLShr(Current, Shift), Cached, "cj.loop.hit");
+  }
+  GEP->setOperand(0, Base);
+  return Hit;
 }
 
 // Pair each reference access with the nearest dominating access to the same
@@ -1792,11 +1854,21 @@ static void analyzeSlotDomainLeaders(Function &F,
     const bool Elided = CI->getMetadata(BarrierElidedMD) != nullptr;
     const bool Checked =
         !Elided && (Read || storeStrength(CI) != GCWriteRef::Unknown);
-    // Statepoint rewriting rematerializes the same payload GEP for separate
-    // element accesses. Match the complete expression for dominance lookup
-    // only. A non-inbounds payload need not share its owner's domain, and
-    // the original SSA value is still required for preheader insertion.
+    // Canonicalize for dominance lookup only. Preheader insertion still
+    // requires the original SSA value.
     Value *LookupKey = Key;
+    auto *Field = dyn_cast<GetElementPtrInst>(Slot);
+    if (Field && Field->isInBounds() && Field->hasAllConstantIndices()) {
+      Value *Base = Field->getPointerOperand();
+      if (Argument *Receiver = getRelocatedReceiver(Base)) {
+        LookupKey = Receiver;
+        if (ID == Intrinsic::cj_gcread_ref && Base == getBaseObj(CI))
+          Domains.ReceiverReads.insert(CI);
+      }
+    }
+    // Statepoint rewriting rematerializes the same payload GEP for separate
+    // element accesses. Match the complete expression because a non-inbounds
+    // payload need not share its owner's domain.
     if (auto *GEP = dyn_cast<GetElementPtrInst>(Key)) {
       if (!GEP->isInBounds() && GEP->hasAllConstantIndices()) {
         auto *&First = Payloads[GEP->getPointerOperand()];
@@ -2014,10 +2086,37 @@ public:
                                                  Rec);
     if (InHeap && !ReusedDomain)
       threadReservedHeapSlot(InHeap);
+    if (Domain && Domains && Domains->ReceiverReads.contains(ReadBarrier) &&
+        !Domains->LoopDomains.count(ReadBarrier) && IsX86_64 &&
+        Triple(M->getTargetTriple()).isOSLinux())
+      inlinePlainReceiverRead(RefFieldPtr, Rec);
     if (Domain && Domains)
       Domains->record(ReadBarrier, Rec.JoinBB, Rec.SlowBBs.back());
     Tracker.addRecord(std::move(Rec));
     return Erased;
+  }
+
+  // CJ_MCC_ReadRefField on Linux x86-64 uses the low owner bit for
+  // IsGlobalStruct. After a complete reservation miss, an untagged owner
+  // selects RootSlot::LoadPlain (relaxed), even for a local or stack alias.
+  // Keep one non-heap predecessor for domain reuse and GC epoch refresh.
+  void inlinePlainReceiverRead(Value *Slot, LoweredBarrierRecord &Rec) {
+    IRBuilder<> B(ReadInst);
+    Value *Owner = B.CreatePtrToInt(getBaseObj(ReadInst), B.getInt64Ty());
+    Value *Plain = B.CreateIsNull(B.CreateAnd(Owner, B.getInt64(1)));
+    Instruction *Local, *Global;
+    SplitBlockAndInsertIfThenElse(Plain, ReadInst, &Local, &Global,
+                                  MDBuilder(C).createBranchWeights(2000, 1));
+    B.SetInsertPoint(Local);
+    auto *Load = B.CreateLoad(DstTy, Slot, "cj.root");
+    Load->setAtomic(AtomicOrdering::Monotonic);
+    B.SetInsertPoint(ReadInst);
+    auto *Result = B.CreatePHI(DstTy, 2, "cj.nonheap");
+    ReadInst->replaceAllUsesWith(Result);
+    ReadInst->moveBefore(Global);
+    Result->addIncoming(Load, Local->getParent());
+    Result->addIncoming(ReadInst, Global->getParent());
+    Rec.SlowBBs.back() = Result->getParent();
   }
 
   // insert a load from RefFieldPtr:
