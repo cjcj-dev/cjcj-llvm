@@ -3119,8 +3119,8 @@ static void stripNonValidData(Module &M) {
 // preserves its extent. Limit this to one pointer-sized step scaled by a
 // nonnegative index, with no truncation or signed overflow in the GEP.
 static bool markReceiverField(GetElementPtrInst &GEP, const DataLayout &DL) {
-  if (GEP.isInBounds() || GEP.getNumIndices() != 1 ||
-      GEP.getPointerAddressSpace() != 1 ||
+  if (GEP.isInBounds() || !GEP.getType()->isPointerTy() ||
+      GEP.getNumIndices() != 1 || GEP.getPointerAddressSpace() != 1 ||
       !GEP.getSourceElementType()->isPointerTy() ||
       DL.getIndexSizeInBits(1) != 64)
     return false;

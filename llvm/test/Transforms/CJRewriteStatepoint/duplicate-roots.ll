@@ -40,5 +40,14 @@ join:
   ret ptr addrspace(1) %value
 }
 
+; Vector-of-AS1-pointer GEPs must not enter scalar dereferenceable checks.
+; CHECK-LABEL: define <2 x ptr addrspace(1)> @vector_gep(
+; CHECK: getelementptr ptr, <2 x ptr addrspace(1)> %a, i64 1
+define <2 x ptr addrspace(1)> @vector_gep(<2 x ptr addrspace(1)> %a) gc "cangjie" {
+entry:
+  %g = getelementptr ptr, <2 x ptr addrspace(1)> %a, i64 1
+  ret <2 x ptr addrspace(1)> %g
+}
+
 declare void @poll()
 declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
