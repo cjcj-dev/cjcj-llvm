@@ -46,6 +46,39 @@ exit:
   ret ptr addrspace(1) %result
 }
 
+; The owner is relocated and the payload is reconstructed in the header.
+; CHECK-LABEL: define void @rematerialized(
+; CHECK: [[BASE:%.*]] = load i64, ptr @g_cjHeapRangeStart
+; CHECK: [[LIMIT:%.*]] = load i64, ptr @g_cjHeapRangeEnd
+; CHECK: [[LEN:%.*]] = sub i64 [[LIMIT]], [[BASE]]
+; CHECK: loop:
+; CHECK: %payload = getelementptr ptr, ptr addrspace(1) %owner, i64 1
+; CHECK: %slot = getelementptr inbounds ptr, ptr addrspace(1) %payload, i64 %i
+; CHECK: [[P:%.*]] = ptrtoint ptr addrspace(1) %slot to i64
+; CHECK: [[DELTA:%.*]] = sub i64 [[P]], [[BASE]]
+; CHECK: icmp ult i64 [[DELTA]], [[LEN]]
+; CHECK: @__cj_heap_range_scan_slow(i64 [[P]])
+; CHECK: cj.loadbadmask = load
+; CHECK: @llvm.cj.gc.statepoint
+; CHECK: %next = call {{.*}}@llvm.cj.gc.relocate
+define void @rematerialized(ptr addrspace(1) %base, i64 %n) gc "cangjie" {
+entry:
+  br label %loop
+loop:
+  %owner = phi ptr addrspace(1) [ %base, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %payload = getelementptr ptr, ptr addrspace(1) %owner, i64 1
+  %slot = getelementptr inbounds ptr, ptr addrspace(1) %payload, i64 %i
+  %value = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %owner, ptr addrspace(1) %slot)
+  %sp = call token (...) @llvm.cj.gc.statepoint(i64 1, i32 0, ptr elementtype(void ()) @poll, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %owner) ]
+  %next = call ptr addrspace(1) @llvm.cj.gc.relocate.p1(token %sp, i32 0, i32 0)
+  %inc = add i64 %i, 1
+  %done = icmp eq i64 %inc, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
 declare void @poll()
 declare token @llvm.cj.gc.statepoint(...)
 declare ptr addrspace(1) @llvm.cj.gc.relocate.p1(token, i32 immarg, i32 immarg)

@@ -1963,16 +1963,21 @@ static void analyzeSlotDomainLeaders(Function &F,
         continue;
       if (GEP->hasAllConstantIndices()) {
         LoopProbes[Pre].Probes.push_back(CI);
-      } else if (Read && GEP->isInBounds() &&
-                 CI->getParent() == L->getHeader() && isa<PHINode>(Key) &&
-                 GEP->getPointerOperand() == Key && !L->isLoopInvariant(Key) &&
-                 llvm::all_of(Key->users(), [&](User *U) {
-                   return U == GEP || !L->contains(cast<Instruction>(U));
-                 })) {
-        // Limit extra live bounds to a dedicated payload phi. A shared
-        // base can already carry a domain decision to later accesses.
-        LoopProbes[Pre].Probes.push_back(CI);
-        LoopProbes[Pre].IndexedHeaderRead = true;
+      } else if (Read && GEP->isInBounds() && CI->getParent() == L->getHeader() &&
+                 GEP->getPointerOperand() == Key && !L->isLoopInvariant(Key)) {
+        // The payload can be a phi itself or be rematerialized from an
+        // owner phi after each poll. Only share reservation bounds, never
+        // the result of classifying a previous address.
+        auto *Payload = dyn_cast<GetElementPtrInst>(Key);
+        bool Rematerialized = Payload && Payload->hasAllConstantIndices() &&
+                              isa<PHINode>(Payload->getPointerOperand());
+        if ((isa<PHINode>(Key) || Rematerialized) &&
+            llvm::all_of(Key->users(), [&](User *U) {
+              return U == GEP || !L->contains(cast<Instruction>(U));
+            })) {
+          LoopProbes[Pre].Probes.push_back(CI);
+          LoopProbes[Pre].IndexedHeaderRead = true;
+        }
       }
       continue;
     }
