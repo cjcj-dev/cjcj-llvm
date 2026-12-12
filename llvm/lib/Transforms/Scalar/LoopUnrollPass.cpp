@@ -217,6 +217,42 @@ static bool hasRepeatedInductionBitExtracts(Loop *L, ScalarEvolution &SE) {
   return Extracts >= 2;
 }
 
+// A partial unroll leaves shifts by the induction variable and branches
+// selecting constant subranges dynamic. Give small fixed loops a larger
+// full-unroll budget when several of those operations can fold together.
+static bool hasFoldableInductionUses(Loop *L, ScalarEvolution &SE) {
+  BasicBlock *Latch = L->getLoopLatch();
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!L->isInnermost() || !Preheader || !Latch || !L->isLoopExiting(Latch))
+    return false;
+  unsigned Trips = SE.getSmallConstantTripCount(L, Latch);
+  if (!Trips || Trips > 32)
+    return false;
+  PHINode *IV = L->getInductionVariable(SE);
+  if (!IV || !IV->getType()->isIntegerTy() ||
+      !isa<ConstantInt>(IV->getIncomingValueForBlock(Preheader)))
+    return false;
+
+  unsigned Shifts = 0, Tests = 0;
+  for (BasicBlock *BB : L->blocks()) {
+    for (Instruction &I : *BB) {
+      if (isa<CallBase>(I) && !isa<DbgInfoIntrinsic>(I) &&
+          (!isa<IntrinsicInst>(I) || I.mayHaveSideEffects() ||
+           I.mayReadFromMemory()))
+        return false;
+      if (I.isShift() && I.getOperand(1) == IV)
+        ++Shifts;
+    }
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    if (BB == Latch || !Br || !Br->isConditional())
+      continue;
+    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+    if (Cmp && Cmp->getOperand(0) == IV && isa<ConstantInt>(Cmp->getOperand(1)))
+      ++Tests;
+  }
+  return Shifts >= 2 || Tests >= 2;
+}
+
 // At O2 the CJ pipeline places a backedge poll unless the iteration
 // count fits in 16 bits. Amortize that poll in long, counted inner loops.
 static bool isCJCountedPollLoop(Loop *L, ScalarEvolution &SE, int OptLevel) {
@@ -272,6 +308,11 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
 
   // Override with any target specific settings
   TTI.getUnrollingPreferences(L, SE, UP, &ORE);
+
+  if (CJPipeline && OptLevel == 2 && UP.Threshold == UnrollThresholdDefault &&
+      L->getHeader()->getParent()->hasCangjieGC() &&
+      hasFoldableInductionUses(L, SE))
+    UP.Threshold = 768;
 
   // For bit extraction the generic budget allows useful partial unrolling
   // without forcing a factor or adding a runtime-unroll preference.
