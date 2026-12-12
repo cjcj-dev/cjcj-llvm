@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/Scalar/CJDevirtualOpt.h"
 
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -44,6 +45,7 @@ struct DevirtualCallData {
   SmallVector<CallInst *, 8> IsSubTypes;
   SmallVector<IntroTypeCall, 4> GetMtableFuncs;
   SmallVector<IntroTypeLoad, 4> IntroTypeLoads;
+  SmallVector<CallInst *, 4> VTableUpdates;
   SetVector<Function *> FuncPtrs;
 
   void getRelatedFuncTableLoad(Instruction *Inst,
@@ -101,6 +103,14 @@ struct DevirtualCallData {
       if (!CI || CI->getCalledFunction() == nullptr)
         continue;
       StringRef Name = CI->getCalledFunction()->getName();
+      if (Name == "CJ_MCC_UpdateVMT" && CI->arg_size() == 3 &&
+          CI->getType()->isVoidTy() && CI->doesNotThrow() &&
+          CI->hasFnAttr("gc-leaf-function") &&
+          CI->hasFnAttr("cj-runtime") && !CI->hasOperandBundles() &&
+          !CI->isConvergent() && !CI->isTailCall()) {
+        VTableUpdates.push_back(CI);
+        continue;
+      }
       if (Name.equals("CJ_MCC_IsSubType")) {
         IsSubTypes.push_back(CI);
         continue;
@@ -370,9 +380,7 @@ static bool tryInferSubType(DevirtualCallData &CallData) {
 //  %ret = call %func_type @func(...)
 // ====>
 // %ret = call %func_type @specific_callee(...)
-static void replaceIVCall(Instruction *I, ExtensionDefData &Data,
-                          uint64_t FuncIdx) {
-  Function *TableFunc = Data.getFuncByIndex(FuncIdx);
+static void replaceIVCall(Instruction *I, Function *TableFunc) {
   IRBuilder<> IRB(I);
   auto *BI = IRB.CreateBitCast(TableFunc, I->getType());
   SmallVector<Instruction *, 4> DeadInsts = {I};
@@ -399,7 +407,12 @@ static bool devirtual(DevirtualCallData &CallData) {
     if (ED == nullptr || !ED->hasInitializer())
       return false;
     ExtensionDefData Data(ED);
-    replaceIVCall(I, Data, FuncIndex);
+    if (FuncIndex >= Data.FuncTableSize)
+      return false;
+    Function *TableFunc = Data.getFuncByIndex(FuncIndex);
+    if (!TableFunc)
+      return false;
+    replaceIVCall(I, TableFunc);
     return true;
   };
   auto ResolveFTLI =
@@ -507,6 +520,20 @@ PreservedAnalyses CJDevirtualOpt::run(LazyCallGraph::SCC &C,
   for (LazyCallGraph::Node &N : C) {
     Function &F = N.getFunction();
     DevirtualCallData CallData(F);
+
+    // UpdateVMT lazily initializes the extension's function table. Once
+    // published, the same lookup is a no-op. Keep the first update on the
+    // original entry path, before the invariant table loads it enables.
+    for (CallInst *Update : CallData.VTableUpdates) {
+      BasicBlock *Header = Update->getParent();
+      Loop *L = LookupLoopInfo(F).getLoopFor(Header);
+      if (L && Header == L->getHeader() && L->getLoopPreheader() &&
+          Header->getFirstNonPHIOrDbg() == Update &&
+          L->hasLoopInvariantOperands(Update)) {
+        Update->moveBefore(L->getLoopPreheader()->getTerminator());
+        Changed = true;
+      }
+    }
 
     Changed |= tryInferSubType(CallData);
     if (devirtual(CallData)) {

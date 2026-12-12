@@ -450,10 +450,13 @@ ExtensionDefData::ExtensionDefData(GlobalVariable *GV) {
 }
 
 Function *ExtensionDefData::getFuncByIndex(unsigned Idx) {
-  assert(FuncTable && "ExtensionDef has no FuncTable!");
-  assert(FuncTable->hasInitializer() && "FuncTable GV has no Initializer!");
-  ConstantArray *Tbl = dyn_cast<ConstantArray>(FuncTable->getInitializer());
-  return cast<Function>(Tbl->getOperand(Idx)->stripPointerCasts());
+  if (!FuncTable || !FuncTable->hasInitializer())
+    return nullptr;
+  auto *Tbl = dyn_cast<ConstantArray>(FuncTable->getInitializer());
+  if (!Tbl || Idx >= Tbl->getNumOperands())
+    return nullptr;
+  // Inherited slots can be runtime placeholders rather than functions.
+  return dyn_cast<Function>(Tbl->getOperand(Idx)->stripPointerCasts());
 }
 
 GlobalVariable *RefValue::findTypeInfoGV() {
@@ -468,6 +471,22 @@ void RefValue::getTypeInfoGV(Value *V) {
   V = V->stripPointerCasts();
   if (!VisitedValue.insert(V).second) {
     return;
+  }
+  // Registration returns the same object through an updatable handle. Its
+  // address may change, but the allocation's exact type survives the join.
+  auto *Phi = dyn_cast<PHINode>(V);
+  if (Phi && Phi->getNumIncomingValues() == 2) {
+    for (unsigned I = 0; I != 2; ++I) {
+      auto *Alloc = dyn_cast<CallBase>(Phi->getIncomingValue(I));
+      auto *Reg = dyn_cast<CallBase>(Phi->getIncomingValue(1 - I));
+      if (Alloc && isNewObjectCallSite(Alloc) && Reg && Reg->arg_size() == 1 &&
+          Reg->getCalledFunction() &&
+          Reg->getCalledFunction()->getName() == "CJ_MCC_OnFinalizerCreated" &&
+          Reg->getArgOperand(0) == Alloc) {
+        getTypeInfoGV(Alloc);
+        return;
+      }
+    }
   }
   if (auto *LI = dyn_cast<LoadInst>(V)) {
     getTypeInfoGVLoad(LI->getPointerOperand());
