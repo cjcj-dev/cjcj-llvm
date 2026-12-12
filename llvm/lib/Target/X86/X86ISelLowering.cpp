@@ -22905,6 +22905,23 @@ X86TargetLowering::LowerFP_TO_INT_SAT(SDValue Op, SelectionDAG &DAG) const {
   // Result of direct conversion, which may be selected away.
   SDValue FpToInt = DAG.getNode(FpToIntOpcode, dl, TmpVT, Src);
 
+  // In Cangjie numeric loops the two separate selects below can turn into
+  // two branches per conversion. For a full-width signed result CVTT already
+  // returns INT_MIN on negative overflow. Compare once with the rounded-down
+  // maximum: above selects INT_MAX, unordered selects zero. The two different
+  // conditions share EFLAGS and must both survive CMOV conversion.
+  if (IsSigned && SatWidth == TmpWidth && DstVT == MVT::i64 &&
+      (SrcVT == MVT::f32 || SrcVT == MVT::f64) &&
+      DAG.getMachineFunction().getFunction().hasCangjieGC()) {
+    SDValue Flags = DAG.getNode(X86ISD::FCMP, dl, MVT::i32, Src, MaxFloatNode);
+    SDValue Above = DAG.getTargetConstant(X86::COND_A, dl, MVT::i8);
+    SDValue Unordered = DAG.getTargetConstant(X86::COND_P, dl, MVT::i8);
+    SDValue Clamped =
+        DAG.getNode(X86ISD::CMOV, dl, DstVT, FpToInt, MaxIntNode, Above, Flags);
+    return DAG.getNode(X86ISD::CMOV, dl, DstVT, Clamped,
+                       DAG.getConstant(0, dl, DstVT), Unordered, Flags);
+  }
+
   if (DstVT != TmpVT) {
     // NaN will become INDVAL, with the top bit set and the rest zero.
     // Truncation will discard the top bit, resulting in zero.
