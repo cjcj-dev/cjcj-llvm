@@ -346,8 +346,39 @@ static bool containsUnconditionalCallSafepoint(Loop *L, BasicBlock *Header,
   return false;
 }
 
+// A checked search carries the sum instead of the midpoint. The overflow
+// edge must leave the loop before the sum can reach the next iteration.
+static unsigned getCheckedBisectionBound(Loop *L, BasicBlock *Latch,
+                                         Value *Mid, PHINode *NextLo,
+                                         PHINode *NextHi, Value *First,
+                                         Value *Last) {
+  using namespace PatternMatch;
+  PHINode *Sum;
+  if (!match(First, m_Zero()) ||
+      !match(Mid, m_AShr(bind_ty<PHINode>(Sum), m_One())) ||
+      Sum->getParent() != L->getHeader() ||
+      Sum->getIncomingValueForBlock(L->getLoopPreheader()) != Last)
+    return 0;
+
+  auto *Guard = dyn_cast<BranchInst>(NextLo->getParent()->getTerminator());
+  Value *Pair;
+  if (!Guard || !Guard->isConditional() || L->contains(Guard->getSuccessor(0)) ||
+      !match(Guard->getCondition(), m_ExtractValue<1>(m_Value(Pair))) ||
+      !match(Pair, m_Intrinsic<Intrinsic::sadd_with_overflow>(
+                       m_Specific(NextLo), m_Specific(NextHi))) ||
+      !match(Sum->getIncomingValueForBlock(Latch),
+             m_ExtractValue<0>(m_Specific(Pair))))
+    return 0;
+
+  // A negative Last fails the latch test after either update. Otherwise
+  // [0, Last] has at most 2^(W-1) elements. The signed shift leaves room
+  // for both +/- 1 updates, and each successful backedge at least halves
+  // the interval. At most W iterations include the final failed test.
+  return Sum->getType()->getIntegerBitWidth();
+}
+
 // SCEV cannot express a bisection as an add recurrence. Recognize a
-// rotated search with a loop-carried midpoint. On each incoming edge of
+// rotated search with a loop-carried midpoint or sum. On each incoming edge of
 // the latch exactly one endpoint moves past the midpoint. The signed
 // latch test rejects empty intervals, so the number of remaining elements
 // at least halves on every backedge.
@@ -363,7 +394,8 @@ static unsigned getBisectionTripBound(Loop *L, BasicBlock *Latch) {
   PHINode *NextLo, *NextHi;
   if (!match(Br->getCondition(), m_ICmp(Pred, bind_ty<PHINode>(NextLo),
                                         bind_ty<PHINode>(NextHi))) ||
-      NextLo->getParent() != Latch || NextHi->getParent() != Latch ||
+      NextLo->getParent() != NextHi->getParent() ||
+      !L->contains(NextLo->getParent()) ||
       NextLo->getNumIncomingValues() != 2)
     return 0;
   if (Br->getSuccessor(1) == L->getHeader())
@@ -378,24 +410,31 @@ static unsigned getBisectionTripBound(Loop *L, BasicBlock *Latch) {
     std::swap(Left, Right);
   auto *Lo = dyn_cast<PHINode>(NextLo->getIncomingValueForBlock(Left));
   auto *Hi = dyn_cast<PHINode>(NextHi->getIncomingValueForBlock(Right));
-  PHINode *Mid;
+  Value *Mid;
   if (!Lo || !Hi || Lo->getParent() != L->getHeader() ||
       Hi->getParent() != L->getHeader() ||
       !match(NextLo->getIncomingValueForBlock(Right),
-             m_Add(bind_ty<PHINode>(Mid), m_One())) ||
-      Mid->getParent() != L->getHeader() ||
+             m_Add(m_Value(Mid), m_One())) ||
       !match(NextHi->getIncomingValueForBlock(Left),
              m_Add(m_Specific(Mid), m_AllOnes())) ||
       Lo->getIncomingValueForBlock(Latch) != NextLo ||
-      Hi->getIncomingValueForBlock(Latch) != NextHi ||
-      !match(Mid->getIncomingValueForBlock(Latch),
+      Hi->getIncomingValueForBlock(Latch) != NextHi)
+    return 0;
+
+  auto *MidPhi = dyn_cast<PHINode>(Mid);
+  if (!MidPhi)
+    return getCheckedBisectionBound(L, Latch, Mid, NextLo, NextHi,
+                                    Lo->getIncomingValueForBlock(Pre),
+                                    Hi->getIncomingValueForBlock(Pre));
+  if (NextLo->getParent() != Latch || MidPhi->getParent() != L->getHeader() ||
+      !match(MidPhi->getIncomingValueForBlock(Latch),
              m_AShr(m_c_Add(m_Specific(NextLo), m_Specific(NextHi)), m_One())))
     return 0;
 
   const APInt *First, *Last, *Center;
   if (!match(Lo->getIncomingValueForBlock(Pre), m_APInt(First)) ||
       !match(Hi->getIncomingValueForBlock(Pre), m_APInt(Last)) ||
-      !match(Mid->getIncomingValueForBlock(Pre), m_APInt(Center)) ||
+      !match(MidPhi->getIncomingValueForBlock(Pre), m_APInt(Center)) ||
       First->isNegative() || First->ugt(*Last) ||
       Last->getActiveBits() + 2 > Last->getBitWidth() ||
       *Center != (*First + *Last).lshr(1))

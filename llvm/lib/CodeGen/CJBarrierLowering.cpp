@@ -1714,7 +1714,7 @@ struct SlotDomainCache {
   DenseMap<CallInst *, Decision> Decisions;
   DenseMap<CallInst *, Value *> LoopDomains;
   DenseMap<CallInst *, Value *> InteriorHits;
-  DenseMap<CallInst *, FirstReservation> LoopRanges;
+  DenseMap<CallInst *, FirstReservation> SharedRanges;
   SmallPtrSet<CallInst *, 8> ReceiverReads;
   bool CompareBounds = false;
 
@@ -1835,6 +1835,7 @@ static void analyzeSlotDomainLeaders(Function &F,
     bool IndexedHeaderRead = false;
   };
   MapVector<BasicBlock *, LoopProbeGroup> LoopProbes;
+  SmallVector<CallInst *, 8> ReadProbes;
   const DataLayout &DL = F.getParent()->getDataLayout();
   for (CallInst *CI : Barriers) {
     if (!CI->getParent())
@@ -1940,8 +1941,11 @@ static void analyzeSlotDomainLeaders(Function &F,
     if (!LI)
       LI.emplace(*DT);
     Loop *L = LI->getLoopFor(CI->getParent());
-    if (!L)
+    if (!L) {
+      if (Read && (ReadProbes.empty() || DT->dominates(ReadProbes.front(), CI)))
+        ReadProbes.push_back(CI);
       continue;
+    }
     BasicBlock *Pre = L->getLoopPreheader();
     if (!Pre || !isa<BranchInst>(Pre->getTerminator()))
       continue;
@@ -1987,17 +1991,27 @@ static void analyzeSlotDomainLeaders(Function &F,
   // owners relocate. Only the bounds are invariant: each probe still uses
   // the current slot, including on the secondary-reservation path.
   if (LinuxX86) {
+    auto ShareRange = [&](Instruction *At, ArrayRef<CallInst *> Probes,
+                          StringRef SizeName) {
+      IRBuilder<> B(At);
+      Value *Start = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeStart");
+      Value *End = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeEnd");
+      FirstReservation Range{Start, B.CreateSub(End, Start, SizeName)};
+      for (CallInst *CI : Probes)
+        Domains.SharedRanges[CI] = Range;
+    };
+
+    // Outside loops, amortize two live bounds over at least three probes.
+    // Start at the first read so no loads are speculated on bypass paths.
+    if (ReadProbes.size() >= 3)
+      ShareRange(ReadProbes.front(), ReadProbes, "cj.read.size");
     for (auto &Group : LoopProbes) {
       // A single indexed header read executes on every trip, even when
       // its payload is rematerialized from a relocated loop phi.
       if (Group.second.Probes.size() < 2 && !Group.second.IndexedHeaderRead)
         continue;
-      IRBuilder<> B(Group.first->getTerminator());
-      Value *Start = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeStart");
-      Value *End = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeEnd");
-      FirstReservation Range{Start, B.CreateSub(End, Start, "cj.loop.size")};
-      for (CallInst *CI : Group.second.Probes)
-        Domains.LoopRanges[CI] = Range;
+      ShareRange(Group.first->getTerminator(), Group.second.Probes,
+                 "cj.loop.size");
     }
   }
 
@@ -2057,7 +2071,7 @@ public:
             Builder, M, PlaceI, "cj.read.inheap",
             Domains && Domains->CompareBounds,
             Domains ? Domains->InteriorHits.lookup(ReadBarrier) : nullptr,
-            Domains ? Domains->LoopRanges.lookup(ReadBarrier)
+            Domains ? Domains->SharedRanges.lookup(ReadBarrier)
                     : FirstReservation{});
       }
       Domain = ReadInst->getParent();
@@ -2325,7 +2339,7 @@ public:
       Value *InHeap = emitReservedHeapSlot(
           B, M, B.CreatePtrToInt(Place, I64), "cj.store.inheap",
           Domains && Domains->CompareBounds, nullptr,
-          Domains ? Domains->LoopRanges.lookup(CI) : FirstReservation{});
+          Domains ? Domains->SharedRanges.lookup(CI) : FirstReservation{});
       Instruction *OldBranch = B.GetInsertBlock()->getTerminator();
       B.CreateCondBr(InHeap, Fast, Native);
       OldBranch->eraseFromParent();
