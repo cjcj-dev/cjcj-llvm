@@ -1,5 +1,6 @@
 # Needed by LLVM's CMake checks because this file defines multiple targets.
-set(LLVM_OPTIONAL_SOURCES PluginsTest.cpp TestPlugin.cpp DoublerPlugin.cpp PassBuilderBindingsTest.cpp)
+set(LLVM_OPTIONAL_SOURCES PluginsTest.cpp TestPlugin.cpp DoublerPlugin.cpp
+    PassBuilderBindingsTest.cpp CangjieParallelTest.cpp)
 
 # If plugins are disabled, this test will disable itself at runtime. Otherwise,
 # reconfiguring with plugins disabled will leave behind a stale executable.
@@ -46,4 +47,12 @@ add_llvm_unittest(PassesBindingsTests
 	PassBuilderBindingsTest.cpp
 	)
 target_link_libraries(PassesBindingsTests PRIVATE LLVMTestingSupport)
+
+if(LLVM_ENABLE_THREADS AND "X86" IN_LIST LLVM_TARGETS_TO_BUILD AND
+   "AArch64" IN_LIST LLVM_TARGETS_TO_BUILD)
+  # Keep process-wide command line initialization isolated from other tests.
+  set(LLVM_LINK_COMPONENTS AllTargetsCodeGens AllTargetsDescs AllTargetsInfos
+      AsmParser CodeGen Core IPO MC Passes Support Target)
+  add_llvm_unittest(CangjieParallelTests CangjieParallelTest.cpp)
+endif()
 

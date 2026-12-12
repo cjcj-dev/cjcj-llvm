@@ -609,9 +609,6 @@ keepsSafepointPollGCPointersInRegisters(
       SI.ID != Cangjie::CJStatepointID::Safepoint ||
       CJSafepointPollMaxRegistersForGCPointers == 0)
     return false;
-  if (Builder.DAG.getTarget().getOptLevel() == CodeGenOpt::None ||
-      Builder.DAG.getMachineFunction().getFunction().hasOptNone())
-    return false;
   const Triple &TT = Builder.DAG.getTarget().getTargetTriple();
   return TT.getArch() == Triple::x86_64 && TT.isOSLinux();
 }
@@ -689,16 +686,19 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
   const bool LiveInDeopt =
     SI.StatepointFlags & (uint64_t)StatepointFlags::DeoptLiveIn;
 
-  // Decide which deriver pointers will go on VRegs
-  unsigned MaxVRegPtrs = MaxRegistersForGCPointers.getValue();
-  if (keepsSafepointPollGCPointersInRegisters(SI, Builder))
+  // Cangjie O0 statepoints must spill roots, including exceptional paths.
+  const MachineFunction &MF = Builder.DAG.getMachineFunction();
+  const bool SpillRoots = CJPipeline &&
+                          (MF.getTarget().getOptLevel() == CodeGenOpt::None ||
+                           MF.getFunction().hasOptNone());
+  unsigned MaxVRegPtrs = SpillRoots ? 0 : MaxRegistersForGCPointers.getValue();
+  if (!SpillRoots && keepsSafepointPollGCPointersInRegisters(SI, Builder))
     MaxVRegPtrs = std::max(MaxVRegPtrs,
                            CJSafepointPollMaxRegistersForGCPointers.getValue());
 
-  // Pointers used on exceptional path of invoke statepoint.
-  // We cannot assing them to VRegs.
+  // Exclude roots used on the exceptional path unless explicitly enabled.
   SmallSet<SDValue, 8> LPadPointers;
-  if (!UseRegistersForGCPointersInLandingPad)
+  if (MaxVRegPtrs && !UseRegistersForGCPointersInLandingPad)
     if (const auto *StInvoke =
             dyn_cast_or_null<InvokeInst>(SI.StatepointInstr)) {
       LandingPadInst *LPI = StInvoke->getLandingPadInst();

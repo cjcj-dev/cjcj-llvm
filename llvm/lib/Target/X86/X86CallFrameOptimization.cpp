@@ -138,11 +138,7 @@ INITIALIZE_PASS(X86CallFrameOptimization, DEBUG_TYPE,
 // Also returns false in cases where it's potentially legal, but
 // we don't even want to try.
 bool X86CallFrameOptimization::isLegal(MachineFunction &MF) {
-  if (MF.getFunction().hasCangjieGC() && !EnableX86CFOpt) {
-    NoX86CFOpt.setValue(true);
-  }
-
-  if (NoX86CFOpt.getValue())
+  if (NoX86CFOpt || (MF.getFunction().hasCangjieGC() && !EnableX86CFOpt))
     return false;
 
   // We can't encode multiple DW_CFA_GNU_args_size or DW_CFA_def_cfa_offset

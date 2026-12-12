@@ -200,7 +200,6 @@ static cl::opt<bool> EnableCJDevirtual("enable-cj-devirtual", cl::init(true),
                                        cl::Hidden,
                                        cl::desc("Enable CJ Devirtual"));
 
-extern cl::opt<int> MaxRecursionInl;
 extern cl::opt<bool> CangjieLTOPreOpt;
 extern cl::opt<bool> EnableCJPtrAuthBackwardCFI;
 extern cl::opt<bool> DisableCJLTOReflection;
@@ -250,7 +249,6 @@ extern cl::opt<int> PreInlineThreshold;
 extern cl::opt<bool> CJPipeline;
 extern cl::opt<bool> CJLTOOpt;
 extern cl::opt<bool> CJDisableEscapeAnalysis;
-extern cl::opt<bool> EnableCJBarrierSplit;
 extern cl::opt<bool> EnableCJIRCEPass;
 extern cl::opt<bool> EnableCJGenericIntrinsicOpt;
 } // namespace llvm
@@ -815,12 +813,12 @@ void PassBuilder::addPGOInstrPassesForO0(ModulePassManager &MPM,
   MPM.addPass(InstrProfiling(Options, IsCS));
 }
 
+static bool shouldRunCJEscapeAnalysis(const TargetMachine *TM) {
+  return !CJDisableEscapeAnalysis && (!TM || !TM->getTargetTriple().isARM());
+}
+
 static InlineParams getInlineParamsFromOptLevel(OptimizationLevel Level) {
-  auto Params = getInlineParams(Level.getSpeedupLevel(), Level.getSizeLevel());
-  if (CJPipeline && Level.getSpeedupLevel() >= 2 &&
-      !MaxRecursionInl.getPosition())
-    Params.MaxRecursionInline = 1;
-  return Params;
+  return getInlineParams(Level.getSpeedupLevel(), Level.getSizeLevel());
 }
 
 ModuleInlinerWrapperPass
@@ -891,7 +889,7 @@ PassBuilder::buildInlinerPipeline(OptimizationLevel Level,
       if (EnableCJDevirtual)
         MainCGPipeline.addPass(CJDevirtualOpt());
     }
-    if (!CJDisableEscapeAnalysis) {
+    if (shouldRunCJEscapeAnalysis(TM)) {
       MainCGPipeline.addPass(createCGSCCToFunctionPassAdaptor(SimplifyCFGPass(
           SimplifyCFGOptions().convertSwitchRangeToICmp(true))));
       MainCGPipeline.addPass(createCGSCCToFunctionPassAdaptor(InstCombinePass()));
@@ -949,7 +947,7 @@ PassBuilder::buildModuleInlinerPipeline(OptimizationLevel Level,
       if (EnableCJDevirtual)
         MPM.addPass(createModuleToPostOrderCGSCCPassAdaptor(CJDevirtualOpt()));
     }
-    if (!CJDisableEscapeAnalysis) {
+    if (shouldRunCJEscapeAnalysis(TM)) {
       MPM.addPass(createModuleToFunctionPassAdaptor(SimplifyCFGPass(
           SimplifyCFGOptions().convertSwitchRangeToICmp(true))));
       MPM.addPass(createModuleToFunctionPassAdaptor(InstCombinePass()));
@@ -1849,7 +1847,7 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
       if (EnableCJDevirtual)
         MPM.addPass(createModuleToPostOrderCGSCCPassAdaptor(CJDevirtualOpt()));
     }
-    if (!CJDisableEscapeAnalysis) {
+    if (shouldRunCJEscapeAnalysis(TM)) {
       MPM.addPass(
           createModuleToFunctionPassAdaptor(SimplifyCFGPass(
               SimplifyCFGOptions().convertSwitchRangeToICmp(true))));

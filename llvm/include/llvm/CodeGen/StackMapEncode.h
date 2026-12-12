@@ -71,8 +71,9 @@ inline uint32_t getValidBitNums(uint32_t Value) {
 }
 
 struct CompressedInfo {
-  CompressedInfo(const std::unordered_map<uint32_t, uint32_t> &CallSavedRegMap)
-      : CSRegMap(CallSavedRegMap) {
+  CompressedInfo(const std::unordered_map<uint32_t, uint32_t> &CallSavedRegMap,
+                 int32_t SlotSize)
+      : SlotSize(SlotSize), CSRegMap(CallSavedRegMap) {
     // Items[0] means useless records and will not be emitted.
     // so that StackMapItem's Index should minus 1 before use.
     RegItem RegInfo{0};
@@ -151,6 +152,7 @@ struct CompressedInfo {
 
 public:
   // prologue
+  const int32_t SlotSize;
   uint64_t StackSize;
   uint64_t FormatType;
   unsigned CalleeSavedReg = 0; // aarch64 and x86 use 32 bit at most

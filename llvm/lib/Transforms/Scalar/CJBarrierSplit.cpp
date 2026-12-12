@@ -16,6 +16,7 @@
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Attributes.h"
@@ -30,12 +31,17 @@
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Scalar/InsertCJTBAA.h"
 #include <cstdint>
 
 using namespace llvm;
 using namespace cangjie;
+
+namespace llvm {
+extern cl::opt<bool> CJPipeline;
+}
 
 namespace {
 class SplitBarrier {
@@ -478,7 +484,8 @@ static bool splitModuleBarrier(Module &M) {
   // With 4-byte references (wasm32) it would drop the bytes after each
   // reference, so 32-bit modules keep the struct barriers, which
   // CJBarrierLowering turns into the CJ_MCC_*StructField/StaticStruct calls.
-  if (M.getDataLayout().getPointerSize(1) != 8)
+  if (M.getDataLayout().getPointerSize(1) != 8 ||
+      (CJPipeline && Triple(M.getTargetTriple()).isARM()))
     return false;
   auto C = &(M.getContext());
   int LongSize = M.getDataLayout().getPointerSizeInBits();

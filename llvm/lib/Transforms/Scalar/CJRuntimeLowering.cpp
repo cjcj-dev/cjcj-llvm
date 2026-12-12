@@ -519,10 +519,11 @@ public:
   // allocator (CJ_MCC_NewLocalArray8 -> HeapManager::AllocateLocal).
   void replaceNewArray(CallBase *CI, bool IsLocalArray = false) {
     uint64_t Size = 0; // 0 is slowpath, others is fastpath.
-    if (EnableCJNewArrayFast && !IsLocalArray && !CangjieJIT) {
+    const Triple TT(M.getTargetTriple());
+    if (EnableCJNewArrayFast && !IsLocalArray && !CangjieJIT &&
+        !(CJPipeline && TT.isARM())) {
       auto *LengthOp = dyn_cast<ConstantInt>(CI->getArgOperand(1));
       auto *ElemSizeOp = dyn_cast<ConstantInt>(CI->getArgOperand(2));
-      Triple TT(M.getTargetTriple());
       auto *Call = dyn_cast<CallInst>(CI);
       // Match the stride against the actual runtime entry (from TypeInfo).
       // A byte-sized struct, or inconsistent element metadata, is not proof

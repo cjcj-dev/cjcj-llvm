@@ -2067,9 +2067,9 @@ bool InductiveRangeCheckElimination::run(
         SE.getUnsignedRange(MaxTrips).getUnsignedMax().getZExtValue() <
             CJIRCEMinLoopIterations)
       return false;
-    LoopSizeCutoff = 16;
   }
-  if (L->getBlocks().size() >= LoopSizeCutoff) {
+  const unsigned SizeCutoff = CJPipeline ? 16 : LoopSizeCutoff.getValue();
+  if (L->getBlocks().size() >= SizeCutoff) {
     LLVM_DEBUG(dbgs() << "irce: giving up constraining loop, too large\n");
     return false;
   }

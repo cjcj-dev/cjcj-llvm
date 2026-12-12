@@ -646,10 +646,11 @@ struct AddressSanitizer {
                    bool UseAfterScope = false,
                    AsanDetectStackUseAfterReturnMode UseAfterReturn =
                        AsanDetectStackUseAfterReturnMode::Runtime)
-      : CompileKernel(ClEnableKasan.getNumOccurrences() > 0 ? ClEnableKasan
-                                                            : CompileKernel),
+      : CompileKernel(!ClEnableCjAsan && (ClEnableKasan.getNumOccurrences()
+                                            ? ClEnableKasan
+                                            : CompileKernel)),
         Recover(ClRecover.getNumOccurrences() > 0 ? ClRecover : Recover),
-        UseAfterScope(UseAfterScope || ClUseAfterScope),
+        UseAfterScope(!ClEnableCjAsan && (UseAfterScope || ClUseAfterScope)),
         UseAfterReturn(ClUseAfterReturn.getNumOccurrences() ? ClUseAfterReturn
                                                             : UseAfterReturn),
         SSGI(SSGI) {
@@ -778,8 +779,9 @@ public:
                          bool Recover = false, bool UseGlobalsGC = true,
                          bool UseOdrIndicator = false,
                          AsanDtorKind DestructorKind = AsanDtorKind::Global)
-      : CompileKernel(ClEnableKasan.getNumOccurrences() > 0 ? ClEnableKasan
-                                                            : CompileKernel),
+      : CompileKernel(!ClEnableCjAsan && (ClEnableKasan.getNumOccurrences()
+                                            ? ClEnableKasan
+                                            : CompileKernel)),
         Recover(ClRecover.getNumOccurrences() > 0 ? ClRecover : Recover),
         UseGlobalsGC(UseGlobalsGC && ClUseGlobalsGC && !this->CompileKernel),
         // Enable aliases as they should have no downside with ODR indicators.
@@ -792,7 +794,8 @@ public:
         // argument is designed as workaround. Therefore, disable both
         // ClWithComdat and ClUseGlobalsGC unless the frontend says it's ok to
         // do globals-gc.
-        UseCtorComdat(UseGlobalsGC && ClWithComdat && !this->CompileKernel),
+        UseCtorComdat(!ClEnableCjAsan && UseGlobalsGC && ClWithComdat &&
+                      !this->CompileKernel),
         DestructorKind(DestructorKind) {
     C = &(M.getContext());
     int LongSize = M.getDataLayout().getPointerSizeInBits();
@@ -1141,37 +1144,8 @@ ModuleAddressSanitizerPass::ModuleAddressSanitizerPass(
 
 PreservedAnalyses ModuleAddressSanitizerPass::run(Module &M,
                                                   ModuleAnalysisManager &MAM) {
-  // special configurations in cangjie asan
-  if (ClEnableCjAsan) {
-    // no kasan in cangjie
-    ClEnableKasan.setValue(false, true);
-    Options.CompileKernel = false;
-
-    // no read/write instrumentation, already done in frontend
-    ClInstrumentReads.setValue(false, true);
-    ClInstrumentWrites.setValue(false, true);
-    ClInstrumentAtomics.setValue(false, true);
-    ClInvalidPointerPairs.setValue(false, true);
-    ClInvalidPointerCmp.setValue(false, true);
-    ClInvalidPointerSub.setValue(false, true);
-    ClOpt.setValue(false, true);
-    ClOptimizeCallbacks.setValue(false, true);
-
-    // no uas in cangjie
-    ClUseAfterScope.setValue(false, true);
-    Options.UseAfterScope = false;
-
-    // cangjie has no initialize order issue
-    ClInitializers.setValue(false, true);
-
-    // this will interfer cangjie stackmap
-    ClRealignStack.setValue(kCjRedZoneAlign, true);
-    ClDynamicAllocaStack.setValue(false, true);
-
-    // disable comdat, which will overlap constructor in parallel compiling in cangjie
-    // refer to llvm pull request 67745 on github
-    ClWithComdat.setValue(false, true);
-  }
+  // Cangjie instruments memory accesses in the frontend. The function
+  // pass skips those accesses and pointer checks when ClEnableCjAsan is set.
   ModuleAddressSanitizer ModuleSanitizer(M, Options.CompileKernel,
                                          Options.Recover, UseGlobalGC,
                                          UseOdrIndicator, DestructorKind);
@@ -2406,7 +2380,7 @@ bool ModuleAddressSanitizer::InstrumentGlobals(IRBuilder<> &IRB, Module &M,
         Constant::getNullValue(IntptrTy),
         ConstantExpr::getPointerCast(ODRIndicator, IntptrTy));
 
-    if (ClInitializers && MD.IsDynInit)
+    if (!ClEnableCjAsan && ClInitializers && MD.IsDynInit)
       HasDynamicallyInitializedGlobals = true;
 
     LLVM_DEBUG(dbgs() << "NEW GLOBAL: " << *NewGlobal << "\n");
@@ -3052,8 +3026,11 @@ Value *FunctionStackPoisoner::createAllocaForLayout(
                               nullptr, "MyAlloca");
     assert(Alloca->isStaticAlloca());
   }
-  assert((ClRealignStack & (ClRealignStack - 1)) == 0);
-  uint64_t FrameAlignment = std::max(L.FrameAlignment, uint64_t(ClRealignStack));
+  // Cangjie stack maps require the runtime red-zone alignment.
+  const uint64_t Alignment =
+      ClEnableCjAsan ? kCjRedZoneAlign : ClRealignStack.getValue();
+  assert((Alignment & (Alignment - 1)) == 0);
+  uint64_t FrameAlignment = std::max(L.FrameAlignment, Alignment);
   Alloca->setAlignment(Align(FrameAlignment));
   return IRB.CreatePointerCast(Alloca, IntptrTy);
 }

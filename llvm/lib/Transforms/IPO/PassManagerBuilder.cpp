@@ -19,6 +19,7 @@
 #include "llvm/Analysis/CFLSteensAliasAnalysis.h"
 #include "llvm/Analysis/CJAliasAnalysis.h"
 #include "llvm/Analysis/GlobalsModRef.h"
+#include "llvm/Analysis/InlineCost.h"
 #include "llvm/Analysis/ScopedNoAliasAA.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
@@ -601,10 +602,6 @@ void PassManagerBuilder::addVectorPasses(legacy::PassManagerBase &PM,
 void PassManagerBuilder::populateModulePassManager(
     legacy::PassManagerBase &MPM) {
   if (CJPipeline) {
-    // Customize parameters for cangjie-pipeline.
-    if (OptLevel > 1 && !MaxRecursionInl.getPosition()) {
-      MaxRecursionInl = 1;
-    }
     SLPVectorize = true;
 
     // Fill Klass at the beginning since related structs may be optimized later
@@ -903,7 +900,11 @@ void
 LLVMPassManagerBuilderUseInlinerWithThreshold(LLVMPassManagerBuilderRef PMB,
                                               unsigned Threshold) {
   PassManagerBuilder *Builder = unwrap(PMB);
-  Builder->Inliner = createFunctionInliningPass(Threshold);
+  // The threshold overload does not receive the builder's optimization level.
+  auto Params = getInlineParams(Threshold);
+  if (CJPipeline && Builder->OptLevel >= 2 && !MaxRecursionInl.getPosition())
+    Params.MaxRecursionInline = 1;
+  Builder->Inliner = createFunctionInliningPass(Params);
 }
 
 void

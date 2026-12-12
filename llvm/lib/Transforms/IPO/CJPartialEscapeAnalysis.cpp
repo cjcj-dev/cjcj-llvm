@@ -82,6 +82,7 @@ static cl::opt<unsigned> CJPEAMaxLivenessFacts(
     "cj-pea-max-liveness-facts", cl::Hidden, cl::init(1U << 18),
     cl::desc("Maximum local and incoming reaching definitions per CJ PEA SCC"));
 namespace llvm {
+extern cl::opt<bool> CJPipeline;
 cl::opt<bool> CJDisablePEA("cj-disable-partial-ea",
                                   cl::Hidden, cl::init(false));
 
@@ -3808,6 +3809,10 @@ static bool escapeAnalysisImpl(LazyCallGraph::SCC &C, LazyCallGraph &CG,
 
 PreservedAnalyses CJPartialEscapeAnalysisPass::run(LazyCallGraph::SCC &C,
     CGSCCAnalysisManager &AM, LazyCallGraph &CG, CGSCCUpdateResult &UR) const {
+  // Also cover explicit pipelines and PassBuilders without a TargetMachine.
+  const Module &M = *C.begin()->getFunction().getParent();
+  if (CJPipeline && Triple(M.getTargetTriple()).isARM())
+    return PreservedAnalyses::all();
   bool Changed = escapeAnalysisImpl(C, CG, AM, UR);
   if (Changed) {
     return PreservedAnalyses::none();

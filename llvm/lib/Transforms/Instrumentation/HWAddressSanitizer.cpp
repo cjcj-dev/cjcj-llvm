@@ -249,7 +249,8 @@ bool shouldInstrumentStack(const Triple &TargetTriple) {
 }
 
 bool shouldInstrumentWithCalls(const Triple &TargetTriple) {
-  return ClInstrumentWithCalls || TargetTriple.getArch() == Triple::x86_64;
+  return (!ClEnableCjHwAsan && ClInstrumentWithCalls) ||
+         TargetTriple.getArch() == Triple::x86_64;
 }
 
 bool mightUseStackSafetyAnalysis(bool DisableOptimization) {
@@ -275,9 +276,10 @@ public:
                      const StackSafetyGlobalInfo *SSI)
       : M(M), SSI(SSI) {
     this->Recover = ClRecover.getNumOccurrences() > 0 ? ClRecover : Recover;
-    this->CompileKernel = ClEnableKhwasan.getNumOccurrences() > 0
-                              ? ClEnableKhwasan
-                              : CompileKernel;
+    this->CompileKernel =
+        !ClEnableCjHwAsan && (ClEnableKhwasan.getNumOccurrences()
+                                  ? ClEnableKhwasan
+                                  : CompileKernel);
 
     initializeModule();
   }
@@ -423,21 +425,9 @@ PreservedAnalyses HWAddressSanitizerPass::run(Module &M,
   if (shouldUseStackSafetyAnalysis(TargetTriple, Options.DisableOptimization))
     SSI = &MAM.getResult<StackSafetyGlobalAnalysis>(M);
 
-  // on cangjie, disable the followings
-  if (ClEnableCjHwAsan) {
-    Options.CompileKernel = false;
-    Options.Recover = false;
-    ClInstrumentWithCalls.setValue(false, true);
-    ClInstrumentReads.setValue(false, true);
-    ClInstrumentWrites.setValue(false, true);
-    ClInstrumentAtomics.setValue(false, true);
-    ClInstrumentByval.setValue(false, true);
-    ClEnableKhwasan.setValue(false, true);
-    ClInstrumentMemIntrinsics.setValue(false, true);
-    ClUseShortGranules.setValue(false, true);
-  }
-
-  HWAddressSanitizer HWASan(M, Options.CompileKernel, Options.Recover, SSI);
+  // Cangjie already skips memory operands and intrinsics in sanitizeFunction.
+  HWAddressSanitizer HWASan(M, Options.CompileKernel,
+                            !ClEnableCjHwAsan && Options.Recover, SSI);
   bool Modified = false;
   auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
   for (Function &F : M)
@@ -596,7 +586,9 @@ void HWAddressSanitizer::initializeModule() {
       !TargetTriple.isAndroid() || !TargetTriple.isAndroidVersionLT(30);
 
   UseShortGranules =
-      ClUseShortGranules.getNumOccurrences() ? ClUseShortGranules : NewRuntime;
+      ClUseShortGranules.getNumOccurrences()
+          ? (!ClEnableCjHwAsan && ClUseShortGranules)
+          : NewRuntime;
   OutlinedChecks =
       TargetTriple.isAArch64() && TargetTriple.isOSBinFormatELF() &&
       (ClInlineAllChecks.getNumOccurrences() ? !ClInlineAllChecks : !Recover);
@@ -1741,7 +1733,7 @@ void HWAddressSanitizer::ShadowMapping::init(Triple &TargetTriple,
     InTls = false;
     Offset = ClMappingOffset;
     WithFrameRecord = false;
-  } else if (ClEnableKhwasan || InstrumentWithCalls) {
+  } else if ((!ClEnableCjHwAsan && ClEnableKhwasan) || InstrumentWithCalls) {
     InGlobal = false;
     InTls = false;
     Offset = 0;

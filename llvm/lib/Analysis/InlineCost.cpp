@@ -635,9 +635,8 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   /// Tunable parameters that control the analysis.
   const InlineParams &Params;
 
-  // This DenseMap stores the delta change in cost and threshold after
-  // accounting for the given instruction. The map is filled only with the
-  // flag PrintInstructionComments on.
+  bool CollectInstructionComments = PrintInstructionComments;
+  // Record cost and threshold changes only when printing annotations.
   DenseMap<const Instruction *, InstructionCostDetail> InstructionCostDetailMap;
 
   /// Upper bound for the inlining cost. Bonuses are being applied to account
@@ -901,7 +900,7 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
     AtRareOverflowGuard = I == RareOverflowGuard;
     // This function is called to store the initial cost of inlining before
     // the given instruction was assessed.
-    if (!PrintInstructionComments)
+    if (!CollectInstructionComments)
       return;
     InstructionCostDetailMap[I].CostBefore = Cost;
     InstructionCostDetailMap[I].ThresholdBefore = Threshold;
@@ -910,7 +909,7 @@ class InlineCostCallAnalyzer final : public CallAnalyzer {
   void onInstructionAnalysisFinish(const Instruction *I) override {
     // This function is called to find new values of cost and threshold after
     // the instruction has been assessed.
-    if (!PrintInstructionComments)
+    if (!CollectInstructionComments)
       return;
     InstructionCostDetailMap[I].CostAfter = Cost;
     InstructionCostDetailMap[I].ThresholdAfter = Threshold;
@@ -1196,6 +1195,8 @@ public:
 
   /// Annotation Writer for instruction details
   InlineCostAnnotationWriter Writer;
+
+  void enableInstructionComments() { CollectInstructionComments = true; }
 
   void dump();
 
@@ -3011,7 +3012,7 @@ InlineResult CallAnalyzer::analyze() {
 
 void InlineCostCallAnalyzer::print(raw_ostream &OS) {
 #define DEBUG_PRINT_STAT(x) OS << "      " #x ": " << x << "\n"
-  if (PrintInstructionComments)
+  if (CollectInstructionComments)
     F.print(OS, &Writer);
   DEBUG_PRINT_STAT(NumConstantArgs);
   DEBUG_PRINT_STAT(NumConstantOffsetPtrArgs);
@@ -3428,6 +3429,9 @@ static int computeThresholdFromOptLevels(unsigned OptLevel,
 InlineParams llvm::getInlineParams(unsigned OptLevel, unsigned SizeOptLevel) {
   auto Params =
       getInlineParams(computeThresholdFromOptLevels(OptLevel, SizeOptLevel));
+  // The legacy and new PM inliners both construct their own parameters here.
+  if (CJPipeline && OptLevel >= 2 && !MaxRecursionInl.getPosition())
+    Params.MaxRecursionInline = 1;
   // At O3, use the value of -locally-hot-callsite-threshold option to populate
   // Params.LocallyHotCallSiteThreshold. Below O3, this flag has effect only
   // when it is specified explicitly.
@@ -3439,7 +3443,6 @@ InlineParams llvm::getInlineParams(unsigned OptLevel, unsigned SizeOptLevel) {
 PreservedAnalyses
 InlineCostAnnotationPrinterPass::run(Function &F,
                                      FunctionAnalysisManager &FAM) {
-  PrintInstructionComments = true;
   std::function<AssumptionCache &(Function &)> GetAssumptionCache =
       [&](Function &F) -> AssumptionCache & {
     return FAM.getResult<AssumptionAnalysis>(F);
@@ -3463,6 +3466,7 @@ InlineCostAnnotationPrinterPass::run(Function &F,
         OptimizationRemarkEmitter ORE(CalledFunction);
         InlineCostCallAnalyzer ICCA(*CalledFunction, *CI, Params, TTI,
                                     GetAssumptionCache, nullptr, &PSI, &ORE);
+        ICCA.enableInstructionComments();
         ICCA.analyze();
         OS << "      Analyzing call of " << CalledFunction->getName()
            << "... (caller:" << CI->getCaller()->getName() << ")\n";

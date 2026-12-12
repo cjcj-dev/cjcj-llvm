@@ -58,10 +58,6 @@ static cl::opt<bool> EnableCompressedBitMap(
     "enable-compressed-bitmap", cl::init(true), cl::Hidden,
     cl::desc("Enable Compressed BitMap"));
 namespace llvm {
-// struct start address alignment
-int32_t OffsetStepSize = 8;
-int32_t FuncPtrSize = 8;
-
 extern cl::opt<bool> CJPipeline;
 } // namespace llvm
 const char *StackMaps::WSMP = "Stack Maps: ";
@@ -360,6 +356,11 @@ static unsigned getDwarfRegNum(unsigned Reg, const TargetRegisterInfo *TRI) {
   return (unsigned)RegNum;
 }
 
+// Cangjie stack offsets and root locations use the same target word size.
+static int32_t getCJSlotSize(const StackMaps &SM) {
+  return SM.isARM() ? 4 : 8;
+}
+
 // cj array element should be pointer type, or primitive type or struct type
 void StackMaps::processArrayType(ArrayType *AT, int64_t RefOffset,
                                  LocationVec &Locations, unsigned Reg,
@@ -371,9 +372,9 @@ void StackMaps::processArrayType(ArrayType *AT, int64_t RefOffset,
   if (isa<PointerType>(ElementType)) {
     for (unsigned Index = 0; Index < Size; Index++) {
       Locations.emplace_back(StackMaps::Location::Indirect,
-                             FuncPtrSize, // size of the register
+                             getCJSlotSize(*this), // size of the register
                              getDwarfRegNum(Reg, TRI),
-                             RefOffset + Index * FuncPtrSize);
+                             RefOffset + Index * getCJSlotSize(*this));
     }
   } else if (StructType *ArrayStruct = dyn_cast<StructType>(ElementType)) {
     int64_t DerivedOffset = DL.getStructLayout(ArrayStruct)->getSizeInBytes();
@@ -396,7 +397,7 @@ void StackMaps::processAllocaStructType(StructType *ST, int64_t RefOffset,
         continue;
       }
       Locations.emplace_back(StackMaps::Location::Indirect,
-                             FuncPtrSize, // size of the register
+                             getCJSlotSize(*this), // size of the register
                              getDwarfRegNum(Reg, TRI), Offset);
     } else if (StructType *EST = dyn_cast<StructType>(ST->getElementType(i))) {
       processAllocaStructType(EST, Offset, Locations, Reg, GS);
@@ -456,7 +457,8 @@ StackMaps::parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,
                                   LocationVec &FOLocations,
                                   unsigned Offset) const {
   assert(MOI->isImm() && "MOI is not a Imm when parseStructArgsOperand!");
-  assert((Offset % OffsetStepSize == 0) && "Struct Offset should be aligned!");
+  assert((Offset % getCJSlotSize(*this) == 0) &&
+         "Struct Offset should be aligned!");
   const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
   if (MOI->getImm() == StackMaps::DirectMemRefOp) {
     Register Reg = (++MOI)->getReg();
@@ -473,7 +475,7 @@ StackMaps::parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,
            "The offset cannot be greater than the size of struct.");
 #endif
     // 4/8:ptr size
-    FOLocations.emplace_back(StackMaps::Location::Indirect, FuncPtrSize,
+    FOLocations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
                              getDwarfRegNum(Reg, TRI), Imm + Offset);
   } else if (MOI->getImm() == StackMaps::IndirectMemRefOp) {
     int64_t Size = (++MOI)->getImm();
@@ -511,7 +513,7 @@ StackMaps::parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
       if (*GS->isGCManagedPointer(PT) ||
           *GS->isGCManagedPointer(PT->getElementType())) {
         // 4/8:ptr size
-        Locations.emplace_back(StackMaps::Location::Indirect, FuncPtrSize,
+        Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
                                getDwarfRegNum(Reg, TRI), Imm);
       }
     }
@@ -519,7 +521,7 @@ StackMaps::parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
     // The FI of alloca may be modify in tryToElideArgumentCopy.
     // In this case, alloca type must be a pointer type.
     // 4/8:ptr size
-    Locations.emplace_back(StackMaps::Location::Indirect, FuncPtrSize,
+    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
                            getDwarfRegNum(Reg, TRI), Imm);
   }
   return ++MOI;
@@ -534,7 +536,7 @@ StackMaps::parseStackPtrOperand(MachineInstr::const_mop_iterator MOI,
     int64_t Size = (++MOI)->getImm();
     Register Reg = (++MOI)->getReg();
     int64_t Imm = (++MOI)->getImm();
-    assert((Imm % OffsetStepSize == 0) && "Stack Offset align error!");
+    assert((Imm % getCJSlotSize(*this) == 0) && "Stack Offset align error!");
     Locations.emplace_back(StackMaps::Location::Indirect, Size,
                            getDwarfRegNum(Reg, TRI), Imm);
   } else if (MOI->getImm() == StackMaps::DirectMemRefOp) {
@@ -542,8 +544,8 @@ StackMaps::parseStackPtrOperand(MachineInstr::const_mop_iterator MOI,
     int64_t Imm = (++MOI)->getImm();
     int64_t FI = (++MOI)->getImm();
     (void)FI;
-    assert((Imm % OffsetStepSize == 0) && "Stack Offset align error!");
-    Locations.emplace_back(StackMaps::Location::Indirect, FuncPtrSize,
+    assert((Imm % getCJSlotSize(*this) == 0) && "Stack Offset align error!");
+    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
                            getDwarfRegNum(Reg, TRI), Imm); // 4/8: pointer size
   } else {
     report_fatal_error("MOI is error when parseStackPtrOperand!");
@@ -1065,8 +1067,6 @@ void StackMaps::recordCJReturnMap(const MCSymbol &PC) {
 
 void StackMaps::recordCJStackMap(const MachineInstr &MI,
                                  bool RecordAllRefInReg) {
-  const Triple TT(AP.MMI->getModule()->getTargetTriple());
-  OffsetStepSize = TT.isARM() ? 4 : 8;
   MCSymbol *MILabel = AP.OutStreamer->getContext().createTempSymbol();
   AP.OutStreamer->emitLabel(MILabel);
   recordStatepoint(*MILabel, MI, RecordAllRefInReg);
@@ -1276,8 +1276,6 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
   unsigned CSIdxEnd = 0;
   const Triple TT(AP.MMI->getModule()->getTargetTriple());
   bool IsWindows = TT.isOSWindows();
-  OffsetStepSize = TT.isARM() ? 4 : 8;
-  FuncPtrSize = TT.isARM() ? 4 : 8;
   for (auto const &FR : FnInfos) {
     MCSymbol *StackmapFunction =
         OutContext.getOrCreateSymbol(".Lstack_map." + FR.first->getName());
@@ -1286,7 +1284,8 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
     CompressedInfo Data(
         (IsWindows && isX86_64()) ? X86WinCalleeSavedReg
             : isX86_64() ? X86CalleeSavedReg 
-            : isAArch64() ? AArch64CalleeSavedReg : ARMCalleeSavedReg);
+            : isAArch64() ? AArch64CalleeSavedReg : ARMCalleeSavedReg,
+        getCJSlotSize(*this));
     prepareCompressedData(Data, FR.second, CSIdxStart, CSIdxEnd);
     emitCangjieCompressedData(OS, Data);
     CSIdxStart = CSIdxEnd;
@@ -1304,7 +1303,7 @@ static void setPrologueInfo(CompressedInfo &Data,
   }
   for (const auto &CS : FnInfo.CSReg2Stack) {
     Data.CalleeSavedReg |= Data.CSRegMap.at(CS.first);
-    int Offset = CS.second / OffsetStepSize;
+    int Offset = CS.second / Data.SlotSize;
     Offset = (Offset > 0) ? Offset : -Offset;
     Data.CalleeSavedOffsets.emplace_back(Offset);
   }
@@ -1356,9 +1355,9 @@ struct MaxWidthOfRefInfo {
 void calculateStackSlots(MaxWidthOfRefInfo &WidthInfo,
                          CompressedInfo::SlotItem &StackSlot,
                          const SmallVector<int64_t, 8> &BOffsets,
-                         int64_t MaxOffset, int64_t MinOffset) {
+                         int64_t MaxOffset, int64_t MinOffset, int32_t SlotSize) {
   StackSlot.BaseOffset = MaxOffset;
-  uint32_t MaxBitIdx = (MaxOffset - MinOffset) / OffsetStepSize;
+  uint32_t MaxBitIdx = (MaxOffset - MinOffset) / SlotSize;
   WidthInfo.SlotBitIdx = std::max(WidthInfo.SlotBitIdx, MaxBitIdx);
   // 64: uint64_t
   uint32_t SlotBitVecSize = (MaxBitIdx / 64) + 1;
@@ -1368,10 +1367,10 @@ void calculateStackSlots(MaxWidthOfRefInfo &WidthInfo,
   auto OriDataVec = std::vector<uint32_t>(OriDataVecSize, 0);
 
   for (const auto &Offset : BOffsets) {
-    if (Offset % OffsetStepSize != 0) {
+    if (Offset % SlotSize != 0) {
       report_fatal_error("Offset should be aligned!");
     }
-    uint32_t BitIdx = (MaxOffset - Offset) / OffsetStepSize;
+    uint32_t BitIdx = (MaxOffset - Offset) / SlotSize;
     // 64: uint64_t
     StackSlot.SlotBit[BitIdx / 64] |= ((uint64_t)1 << (BitIdx % 64));
     // prepare origion data. highest bit is always keep zero here.
@@ -1459,7 +1458,8 @@ addItemInfo(CompressedInfo &Data, const StackMaps::CallsiteInfo &CSI,
   WidthInfo.RegBit = std::max(WidthInfo.RegBit, RegInfo.RegBit);
   // 64: use uint64_t to store bit value.
   if (!BOffsets.empty()) {
-    calculateStackSlots(WidthInfo, StackSlot, BOffsets, MaxOffset, MinOffset);
+    calculateStackSlots(WidthInfo, StackSlot, BOffsets, MaxOffset, MinOffset,
+                        Data.SlotSize);
   }
   unsigned BaseOffsetBytes = getMinBytesForInt(StackSlot.BaseOffset);
   WidthInfo.BaseOffsetBytes = std::max(WidthInfo.BaseOffsetBytes,
@@ -1781,9 +1781,9 @@ void DataEncoder::emitCommentForPrologueAndStackMapItemHeader() {
   Comment << ", offsets(without sign): [";
   if (CalleeSaveOffsetsSize != 0) {
     for (int I = 0; I < CalleeSaveOffsetsSize - 1; ++I) {
-      Comment << (readVarUint() * OffsetStepSize) << ", ";
+      Comment << (readVarUint() * Data.SlotSize) << ", ";
     }
-    Comment << (readVarUint() * OffsetStepSize);
+    Comment << (readVarUint() * Data.SlotSize);
   }
   uint32_t StackMapItemNum = readVarUint();
   Comment << "]\n\t#StackMapItem nums:" << StackMapItemNum;
@@ -1826,7 +1826,7 @@ void DataEncoder::emitCommentForSlots(raw_svector_ostream &Comment,
     for (unsigned Idx = 0; Idx < Width; ++Idx) { // 64: uint64_t
       if (SlotBit & ((uint64_t)1 << Idx)) {
         // Each bit represents 4 or 8 Byte offsets
-        int32_t Off = BaseOffset - Idx * FuncPtrSize;
+        int32_t Off = BaseOffset - Idx * Data.SlotSize;
         Comment << " " << Off;
       }
     }
@@ -1841,7 +1841,7 @@ void DataEncoder::emitCommentForSlots(raw_svector_ostream &Comment,
     while (SlotBitBitNums > 64) {
       SlotBitBitNums -= 64;
       EmitSlotBitComment(readBits(64), 64);
-      BaseOffset -= 64 * FuncPtrSize; // each bit represents 4/8 bytes
+      BaseOffset -= 64 * Data.SlotSize; // each bit represents 4/8 bytes
     }
     EmitSlotBitComment(readBits(SlotBitBitNums), SlotBitBitNums);
   } else {

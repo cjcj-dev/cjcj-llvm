@@ -117,10 +117,6 @@ static cl::opt<bool> SROAStrictInbounds("sroa-strict-inbounds", cl::init(false),
                                         cl::Hidden);
 
 namespace {
-/// 8: default vector size.
-static SmallVector<uint64_t, 8> GCPtrOffsets;
-/// Pointer size of current target.
-static size_t PointerSize = 0;
 /// A custom IRBuilder inserter which prefixes all names, but only in
 /// Assert builds.
 class IRBuilderPrefixedInserter final : public IRBuilderDefaultInserter {
@@ -264,6 +260,10 @@ public:
     std::inplace_merge(Slices.begin(), SliceI, Slices.end());
   }
 
+  bool containsGCPtr(uint64_t BeginOffset, uint64_t EndOffset) const;
+  Type *getTypePartition(const DataLayout &DL, Type *Ty, uint64_t Offset,
+                         uint64_t Size) const;
+
   // Forward declare the iterator and range accessor for walking the
   // partitions.
   class partition_iterator;
@@ -314,6 +314,14 @@ private:
   /// store a pointer to that here and abort trying to form slices of the
   /// alloca. This will be null if the alloca slices are analyzed successfully.
   Instruction *PointerEscapingInstr;
+
+  // Cangjie partition boundaries depend on the layout of this alloca.
+  const unsigned PointerSize;
+  SmallVector<uint64_t, 8> GCPtrOffsets;
+  void extractGCPtrOffsets(const DataLayout &DL, StructType *STy,
+                           uint64_t BaseOffset);
+  Type *constructPackedSubStruct(const DataLayout &DL, StructType *STy,
+                                 uint64_t Offset, uint64_t Size) const;
 
   /// The slices of the alloca.
   ///
@@ -422,7 +430,7 @@ public:
 /// Try to find the first GC Pointer offset in given range.
 /// If found, return true.
 /// If not, return false.
-static bool containGCPtr(uint64_t BeginOffset, uint64_t EndOffset) {
+bool AllocaSlices::containsGCPtr(uint64_t BeginOffset, uint64_t EndOffset) const {
   for (auto GCOffset : GCPtrOffsets) {
     if (GCOffset >= BeginOffset && GCOffset < EndOffset) {
       return true;
@@ -448,6 +456,7 @@ class AllocaSlices::partition_iterator
   /// Most of the state for walking the partitions is held in a class
   /// with a nice interface for examining them.
   Partition P;
+  const AllocaSlices *AS;
 
   /// We need to keep the end of the slices to know when to stop.
   AllocaSlices::iterator SE;
@@ -467,8 +476,9 @@ class AllocaSlices::partition_iterator
 
   /// Sets the partition to be empty at given iterator, and sets the
   /// end iterator.
-  partition_iterator(AllocaSlices::iterator SI, AllocaSlices::iterator SE)
-      : P(SI), SE(SE) {
+  partition_iterator(const AllocaSlices &AS, AllocaSlices::iterator SI,
+                     AllocaSlices::iterator SE)
+      : P(SI), AS(&AS), SE(SE) {
     // If not already at the end, advance our state to form the initial
     // partition.
     if (SI != SE)
@@ -478,11 +488,12 @@ class AllocaSlices::partition_iterator
   /// If the start offset of partition is not alignment,
   /// we need to split it for record stackmaps.
   void splitUnAlginment() {
+    const unsigned PointerSize = AS->PointerSize;
     assert(PointerSize > 0 && "Unexpected PointerSize!");
     if (!CJPipeline ||                                // Only for Cangjie
         P.EndOffset - P.BeginOffset <= PointerSize || // Less than pointer size
         P.BeginOffset % PointerSize == 0 ||           // Already alignment
-        !containGCPtr(P.BeginOffset, P.EndOffset))    // No GC pointer
+        !AS->containsGCPtr(P.BeginOffset, P.EndOffset))
       return;
     // Record original end offset.
     NextEndOffset = P.EndOffset;
@@ -684,8 +695,8 @@ public:
 /// partitions to cover regions of the alloca only accessed via split
 /// slices.
 iterator_range<AllocaSlices::partition_iterator> AllocaSlices::partitions() {
-  return make_range(partition_iterator(begin(), end()),
-                    partition_iterator(end(), end()));
+  return make_range(partition_iterator(*this, begin(), end()),
+                    partition_iterator(*this, end(), end()));
 }
 
 static Value *foldSelectInst(SelectInst &SI) {
@@ -1150,7 +1161,7 @@ AllocaSlices::AllocaSlices(const DataLayout &DL, AllocaInst &AI)
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
       AI(AI),
 #endif
-      PointerEscapingInstr(nullptr) {
+      PointerEscapingInstr(nullptr), PointerSize(DL.getPointerSize()) {
   SliceBuilder PB(DL, AI, *this);
   SliceBuilder::PtrInfo PtrI = PB.visitPtr(AI);
   if (PtrI.isEscaped() || PtrI.isAborted()) {
@@ -1167,6 +1178,10 @@ AllocaSlices::AllocaSlices(const DataLayout &DL, AllocaInst &AI)
   // Sort the uses. This arranges for the offsets to be in ascending order,
   // and the sizes to be in descending order.
   llvm::stable_sort(Slices);
+
+  if (CJPipeline && !Slices.empty())
+    if (auto *STy = dyn_cast<StructType>(AI.getAllocatedType()))
+      extractGCPtrOffsets(DL, STy, 0);
 }
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
@@ -2929,7 +2944,7 @@ private:
              DL.isLegalInteger(DL.getTypeSizeInBits(ScalarTy).getFixedSize());
     }();
 
-    bool NeedCJMemset = containGCPtr(NewBeginOffset, NewEndOffset);
+    bool NeedCJMemset = AS.containsGCPtr(NewBeginOffset, NewEndOffset);
     // If this doesn't map cleanly onto the alloca type, and that type isn't
     // a single value type, just emit a memset.
     if (!CanContinue) {
@@ -3815,13 +3830,14 @@ static void getInnerTys(const DataLayout &DL, StructType *STy,
   }
 }
 
-static Type *constructPackedSubStruct(const DataLayout &DL, StructType *STy,
-                                      uint64_t Offset, uint64_t Size) {
+Type *AllocaSlices::constructPackedSubStruct(const DataLayout &DL,
+                                              StructType *STy, uint64_t Offset,
+                                              uint64_t Size) const {
   if (!CJPipeline) {
     return nullptr;
   }
   uint64_t EndOffset = Offset + Size;
-  if (!containGCPtr(Offset, EndOffset)) {
+  if (!containsGCPtr(Offset, EndOffset)) {
     return nullptr;
   }
   // 8: default vector size.
@@ -3846,8 +3862,8 @@ static Type *constructPackedSubStruct(const DataLayout &DL, StructType *STy,
 /// when the size or offset cause either end of type-based partition to be off.
 /// Also, this is a best-effort routine. It is reasonable to give up and not
 /// return a type if necessary.
-static Type *getTypePartition(const DataLayout &DL, Type *Ty, uint64_t Offset,
-                              uint64_t Size) {
+Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
+                                     uint64_t Offset, uint64_t Size) const {
   if (Offset == 0 && DL.getTypeAllocSize(Ty).getFixedSize() == Size)
     return stripAggregateTypeWrapping(DL, Ty);
   if (Offset > DL.getTypeAllocSize(Ty).getFixedSize() ||
@@ -4492,8 +4508,8 @@ AllocaInst *SROAPass::rewritePartition(AllocaInst &AI, AllocaSlices &AS,
       SliceTy = CommonUseTy.first;
   // If not, can we find an appropriate subtype in the original allocated type?
   if (!SliceTy)
-    if (Type *TypePartitionTy = getTypePartition(DL, AI.getAllocatedType(),
-                                                 P.beginOffset(), P.size()))
+    if (Type *TypePartitionTy = AS.getTypePartition(
+            DL, AI.getAllocatedType(), P.beginOffset(), P.size()))
       SliceTy = TypePartitionTy;
   // If still not, can we use the largest bitwidth integer type used?
   if (!SliceTy && CommonUseTy.second)
@@ -4627,8 +4643,8 @@ AllocaInst *SROAPass::rewritePartition(AllocaInst &AI, AllocaSlices &AS,
   return NewAI;
 }
 
-static void extractGCPtrOffsets(const DataLayout &DL, StructType *STy,
-                                uint64_t BaseOffset) {
+void AllocaSlices::extractGCPtrOffsets(const DataLayout &DL, StructType *STy,
+                                       uint64_t BaseOffset) {
   uint32_t Idx = 0;
   for (auto ElementTy : STy->elements()) {
     uint64_t Offset = DL.getStructLayout(STy)->getElementOffset(Idx);
@@ -4650,13 +4666,6 @@ bool SROAPass::splitAlloca(AllocaInst &AI, AllocaSlices &AS) {
   unsigned NumPartitions = 0;
   bool Changed = false;
   const DataLayout &DL = AI.getModule()->getDataLayout();
-
-  if (CJPipeline) {
-    GCPtrOffsets.clear();
-    if (auto *STy = dyn_cast<StructType>(AI.getAllocatedType())) {
-      extractGCPtrOffsets(DL, STy, 0);
-    }
-  }
 
   // First try to pre-split loads and stores.
   Changed |= presplitLoadsAndStores(AI, AS);
@@ -4887,8 +4896,6 @@ bool SROAPass::runOnAlloca(AllocaInst &AI) {
     return true;
   }
   const DataLayout &DL = AI.getModule()->getDataLayout();
-
-  PointerSize = DL.getPointerSize();
 
   // Skip alloca forms that this analysis can't handle.
   auto *AT = AI.getAllocatedType();

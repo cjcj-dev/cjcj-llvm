@@ -624,9 +624,6 @@ static bool keepsSafepointPollGCPointersInRegisters(const MachineInstr &MI,
     return false;
   if (StatepointOpers(&MI).getID() != Cangjie::CJStatepointID::Safepoint)
     return false;
-  if (MF.getTarget().getOptLevel() == CodeGenOpt::None ||
-      MF.getFunction().hasOptNone())
-    return false;
   const Triple &TT = MF.getTarget().getTargetTriple();
   return TT.getArch() == Triple::x86_64 && TT.isOSLinux();
 }
@@ -656,14 +653,20 @@ bool FixupStatepointCallerSaved::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   StatepointProcessor SPP(MF);
   unsigned NumStatepoints = 0;
+  // Match the per-function spill policy in StatepointLowering.
+  const bool SpillRoots = CJPipeline &&
+                          (MF.getTarget().getOptLevel() == CodeGenOpt::None ||
+                           F.hasOptNone());
   bool AllowGCPtrInCSR = PassGCPtrInCSR;
   for (MachineInstr *I : Statepoints) {
     ++NumStatepoints;
     if (MaxStatepointsWithRegs.getNumOccurrences() &&
         NumStatepoints >= MaxStatepointsWithRegs)
       AllowGCPtrInCSR = false;
-    Changed |= SPP.process(
-        *I, AllowGCPtrInCSR || keepsSafepointPollGCPointersInRegisters(*I, MF));
+    const bool AllowRegisters =
+        !SpillRoots &&
+        (AllowGCPtrInCSR || keepsSafepointPollGCPointersInRegisters(*I, MF));
+    Changed |= SPP.process(*I, AllowRegisters);
   }
   return Changed;
 }

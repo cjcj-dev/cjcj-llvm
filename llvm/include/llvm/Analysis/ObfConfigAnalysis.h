@@ -12,6 +12,7 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/raw_ostream.h"
 #include <map>
+#include <random>
 
 namespace llvm {
 
@@ -134,7 +135,7 @@ public:
 private:
   std::map<std::string, std::vector<Rule>> RuleMap;
   void loadConfig(const std::string &ConfigPath);
-  unsigned int RandSeed;
+  std::mt19937 Generator;
 };
 
 class Matcher {

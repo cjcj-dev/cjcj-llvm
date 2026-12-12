@@ -543,7 +543,8 @@ static bool isTsanAtomic(const Instruction *I) {
 void ThreadSanitizer::InsertRuntimeIgnores(Function &F) {
   InstrumentationIRBuilder IRB(F.getEntryBlock().getFirstNonPHI());
   IRB.CreateCall(TsanIgnoreBegin);
-  EscapeEnumerator EE(F, "tsan_ignore_cleanup", ClHandleCxxExceptions);
+  EscapeEnumerator EE(F, "tsan_ignore_cleanup",
+                      !ClEnableCjTsan && ClHandleCxxExceptions);
   while (IRBuilder<> *AtExit = EE.Next()) {
     InstrumentationIRBuilder::ensureDebugInfo(*AtExit, F);
     AtExit->CreateCall(TsanIgnoreEnd);
@@ -578,11 +579,8 @@ bool ThreadSanitizer::sanitizeFunction(Function &F,
   SmallVector<Instruction*, 8> MemIntrinCalls;
   bool Res = false;
   bool HasCalls = false;
-  bool SanitizeFunction = F.hasFnAttribute(Attribute::SanitizeThread);
-  if (ClEnableCjTsan) {
-    SanitizeFunction = true;
-    ClHandleCxxExceptions = false;
-  }
+  const bool SanitizeFunction =
+      ClEnableCjTsan || F.hasFnAttribute(Attribute::SanitizeThread);
   const DataLayout &DL = F.getParent()->getDataLayout();
   // Traverse all instructions, collect loads/stores/returns, check for calls.
   for (auto &BB : F) {
@@ -654,7 +652,8 @@ bool ThreadSanitizer::sanitizeFunction(Function &F,
         IRB.getInt32(0));
     IRB.CreateCall(TsanFuncEntry, ReturnAddress);
 
-    EscapeEnumerator EE(F, "tsan_cleanup", ClHandleCxxExceptions);
+    EscapeEnumerator EE(F, "tsan_cleanup",
+                        !ClEnableCjTsan && ClHandleCxxExceptions);
     while (IRBuilder<> *AtExit = EE.Next()) {
       InstrumentationIRBuilder::ensureDebugInfo(*AtExit, F);
       AtExit->CreateCall(TsanFuncExit, {});

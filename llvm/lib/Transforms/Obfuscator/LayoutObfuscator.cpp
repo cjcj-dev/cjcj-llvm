@@ -556,9 +556,9 @@ void LayoutObfuscator::getCurrentPackage(const Module &M) {
 PreservedAnalyses LayoutObfuscator::run(Module &M, ModuleAnalysisManager &AM) {
   this->ObfConfig = AM.getResult<ObfConfigAnalysis>(M);
   getCurrentPackage(M);
-  if (ObfOutputSymMapFile.size() == 0) {
-    ObfOutputSymMapFile = CurrentPackage + ".obf.map";
-  }
+  const std::string OutputFile = ObfOutputSymMapFile.empty()
+                                     ? CurrentPackage + ".obf.map"
+                                     : ObfOutputSymMapFile.getValue();
   if (ObfInputSymMapFiles.size() != 0)
     SymbolMap.loadMappingFiles(ObfInputSymMapFiles);
   if (ObfUserSymMapFile.size() != 0)
@@ -574,6 +574,6 @@ PreservedAnalyses LayoutObfuscator::run(Module &M, ModuleAnalysisManager &AM) {
   recordDebugInfo(M);
   obfuscateDebugInfo(M);
   reorderFunctions(M);
-  SymbolMap.saveOutputMappingFile(ObfOutputSymMapFile);
+  SymbolMap.saveOutputMappingFile(OutputFile);
   return PreservedAnalyses::all();
 }

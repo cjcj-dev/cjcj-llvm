@@ -623,18 +623,14 @@ void ObfConfig::loadConfig(const std::string &ConfigPath) {
   InputFile.close();
 }
 
-ObfConfig::ObfConfig() {
-  if (ObfLevel > MAX_OBF_LEVEL)
-    ObfLevel = MAX_OBF_LEVEL;
-  else if (ObfLevel == 0)
-    ObfLevel = DEFAULT_OBF_LEVEL;
-
-  RandSeed = ConfigSeed;
-  srand(RandSeed);
+ObfConfig::ObfConfig() : Generator(ConfigSeed) {
   this->loadConfig(ConfigFile);
 }
 
-unsigned int ObfConfig::getObfLevel() { return ObfLevel; }
+unsigned int ObfConfig::getObfLevel() {
+  return ObfLevel ? std::min<unsigned>(ObfLevel, MAX_OBF_LEVEL)
+                  : DEFAULT_OBF_LEVEL;
+}
 
 unsigned int ObfConfig::getMaxObfLevel() { return MAX_OBF_LEVEL; }
 
@@ -693,8 +689,7 @@ std::string ObfConfig::hash(const StringRef &Input, bool ToAscii) {
 }
 
 unsigned int ObfConfig::getRandNum() {
-  unsigned int RD = rand();
-  return RD;
+  return Generator() >> 1;
 }
 
 AnalysisKey ObfConfigAnalysis::Key;
