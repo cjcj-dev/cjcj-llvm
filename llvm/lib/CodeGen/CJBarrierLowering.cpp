@@ -350,10 +350,16 @@ static Value *loadFirstHeapBound(IRBuilder<> &B, Module *M, StringRef TableName,
                       B.CreateInBoundsGEP(Ty, Table, {Zero, Zero}), Name);
 }
 
+struct FirstReservation {
+  Value *Start = nullptr;
+  Value *Size = nullptr;
+};
+
 static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *PlaceI,
                                    const Twine &Name,
                                    bool CompareBounds = false,
-                                   Value *InteriorHit = nullptr) {
+                                   Value *InteriorHit = nullptr,
+                                   FirstReservation Range = {}) {
   LLVMContext &C = M->getContext();
 
   // Keep the decision at this helper's original read/store call sites.
@@ -371,21 +377,25 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
                          MDBuilder(C).createBranchWeights(2000, 1));
   }
   Builder.SetInsertPoint(Probe);
-  Value *FirstStart = loadFirstHeapBound(Builder, M, "g_cjHeapRangeStart",
-                                         Name + ".first.start");
-  Value *FirstEnd = loadFirstHeapBound(Builder, M, "g_cjHeapRangeEnd",
-                                       Name + ".first.end");
-  // Multiple checks in an x86 loop or its peeled prefix compete with loop
-  // operands for registers. Direct comparisons can use memory operands and
-  // leave the slot address live for the subsequent load or store.
-  Value *FirstHit =
-      CompareBounds
-          ? Builder.CreateAnd(Builder.CreateICmpUGE(PlaceI, FirstStart),
-                              Builder.CreateICmpULT(PlaceI, FirstEnd),
-                              Name + ".first.hit")
-          : Builder.CreateICmpULT(Builder.CreateSub(PlaceI, FirstStart),
-                                  Builder.CreateSub(FirstEnd, FirstStart),
-                                  Name + ".first.hit");
+  Value *End = nullptr;
+  if (!Range.Start) {
+    Range.Start = loadFirstHeapBound(Builder, M, "g_cjHeapRangeStart",
+                                     Name + ".first.start");
+    End = loadFirstHeapBound(Builder, M, "g_cjHeapRangeEnd", Name + ".first.end");
+  }
+  Value *FirstHit;
+  if (CompareBounds && End) {
+    // Direct comparisons can use x86 memory operands when the bounds
+    // are only needed here.
+    FirstHit = Builder.CreateAnd(Builder.CreateICmpUGE(PlaceI, Range.Start),
+                                 Builder.CreateICmpULT(PlaceI, End),
+                                 Name + ".first.hit");
+  } else {
+    Value *Offset = Builder.CreateSub(PlaceI, Range.Start);
+    if (!Range.Size)
+      Range.Size = Builder.CreateSub(End, Range.Start);
+    FirstHit = Builder.CreateICmpULT(Offset, Range.Size, Name + ".first.hit");
+  }
   Builder.CreateCondBr(FirstHit, Done, Scan,
                        MDBuilder(C).createBranchWeights(2000, 1));
 
@@ -864,60 +874,63 @@ static bool isPlainStorage(CallBase *CI) {
 static bool isAllocation(CallInst *CI);
 static uint64_t getBoundedArrayAllocationBytes(const GCStatepointInst *SP);
 
-// Byte size of the object allocation that Ptr addresses at offset zero, or 0.
-// MCC_NewObject/MCC_NewPinnedObject allocate exactly their size operand,
-// AlignUp(instance size, 8) + TYPEINFO_PTR_SIZE, and return non-null (runtime
-// CompilerCalls.cpp:123-158). Arrays accepted by isAllocation use the
-// runtime's exact MArray extent. Interior pointers and cycles yield 0.
-static uint64_t getAllocatedObjectBytes(Value *Ptr,
-                                        SmallPtrSetImpl<Value *> &Active,
-                                        DenseMap<Value *, uint64_t> &Known) {
-  auto It = Known.find(Ptr);
-  if (It != Known.end())
-    return It->second;
-  if (!Ptr->getType()->isPointerTy() ||
-      Ptr->getType()->getPointerAddressSpace() != 1 ||
-      Active.size() == 64 || !Active.insert(Ptr).second)
-    return 0;
+// Return the guaranteed allocation extent at offset zero. A loop-carried
+// object can return to the same phi through one or more relocations. Walk
+// the entire graph once: every reachable definition must be a forwarding
+// edge or a sized allocation. Taking the minimum over the leaves avoids
+// caching a partial result while visiting a cycle.
+static uint64_t getAllocatedObjectBytes(Value *Ptr) {
+  SmallVector<Value *, 16> Worklist{Ptr};
+  SmallPtrSet<Value *, 16> Seen;
+  uint64_t Min = UINT64_MAX;
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    if (Seen.size() > 64 || !V->getType()->isPointerTy() ||
+        V->getType()->getPointerAddressSpace() != 1)
+      return 0;
 
-  uint64_t Bytes = [&]() -> uint64_t {
-    if (auto *Result = dyn_cast<GCResultInst>(Ptr)) {
-      auto *SP = dyn_cast<GCStatepointInst>(Result->getStatepoint());
-      const Function *Callee = SP ? SP->getActualCalledFunction() : nullptr;
-      if (!Callee || SP->actual_arg_size() < 2)
-        return 0;
-      StringRef Name = Callee->getName();
-      if (!Name.isCangjieNewObjFunction() && Name != NewObjFastStr &&
-          Name != "CJ_MCC_NewPinnedObject")
-        return isAllocation(Result) ? getBoundedArrayAllocationBytes(SP) : 0;
-      auto *Size = dyn_cast<ConstantInt>((SP->actual_arg_begin() + 1)->get());
-      return Size && !Size->isNegative() ? Size->getZExtValue() : 0;
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      append_range(Worklist, Phi->incoming_values());
+      continue;
     }
-    if (auto *Relocate = dyn_cast<GCRelocateInst>(Ptr))
-      return getAllocatedObjectBytes(Relocate->getDerivedPtr(), Active, Known);
-    if (auto *Op = dyn_cast<Operator>(Ptr))
-      if (Op->getOpcode() == Instruction::BitCast ||
-          Op->getOpcode() == Instruction::AddrSpaceCast)
-        return getAllocatedObjectBytes(Op->getOperand(0), Active, Known);
-    uint64_t Min = UINT64_MAX;
-    auto Merge = [&](Value *Incoming) {
-      Min = std::min(Min, getAllocatedObjectBytes(Incoming, Active, Known));
-      return Min != 0;
-    };
-    if (auto *Phi = dyn_cast<PHINode>(Ptr))
-      return Phi->getNumIncomingValues() != 0 &&
-                     llvm::all_of(Phi->incoming_values(), Merge)
-                 ? Min
-                 : 0;
-    if (auto *Select = dyn_cast<SelectInst>(Ptr))
-      return Merge(Select->getTrueValue()) && Merge(Select->getFalseValue())
-                 ? Min
-                 : 0;
-    return 0;
-  }();
-  Active.erase(Ptr);
-  Known[Ptr] = Bytes;
-  return Bytes;
+    if (auto *Select = dyn_cast<SelectInst>(V)) {
+      Worklist.push_back(Select->getTrueValue());
+      Worklist.push_back(Select->getFalseValue());
+      continue;
+    }
+    if (auto *Reloc = dyn_cast<GCRelocateInst>(V)) {
+      if (Reloc->getBasePtr() != Reloc->getDerivedPtr())
+        return 0;
+      Worklist.push_back(Reloc->getDerivedPtr());
+      continue;
+    }
+    if (auto *Cast = dyn_cast<BitCastOperator>(V)) {
+      Worklist.push_back(Cast->getOperand(0));
+      continue;
+    }
+    auto *Result = dyn_cast<GCResultInst>(V);
+    if (!Result)
+      return 0;
+    auto *SP = dyn_cast<GCStatepointInst>(Result->getStatepoint());
+    const Function *Callee = SP ? SP->getActualCalledFunction() : nullptr;
+    if (!Callee || SP->actual_arg_size() < 2)
+      return 0;
+    StringRef Name = Callee->getName();
+    if (Name.isCangjieNewObjFunction() || Name == NewObjFastStr ||
+        Name == "CJ_MCC_NewPinnedObject") {
+      auto *Size = dyn_cast<ConstantInt>((SP->actual_arg_begin() + 1)->get());
+      if (!Size || Size->isNegative() || !Size->getValue().isIntN(64))
+        return 0;
+      Min = std::min(Min, Size->getZExtValue());
+    } else {
+      Min = std::min(Min, getBoundedArrayAllocationBytes(SP));
+    }
+    if (!Min)
+      return 0;
+  }
+  return Min == UINT64_MAX ? 0 : Min;
 }
 
 // A GEP without inbounds makes no in-object promise. A constant field offset
@@ -943,10 +956,7 @@ static bool isAllocatedObjectField(GEPOperator *GEP) {
       break;
     }
   }
-  SmallPtrSet<Value *, 16> Active;
-  DenseMap<Value *, uint64_t> Known;
-  return !Offset.isNegative() &&
-         Offset.ult(getAllocatedObjectBytes(Base, Active, Known));
+  return !Offset.isNegative() && Offset.ult(getAllocatedObjectBytes(Base));
 }
 
 static bool hasProvenNonHeapDestination(Value *Slot);
@@ -1371,9 +1381,7 @@ static bool isAllocationSlotStore(CallInst *Access) {
   const uint64_t SlotBytes = DL.getPointerSize(1);
   const uint64_t HeaderBytes =
       isArrayAllocation(Alloc) ? 2 * SlotBytes : SlotBytes;
-  SmallPtrSet<Value *, 16> Active;
-  DenseMap<Value *, uint64_t> Known;
-  const uint64_t Bytes = getAllocatedObjectBytes(Alloc, Active, Known);
+  const uint64_t Bytes = getAllocatedObjectBytes(Alloc);
   return Bytes >= HeaderBytes + SlotBytes && !Offset.isNegative() &&
          Offset.uge(HeaderBytes) && Offset.ule(Bytes - SlotBytes);
 }
@@ -1677,6 +1685,7 @@ struct SlotDomainCache {
   DenseMap<CallInst *, Decision> Decisions;
   DenseMap<CallInst *, Value *> LoopDomains;
   DenseMap<CallInst *, Value *> InteriorHits;
+  DenseMap<CallInst *, FirstReservation> LoopRanges;
   bool CompareBounds = false;
 
   void record(CallInst *CI, BasicBlock *Join, BasicBlock *Plain) {
@@ -1759,6 +1768,7 @@ static void analyzeSlotDomainLeaders(Function &F,
   Optional<DominatorTree> DT;
   Optional<LoopInfo> LI;
   MapVector<std::pair<Instruction *, Value *>, SmallVector<CallInst *, 2>> Hoist;
+  MapVector<BasicBlock *, SmallVector<CallInst *, 4>> FieldProbes;
   const DataLayout &DL = F.getParent()->getDataLayout();
   for (CallInst *CI : Barriers) {
     if (!CI->getParent())
@@ -1862,6 +1872,9 @@ static void analyzeSlotDomainLeaders(Function &F,
 
     if (L->getHeader() != CI->getParent() || !L->isLoopInvariant(Key) ||
         (Key != Slot && !getKnownSlotExtent(Key, DL))) {
+      if (auto *Field = dyn_cast<GetElementPtrInst>(Slot))
+        if (Field->hasAllConstantIndices() && !L->isLoopInvariant(Field))
+          FieldProbes[Pre].push_back(CI);
       if (Read)
         if (Value *Hit = getLoopInteriorHit(*L, Pre, Key, Slot))
           Domains.InteriorHits[CI] = Hit;
@@ -1876,6 +1889,23 @@ static void analyzeSlotDomainLeaders(Function &F,
   const Triple TT(F.getParent()->getTargetTriple());
   Domains.CompareBounds = LI && !LI->empty() && Barriers.size() > 1 &&
                           TT.isOSLinux() && TT.getArch() == Triple::x86_64;
+
+  // The reservation table is published once before mutators start. Share
+  // its first interval across independent field probes, even when the
+  // owners relocate. Only the bounds are invariant: each probe still uses
+  // the current slot, including on the secondary-reservation path.
+  if (Domains.CompareBounds) {
+    for (auto &Group : FieldProbes) {
+      if (Group.second.size() < 2)
+        continue;
+      IRBuilder<> B(Group.first->getTerminator());
+      Value *Start = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeStart");
+      Value *End = loadFirstHeapBound(B, F.getParent(), "g_cjHeapRangeEnd");
+      FirstReservation Range{Start, B.CreateSub(End, Start, "cj.loop.size")};
+      for (CallInst *CI : Group.second)
+        Domains.LoopRanges[CI] = Range;
+    }
+  }
 
   // Emitting a range check splits its insertion block. Keep the original
   // terminator as the insertion point, and finish all loop queries first.
@@ -1932,7 +1962,9 @@ public:
         InHeap = emitReservedHeapSlot(
             Builder, M, PlaceI, "cj.read.inheap",
             Domains && Domains->CompareBounds,
-            Domains ? Domains->InteriorHits.lookup(ReadBarrier) : nullptr);
+            Domains ? Domains->InteriorHits.lookup(ReadBarrier) : nullptr,
+            Domains ? Domains->LoopRanges.lookup(ReadBarrier)
+                    : FirstReservation{});
       }
       Domain = ReadInst->getParent();
       Domain->splitBasicBlock(ReadInst, "loadFast");
@@ -2169,9 +2201,10 @@ public:
     } else {
       B.CreateBr(Done);
       B.SetInsertPoint(Entry->getTerminator());
-      Value *InHeap = emitReservedHeapSlot(B, M, B.CreatePtrToInt(Place, I64),
-                                           "cj.store.inheap",
-                                           Domains && Domains->CompareBounds);
+      Value *InHeap = emitReservedHeapSlot(
+          B, M, B.CreatePtrToInt(Place, I64), "cj.store.inheap",
+          Domains && Domains->CompareBounds, nullptr,
+          Domains ? Domains->LoopRanges.lookup(CI) : FirstReservation{});
       Instruction *OldBranch = B.GetInsertBlock()->getTerminator();
       B.CreateCondBr(InHeap, Fast, Native);
       OldBranch->eraseFromParent();
@@ -2558,9 +2591,30 @@ static unsigned recordRequiredSlots(const LoweredBarrierRecord &Rec) {
 static bool hasEpochBoundaryBetween(
     const LoweredBarrierRecord &Prev, const LoweredBarrierRecord &Next,
     const SmallPtrSetImpl<const Instruction *> &KnownGCDataLoads) {
-  BasicBlock *BB = Prev.JoinBB;
-  if (!BB || BB != Next.EntryBB)
+  BasicBlock *BB = Next.EntryBB;
+  if (!Prev.JoinBB || !BB)
     return true;
+  // A bounds or null guard can split consecutive reads. Walk back through
+  // single-predecessor blocks so the previous join (including all slow
+  // reloads) dominates the next test. Reject merges, calls that may poll,
+  // and long live ranges.
+  if (BB != Prev.JoinBB) {
+    if (Prev.BarrierKind != LoweredBarrierRecord::ReadFast ||
+        Next.BarrierKind != LoweredBarrierRecord::ReadFast ||
+        Prev.PrimaryMaskSlot != Next.PrimaryMaskSlot)
+      return true;
+    unsigned Budget = 8;
+    while (BB != Prev.JoinBB) {
+      if (!Budget-- || BB->isEHPad())
+        return true;
+      for (Instruction &I : *BB)
+        if (isEpochBoundary(I, KnownGCDataLoads))
+          return true;
+      BB = BB->getSinglePredecessor();
+      if (!BB || !isa<BranchInst>(BB->getTerminator()))
+        return true;
+    }
+  }
   BasicBlock::iterator StartIt =
       (Prev.BarrierKind == LoweredBarrierRecord::ElidedWrite)
           ? std::next(Prev.LastInst->getIterator())
@@ -2576,9 +2630,9 @@ static bool hasEpochBoundaryBetween(
 }
 
 // Level 1: Reuse (ThreadGCData*, LoadBad, MarkBad, StoreGood, StoreBad) across
-// multiple barriers in the same basic-block epoch segment, merging slow-path
+// multiple barriers in a straight-line epoch segment, merging slow-path
 // reloads via PHIs at each barrier join block.
-static void cacheSameBlockGCEpoch(
+static void cacheGCEpoch(
     Function &F, BarrierEpochTracker &Tracker,
     const SmallPtrSetImpl<BasicBlock *> &HoistedLoopBlocks) {
   Module *M = F.getParent();
@@ -2859,7 +2913,7 @@ static void optimizeGCEpoch(Function &F, BarrierEpochTracker &Tracker) {
         LLVMContext::MD_prof,
         MDBuilder(F.getContext()).createBranchWeights(2000, 1));
   }
-  cacheSameBlockGCEpoch(F, Tracker, HoistedLoopBlocks);
+  cacheGCEpoch(F, Tracker, HoistedLoopBlocks);
 }
 
 /// CJBarrierLowering - This pass rewrites calls to the llvm.gcread or
