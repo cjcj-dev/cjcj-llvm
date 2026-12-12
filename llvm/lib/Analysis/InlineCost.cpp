@@ -1956,6 +1956,54 @@ InlineCostCallAnalyzer::getHotCallSiteThreshold(CallBase &Call,
   return None;
 }
 
+// Inlining an array initializer on a fresh object exposes its backing
+// allocations to escape analysis. Inlining the consumer then exposes array
+// lengths and slot provenance to the bounds and barrier passes. A constant
+// trip limit can similarly specialize a local array loop.
+static int getCJArrayBonus(CallBase &Call, Function &Callee) {
+  if (!Callee.hasLocalLinkage() || !Callee.hasCangjieGC() ||
+      !Call.getCaller()->hasCangjieGC() || Call.getCaller() == &Callee ||
+      Callee.hasOptSize() || Callee.hasFnAttribute(Attribute::Cold))
+    return 0;
+
+  // A forwarding wrapper may itself be inlined at a fresh allocation.
+  bool Fresh = false, ConstantArg = false, Forwarded = false;
+  for (Value *Arg : Call.args()) {
+    Forwarded |= isa<Argument>(Arg) && Arg->getType()->isPointerTy() &&
+                 Arg->getType()->getPointerAddressSpace() == 1;
+    if (auto *Alloc = dyn_cast<CallBase>(Arg))
+      if (Function *Fn = Alloc->getCalledFunction())
+        Fresh |= Fn->isCangjieNewObject();
+    if (auto *C = dyn_cast<ConstantInt>(Arg))
+      ConstantArg |= C->getValue().isStrictlyPositive();
+  }
+  if (!Fresh && !ConstantArg && !Forwarded)
+    return 0;
+
+  unsigned Arrays = 0, Accesses = 0, Budget = 512;
+  for (Instruction &I : instructions(Callee)) {
+    if (!Budget--)
+      return 0;
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+      auto *Ty = dyn_cast<StructType>(GEP->getSourceElementType());
+      if (Ty && Ty->hasName() && Ty->getName().isCangjieArrayLayout() &&
+          !GEP->hasAllConstantIndices())
+        ++Accesses;
+    }
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!Fresh || !CB || !CB->getCalledFunction() || CB->arg_size() < 2 ||
+        (!ConstantArg && !isa<ConstantInt>(CB->getArgOperand(1))))
+      continue;
+    StringRef Name = CB->getCalledFunction()->getName();
+    if (Name.startswith("CJ_MCC_NewArray") || Name == "CJ_MCC_NewObjArray")
+      ++Arrays;
+  }
+  // Credit the checks and slow paths exposed per site. Cap the growth
+  // separately for initializers, which can also shed allocation calls.
+  return 20 * InlineConstants::InstrCost *
+         std::max(std::min(Arrays, 16u), std::min(Accesses, 8u));
+}
+
 void InlineCostCallAnalyzer::updateThreshold(CallBase &Call, Function &Callee) {
   // If no size growth is allowed for this inlining, set Threshold to 0.
   if (!allowSizeGrowth(Call)) {
@@ -2061,6 +2109,10 @@ void InlineCostCallAnalyzer::updateThreshold(CallBase &Call, Function &Callee) {
       }
     }
   }
+
+  if (CJPipeline && !Caller->hasOptSize() && !CostBenefitAnalysisEnabled &&
+      !InlineThreshold.getNumOccurrences() && Threshold == DefaultThreshold)
+    Threshold += getCJArrayBonus(Call, Callee);
 
   Threshold += TTI.adjustInliningThreshold(&Call);
 
