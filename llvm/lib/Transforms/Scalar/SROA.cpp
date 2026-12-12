@@ -77,6 +77,7 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Scalar/InsertCJTBAA.h"
@@ -316,7 +317,7 @@ private:
   Instruction *PointerEscapingInstr;
 
   // Cangjie partition boundaries depend on the layout of this alloca.
-  const unsigned PointerSize;
+  const uint64_t PointerSize;
   SmallVector<uint64_t, 8> GCPtrOffsets;
   void extractGCPtrOffsets(const DataLayout &DL, StructType *STy,
                            uint64_t BaseOffset);
@@ -488,7 +489,7 @@ class AllocaSlices::partition_iterator
   /// If the start offset of partition is not alignment,
   /// we need to split it for record stackmaps.
   void splitUnAlginment() {
-    const unsigned PointerSize = AS->PointerSize;
+    const uint64_t PointerSize = AS->PointerSize;
     assert(PointerSize > 0 && "Unexpected PointerSize!");
     if (!CJPipeline ||                                // Only for Cangjie
         P.EndOffset - P.BeginOffset <= PointerSize || // Less than pointer size
@@ -497,8 +498,8 @@ class AllocaSlices::partition_iterator
       return;
     // Record original end offset.
     NextEndOffset = P.EndOffset;
-    // Split current P by align the beginOffset.
-    P.EndOffset = ((P.BeginOffset + PointerSize - 1) & (~(PointerSize - 1)));
+    // Split at the next pointer-aligned offset.
+    P.EndOffset = alignTo(P.BeginOffset, PointerSize);
     // Record original SJ.
     NextSJ = P.SJ;
     // Keep the SI and SJ within the range of P

@@ -586,9 +586,8 @@ void HWAddressSanitizer::initializeModule() {
       !TargetTriple.isAndroid() || !TargetTriple.isAndroidVersionLT(30);
 
   UseShortGranules =
-      ClUseShortGranules.getNumOccurrences()
-          ? (!ClEnableCjHwAsan && ClUseShortGranules)
-          : NewRuntime;
+      !ClEnableCjHwAsan &&
+      (ClUseShortGranules.getNumOccurrences() ? ClUseShortGranules : NewRuntime);
   OutlinedChecks =
       TargetTriple.isAArch64() && TargetTriple.isOSBinFormatELF() &&
       (ClInlineAllChecks.getNumOccurrences() ? !ClInlineAllChecks : !Recover);
