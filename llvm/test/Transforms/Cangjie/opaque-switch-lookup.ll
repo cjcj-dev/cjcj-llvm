@@ -4,7 +4,7 @@
 
 target triple = "x86_64-unknown-linux-gnu"
 
-; AS0 addresses can refer to slots containing managed pointers.
+; AS0 constants remain native even when the slots contain managed pointers.
 @a = external global ptr addrspace(1)
 @b = external global ptr addrspace(1)
 @c = external global ptr addrspace(1)
@@ -14,8 +14,11 @@ target triple = "x86_64-unknown-linux-gnu"
 
 ; LOOKUP-DAG: @switch.table.native = {{.*}}constant [3 x ptr]
 ; LOOKUP-DAG: @switch.table.managed = {{.*}}constant [3 x ptr addrspace(1)]
+; CJ: @switch.table.native = {{.*}}constant [3 x ptr]
+; CJ-NOT: @switch.table.managed
 ; CJ-LABEL: define ptr @native(
-; CJ: switch i32
+; CJ: getelementptr inbounds [3 x ptr], ptr @switch.table.native
+; CJ: load ptr,
 ; CJ: phi ptr
 define ptr @native(i32 %n) {
 entry:
