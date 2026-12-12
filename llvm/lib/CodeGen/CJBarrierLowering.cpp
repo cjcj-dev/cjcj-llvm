@@ -1707,6 +1707,7 @@ static void analyzeSlotDomainLeaders(Function &F,
                                      SmallPtrSetImpl<CallInst *> &HeapSlots,
                                      SlotDomainCache &Domains) {
   DenseMap<Value *, SmallVector<CallInst *, 4>> Seen;
+  DenseMap<Value *, GetElementPtrInst *> Payloads;
   Optional<DominatorTree> DT;
   Optional<LoopInfo> LI;
   MapVector<std::pair<Instruction *, Value *>, SmallVector<CallInst *, 2>> Hoist;
@@ -1729,7 +1730,22 @@ static void analyzeSlotDomainLeaders(Function &F,
     const bool Elided = CI->getMetadata(BarrierElidedMD) != nullptr;
     const bool Checked =
         !Elided && (Read || storeStrength(CI) != GCWriteRef::Unknown);
-    SmallVectorImpl<CallInst *> &Earlier = Seen[Key];
+    // Statepoint rewriting rematerializes the same payload GEP for separate
+    // element accesses. Match the complete expression for dominance lookup
+    // only. A non-inbounds payload need not share its owner's domain, and
+    // the original SSA value is still required for preheader insertion.
+    Value *LookupKey = Key;
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(Key)) {
+      if (!GEP->isInBounds() && GEP->hasAllConstantIndices()) {
+        auto *&First = Payloads[GEP->getPointerOperand()];
+        if (!First)
+          First = GEP;
+        else if (First->getSourceElementType() == GEP->getSourceElementType() &&
+                 First->isIdenticalTo(GEP))
+          LookupKey = First;
+      }
+    }
+    SmallVectorImpl<CallInst *> &Earlier = Seen[LookupKey];
     CallInst *Leader = nullptr;
     if (!Earlier.empty() && !HeapSlots.count(CI)) {
       if (!DT)
