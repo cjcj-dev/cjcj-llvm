@@ -1,4 +1,6 @@
 ; RUN: opt -S -passes='loop-mssa(licm)' -verify-each %s | FileCheck %s
+; Move the assumption to %read, where it no longer dominates the preheader.
+; RUN: sed -e '/^  call void @llvm.assume/{h;d;}' -e '/^read:$/G' %s | opt -S -passes='loop-mssa(licm)' -verify-each | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/i64 24/i64 25/' %s | opt -S -passes='loop-mssa(licm)' | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/i64 24/i64 32/' %s | opt -S -passes='loop-mssa(licm)' | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/i64 24/i64 9223372036854775800/' %s | opt -S -passes='loop-mssa(licm)' | FileCheck %s --check-prefix=KEEP

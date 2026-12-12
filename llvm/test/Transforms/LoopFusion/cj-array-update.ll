@@ -2,12 +2,17 @@
 ; RUN: opt --cangjie-pipeline -mtriple=x86_64 -passes='default<O2>' -S %s | FileCheck %s
 ;
 ; RUN: opt -passes=cj-array-fusion -verify-each -S %s | FileCheck %s --check-prefix=FUSED
+; RUN: sed 's/mul i8 %x, 3/sdiv i8 %x, 3/' %s | opt -passes=cj-array-fusion -verify-each -S | FileCheck %s --check-prefix=FUSED
+; RUN: sed 's/add i8 %v/sdiv i8 %v/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed 's/mul i8 %x, 3/srem i8 %x, -1/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed 's/mul i8 %x, 3/udiv i8 %x, 0/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/ptr %initialptr$/ptr addrspace(1) %a/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/; POLL //' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/; ESCAPE //' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/; LIVEOUT //' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/%next, 65536/%next, 65535/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed -e 's/65536/4294967297/g' -e 's/64:64:64:64/64:64:64:32/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed -e 's/; OFFSET //' -e '/getelementptr inbounds/s/%a,/%base,/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/getelementptr inbounds/getelementptr/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/store i8/store volatile i8/' %s | opt -passes=cj-array-fusion -S | FileCheck %s --check-prefix=KEEP
 ;
@@ -37,6 +42,7 @@ declare void @escape(ptr addrspace(1))
 ; CHECK: ret i8
 define i8 @update_reduce(ptr addrspace(1) noalias %a, ptr %initialptr) gc "cangjie" {
 entry:
+  ; OFFSET %base = getelementptr i8, ptr addrspace(1) %a, i64 9223372036854775800
   br label %update
 
 update:

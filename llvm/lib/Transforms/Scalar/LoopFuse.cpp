@@ -56,6 +56,7 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/InitializePasses.h"
@@ -1912,8 +1913,11 @@ struct ArrayTraversal {
       return false;
     IV = L->getCanonicalInductionVariable();
     auto *Cmp = L->getLatchCmpInst();
-    if (!IV || !Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ ||
-        L->getHeader()->getTerminator()->getSuccessor(1) != L->getHeader() ||
+    if (!IV || !Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ)
+      return false;
+    auto *Br = cast<BranchInst>(L->getHeader()->getTerminator());
+    if (Br->getSuccessor(0) == L->getHeader() ||
+        Br->getSuccessor(1) != L->getHeader() ||
         Cmp->getOperand(0) != IV->getIncomingValueForBlock(L->getHeader()))
       return false;
     Count = dyn_cast<ConstantInt>(Cmp->getOperand(1));
@@ -1925,8 +1929,11 @@ struct ArrayTraversal {
 // The producer can read other arrays: its own memory operations retain their
 // relative order. The consumer must have exactly one simple memory access.
 static bool isArrayComputation(Instruction &I) {
-  return isa<BinaryOperator, CastInst, CmpInst, SelectInst, GetElementPtrInst,
-             BranchInst, PHINode>(I);
+  // Fusion can move a trapping division or remainder before later stores.
+  if (isa<BinaryOperator>(I))
+    return isSafeToSpeculativelyExecute(&I);
+  return isa<CastInst, CmpInst, SelectInst, GetElementPtrInst, BranchInst,
+             PHINode>(I);
 }
 
 static bool sameArrayStream(StoreInst &Store, LoadInst &Load,
@@ -1944,8 +1951,7 @@ static bool sameArrayStream(StoreInst &Store, LoadInst &Load,
       !Dst->getNumIndices())
     return false;
 
-  // Identical constant prefix and unit-stride final index. In particular,
-  // reject a wide IV that would wrap in the address space's index type.
+  // Require an identical constant prefix and a unit-stride final index.
   unsigned Last = Dst->getNumOperands() - 1;
   for (unsigned I = 1; I < Last; ++I)
     if (!isa<ConstantInt>(Dst->getOperand(I)) ||
@@ -1955,13 +1961,17 @@ static bool sameArrayStream(StoreInst &Store, LoadInst &Load,
     return false;
   const DataLayout &DL = Store.getModule()->getDataLayout();
   unsigned Bits = DL.getIndexTypeSizeInBits(Dst->getType());
-  uint64_t Max = APInt::getSignedMaxValue(Bits).getLimitedValue();
-  uint64_t Stride = DL.getTypeAllocSize(Ty).getFixedValue();
   APInt Offset(Bits, 0);
   Value *Base = Dst->getPointerOperand()->stripAndAccumulateConstantOffsets(
       DL, Offset, /*AllowNonInbounds=*/true);
-  return Update.Count->getValue().ule(Max / Stride) &&
-         isIdentifiedFunctionLocal(Base);
+  if (Offset.isNegative() || !isIdentifiedFunctionLocal(Base))
+    return false;
+
+  // Leave room for the base offset and the full stride-scaled trip count
+  // in the address space's signed index type.
+  APInt Remaining = APInt::getSignedMaxValue(Bits) - Offset;
+  uint64_t Stride = DL.getTypeAllocSize(Ty).getFixedValue();
+  return Update.Count->getValue().ule(Remaining.getLimitedValue() / Stride);
 }
 
 struct ArrayFusion {
