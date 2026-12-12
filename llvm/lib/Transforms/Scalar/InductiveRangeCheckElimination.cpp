@@ -84,6 +84,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -1440,6 +1441,17 @@ bool LoopConstrainer::run() {
   if (CJPipeline && NeedsPreLoop && NeedsPostLoop)
     return false;
 
+  // Cloning an outer loop also duplicates the inner loop's barriers and
+  // safepoints. These are still represented as ordinary loads here.
+  if (CJPipeline && (NeedsPreLoop || NeedsPostLoop)) {
+    for (Loop *Sub : OriginalLoop)
+      for (BasicBlock *BB : Sub->blocks())
+        for (Instruction &I : *BB)
+          if (isa<LoadInst>(I) &&
+              I.getMetadata(CJGCInstrReplace::GC_READ_REF_IID))
+            return false;
+  }
+
   Value *ExitPreLoopAt = nullptr;
   Value *ExitMainLoopAt = nullptr;
   const SCEVConstant *MinusOneS =
@@ -1934,6 +1946,57 @@ static bool optimizeNUWCompare(Loop *L, ScalarEvolution &SE) {
   return Changed;
 }
 
+// A running index can be carried out of an inner do-while and into the
+// next outer iteration. If it starts equal to the outer IV and both take
+// the same unit step, the first inner increment already exceeds the IV.
+// Folding the latch exposes a single counted loop to later passes.
+static bool foldLockstepLatch(Loop *L, ScalarEvolution &SE) {
+  Loop *Outer = L->getParentLoop();
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Outer || !Latch || L->getLoopPreheader() != Outer->getHeader() ||
+      !Outer->getLoopPreheader())
+    return false;
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!Br || !Br->isConditional() || Br->getSuccessor(1) != L->getHeader())
+    return false;
+  BasicBlock *Exit = Br->getSuccessor(0);
+  if (Exit != Outer->getLoopLatch() || L->contains(Exit) ||
+      Exit->getSinglePredecessor() != Latch)
+    return false;
+
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_SGT)
+    return false;
+  auto *Bound = dyn_cast<PHINode>(Cmp->getOperand(1));
+  Value *Next = Cmp->getOperand(0);
+  PHINode *Index;
+  if (!Bound || Bound->getParent() != Outer->getHeader() ||
+      !match(Next, m_Add(bind_ty<PHINode>(Index), m_One())) ||
+      Index->getParent() != L->getHeader() ||
+      Index->getIncomingValueForBlock(Latch) != Next ||
+      !match(Bound->getIncomingValueForBlock(Exit),
+             m_Add(m_Specific(Bound), m_One())))
+    return false;
+
+  auto *Carry = dyn_cast<PHINode>(
+      Index->getIncomingValueForBlock(Outer->getHeader()));
+  if (!Carry || Carry->getParent() != Outer->getHeader())
+    return false;
+  Value *FromInner = Carry->getIncomingValueForBlock(Exit);
+  if (auto *LCSSA = dyn_cast<PHINode>(FromInner))
+    if (LCSSA->getParent() == Exit)
+      FromInner = LCSSA->getIncomingValueForBlock(Latch);
+  Value *Start = Bound->getIncomingValueForBlock(Outer->getLoopPreheader());
+  if (FromInner != Next || !isa<ConstantInt>(Start) ||
+      Carry->getIncomingValueForBlock(Outer->getLoopPreheader()) != Start ||
+      SE.getSignedRangeMax(SE.getSCEV(Bound)).isMaxSignedValue())
+    return false;
+
+  Br->setCondition(ConstantInt::getTrue(Br->getContext()));
+  SE.forgetTopmostLoop(L);
+  return true;
+}
+
 // A descending search often starts at the current outer index. Prove the
 // upper bound before constraining the loop, so a conditional store does not
 // need a checked pre-loop. The check need not execute on every iteration.
@@ -1996,7 +2059,9 @@ static bool eliminateCountdownCheck(Loop *L, ScalarEvolution &SE) {
 
 bool InductiveRangeCheckElimination::run(
     Loop *L, function_ref<void(Loop *, bool)> LPMAddNewLoop) {
-  if (CJPipeline) { // Don't too large
+  if (CJPipeline) {
+    if (foldLockstepLatch(L, SE))
+      return true;
     const SCEV *MaxTrips = SE.getConstantMaxBackedgeTakenCount(L);
     if (!isa<SCEVCouldNotCompute>(MaxTrips) &&
         SE.getUnsignedRange(MaxTrips).getUnsignedMax().getZExtValue() <
