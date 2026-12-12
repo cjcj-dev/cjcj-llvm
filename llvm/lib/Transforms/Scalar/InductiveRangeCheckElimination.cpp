@@ -1934,6 +1934,66 @@ static bool optimizeNUWCompare(Loop *L, ScalarEvolution &SE) {
   return Changed;
 }
 
+// A descending search often starts at the current outer index. Prove the
+// upper bound before constraining the loop, so a conditional store does not
+// need a checked pre-loop. The check need not execute on every iteration.
+static bool eliminateCountdownCheck(Loop *L, ScalarEvolution &SE) {
+  Loop *Outer = L->getParentLoop();
+  if (!Outer || !L->isInnermost() || !Outer->getLoopLatch() ||
+      !Outer->isLoopExiting(Outer->getLoopLatch()))
+    return false;
+
+  SmallVector<BranchInst *, 4> Checks;
+  for (BasicBlock *BB : L->blocks()) {
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Br || !Br->isConditional() || !L->contains(Br->getSuccessor(0)) ||
+        L->contains(Br->getSuccessor(1)))
+      continue;
+    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_ULT ||
+        !Cmp->getOperand(0)->getType()->isIntegerTy() ||
+        !Outer->isLoopInvariant(Cmp->getOperand(1)))
+      continue;
+
+    auto *IV = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Cmp->getOperand(0)));
+    if (!IV)
+      continue;
+    auto *Start = IV;
+    if (IV->getLoop() == L) {
+      if (!IV->getStepRecurrence(SE)->isAllOnesValue() ||
+          !SE.isLoopBackedgeGuardedByCond(L, ICmpInst::ICMP_NE, IV,
+                                          SE.getZero(IV->getType())))
+        continue;
+      Start = dyn_cast<SCEVAddRecExpr>(IV->getStart());
+    }
+    if (!Start || Start->getLoop() != Outer ||
+        !Start->getStepRecurrence(SE)->isOne())
+      continue;
+
+    // The outer loop takes Limit - Distance backedges. Proving that
+    // First < Distance <= Limit excludes wrap for both unit-stride IVs.
+    const SCEV *Count = SE.getExitCount(Outer, Outer->getLoopLatch());
+    const SCEV *Bound = SE.getSCEV(Cmp->getOperand(1));
+    if (isa<SCEVCouldNotCompute>(Count) || Count->getType() != IV->getType())
+      continue;
+    auto *Distance = dyn_cast<SCEVConstant>(SE.getMinusSCEV(Bound, Count));
+    if (!Distance ||
+        !SE.isKnownPredicate(ICmpInst::ICMP_ULT, Start->getStart(), Distance) ||
+        !SE.isLoopEntryGuardedByCond(
+            Outer, ICmpInst::ICMP_ULT,
+            SE.getMinusSCEV(Distance, SE.getOne(IV->getType())), Bound))
+      continue;
+
+    Checks.push_back(Br);
+  }
+  if (Checks.empty())
+    return false;
+  for (BranchInst *Br : Checks)
+    Br->setCondition(ConstantInt::getTrue(Br->getContext()));
+  SE.forgetTopmostLoop(L);
+  return true;
+}
+
 bool InductiveRangeCheckElimination::run(
     Loop *L, function_ref<void(Loop *, bool)> LPMAddNewLoop) {
   if (CJPipeline) { // Don't too large
@@ -1954,6 +2014,9 @@ bool InductiveRangeCheckElimination::run(
     LLVM_DEBUG(dbgs() << "irce: loop has no preheader, leaving\n");
     return false;
   }
+
+  if (CJPipeline && eliminateCountdownCheck(L, SE))
+    return true;
 
   LLVMContext &Context = Preheader->getContext();
   SmallVector<InductiveRangeCheck, 16> RangeChecks;
