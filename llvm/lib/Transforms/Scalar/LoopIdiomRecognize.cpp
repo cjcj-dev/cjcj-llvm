@@ -61,6 +61,7 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/CodeGen/CangjieRuntimeLayout.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
@@ -361,6 +362,472 @@ static void deleteDeadInstruction(Instruction *I) {
 //
 //===----------------------------------------------------------------------===//
 
+namespace {
+// A post-tested traversal of [0, Count). Only the reduction, if any, may
+// communicate a value to the exit. In particular, never coarsen a loop
+// containing a call, poll, atomic or managed reference access.
+struct CJTraversal {
+  PHINode *IV;
+  ICmpInst *Done;
+  uint64_t Count;
+  StoreInst *Store = nullptr;
+  SmallVector<LoadInst *, 2> Loads;
+
+  bool match(Loop *L, bool AllowReduction = false);
+};
+
+bool CJTraversal::match(Loop *L, bool AllowReduction) {
+  if (!L || L->getNumBlocks() != 1 || !L->getLoopPreheader() || L->getLoopID())
+    return false;
+  BasicBlock *BB = L->getHeader();
+  IV = L->getCanonicalInductionVariable();
+  Done = L->getLatchCmpInst();
+  if (!IV || !IV->getType()->isIntegerTy(64) || !Done || !Done->hasOneUse() ||
+      Done->getPredicate() != ICmpInst::ICMP_EQ ||
+      cast<BranchInst>(BB->getTerminator())->getSuccessor(1) != BB ||
+      Done->getOperand(0) != IV->getIncomingValueForBlock(BB))
+    return false;
+  auto *Limit = dyn_cast<ConstantInt>(Done->getOperand(1));
+  if (!Limit || !Limit->getValue().isStrictlyPositive())
+    return false;
+  Count = Limit->getZExtValue();
+
+  for (Instruction &I : *BB) {
+    if (auto *S = dyn_cast<StoreInst>(&I)) {
+      if (Store || !S->isSimple() || S->getCJStoreStrength() ||
+          S->getMetadata(CJGCInstrReplace::GC_WRITE_REF_IID))
+        return false;
+      Store = S;
+    } else if (auto *Load = dyn_cast<LoadInst>(&I)) {
+      if (!Load->isSimple() ||
+          Load->getMetadata(CJGCInstrReplace::GC_READ_REF_IID))
+        return false;
+      Loads.push_back(Load);
+    } else if (!isa<BinaryOperator, CastInst, GetElementPtrInst, ICmpInst,
+                    PHINode, BranchInst>(I)) {
+      return false;
+    }
+    // In particular, an extra division consuming a changed accumulator
+    // must not introduce a division by zero, even if its result is dead.
+    if (isa<BinaryOperator>(I) && !isSafeToSpeculativelyExecute(&I))
+      return false;
+    if (!AllowReduction && llvm::any_of(I.users(), [BB](User *U) {
+          return cast<Instruction>(U)->getParent() != BB;
+        }))
+      return false;
+  }
+  return true;
+}
+
+// Require a constant prefix and a unit-stride scalar index.
+static GetElementPtrInst *getCJElement(Value *Ptr, Type *Ty, PHINode *IV) {
+  auto *G = dyn_cast<GetElementPtrInst>(Ptr);
+  if (!G || !G->isInBounds() || !G->getNumIndices() ||
+      G->getResultElementType() != Ty || G->getPointerAddressSpace() != 1 ||
+      G->getOperand(G->getNumOperands() - 1) != IV)
+    return nullptr;
+  const DataLayout &DL = G->getModule()->getDataLayout();
+  if (DL.getIndexSizeInBits(1) != 64 ||
+      DL.getTypeAllocSize(Ty) != DL.getTypeStoreSize(Ty))
+    return nullptr;
+  for (unsigned I = 1; I + 1 < G->getNumOperands(); ++I)
+    if (!isa<ConstantInt>(G->getOperand(I)))
+      return nullptr;
+  return G;
+}
+
+// Convert (scale * i) % modulus to a short, repeating constant vector.
+// This also avoids per-lane soft-float conversions on targets without F16C.
+static bool foldCJPeriodicFill(Loop *L, LoopInfo &LI, ScalarEvolution &SE) {
+  using namespace PatternMatch;
+  CJTraversal Fill;
+  if (!Fill.match(L) || !Fill.Store || !Fill.Loads.empty() ||
+      !L->hasDedicatedExits())
+    return false;
+  StoreInst *Store = Fill.Store;
+  Type *Ty = Store->getValueOperand()->getType();
+  if (!Ty->isHalfTy() && !Ty->isFloatTy() && !Ty->isDoubleTy())
+    return false;
+  auto *G = getCJElement(Store->getPointerOperand(), Ty, Fill.IV);
+  if (!G || !G->getType()->isOpaquePointerTy() ||
+      !L->isLoopInvariant(G->getPointerOperand()))
+    return false;
+
+  // An adjacent traversal of the same range may overwrite the entire
+  // initialization. Require a direct path with no intervening observer.
+  BasicBlock *Between = L->getUniqueExitBlock();
+  if (Between->size() == 1 && isa<BranchInst>(Between->getTerminator()) &&
+      Between->getSingleSuccessor()) {
+    Loop *Next = LI.getLoopFor(Between->getSingleSuccessor());
+    CJTraversal Overwrite;
+    if (Next != L && Overwrite.match(Next) &&
+        Next->getLoopPreheader() == Between && Overwrite.Store &&
+        Overwrite.Loads.empty() && Overwrite.Count == Fill.Count &&
+        Overwrite.Store->getValueOperand()->getType() == Ty) {
+      auto *Other = getCJElement(Overwrite.Store->getPointerOperand(), Ty,
+                                 Overwrite.IV);
+      if (Other && G->isSameOperationAs(Other) &&
+          G->getSourceElementType() == Other->getSourceElementType() &&
+          std::equal(G->op_begin(), G->op_end() - 1, Other->op_begin())) {
+        Store->eraseFromParent();
+        return true;
+      }
+    }
+  }
+
+  ConstantInt *Scale, *Mod;
+  if (!match(Store->getValueOperand(),
+             m_UIToFP(m_URem(m_Mul(m_Trunc(m_Specific(Fill.IV)),
+                                   m_ConstantInt(Scale)),
+                            m_ConstantInt(Mod)))) ||
+      !Scale->getType()->isIntegerTy(32) || Scale->isZero() || Mod->isZero() ||
+      Mod->getZExtValue() > 32 ||
+      Fill.Count - 1 > UINT32_MAX / Scale->getZExtValue())
+    return false;
+
+  // Use whole 128-bit groups, with a bounded constant footprint. The scaled
+  // induction above cannot wrap, so every group starts at the same residue.
+  unsigned Period = Mod->getZExtValue();
+  unsigned Lanes = 128 / Ty->getScalarSizeInBits();
+  unsigned Width = Period;
+  while (Width % Lanes)
+    Width += Period;
+  if (Width > 8 * Lanes || Fill.Count < 4 * Width)
+    return false;
+
+  SmallVector<Constant *, 32> Pattern;
+  for (unsigned I = 0; I < Width; ++I)
+    Pattern.push_back(ConstantFP::get(Ty, (I * Scale->getZExtValue()) % Period));
+
+  SE.forgetLoop(L);
+  IRBuilder<> B(Store);
+  Value *Index = B.CreateMul(Fill.IV, B.getInt64(Width));
+  auto Emit = [&](Value *Start, unsigned Size) {
+    auto *Addr = cast<GetElementPtrInst>(G->clone());
+    Addr->dropUnknownNonDebugMetadata();
+    Addr->setOperand(Addr->getNumOperands() - 1, Start);
+    B.Insert(Addr);
+    B.CreateAlignedStore(
+        ConstantVector::get(makeArrayRef(Pattern).take_front(Size)), Addr,
+        Store->getAlign());
+  };
+  Emit(Index, Width);
+  if (unsigned Tail = Fill.Count % Width) {
+    B.SetInsertPoint(&*L->getUniqueExitBlock()->getFirstInsertionPt());
+    Emit(B.getInt64(Fill.Count - Tail), Tail);
+  }
+  Fill.Done->setOperand(1, B.getInt64(Fill.Count / Width));
+  Store->eraseFromParent();
+  return true;
+}
+
+// An affine initializer in a wrapping W-bit type repeats every 2^W elements.
+// Require a chain rooted in the IV, with no loads, undef or varying operands.
+static bool isCJAffineInit(Value *V, PHINode *IV) {
+  while (auto *Op = dyn_cast<BinaryOperator>(V)) {
+    if (!isa<ConstantInt>(Op->getOperand(1)))
+      return false;
+    switch (Op->getOpcode()) {
+    case Instruction::Add:
+    case Instruction::Sub:
+    case Instruction::Mul:
+    case Instruction::Shl:
+      break;
+    default:
+      return false;
+    }
+    V = Op->getOperand(0);
+  }
+  auto *Trunc = dyn_cast<TruncInst>(V);
+  return V == IV || (Trunc && Trunc->getOperand(0) == IV);
+}
+
+struct CJArrayReduction {
+  CJTraversal Update, Read;
+  BinaryOperator *Sum = nullptr;
+  BinaryOperator *Bias = nullptr;
+  PHINode *Acc = nullptr;
+  LoadInst *Input = nullptr;
+  PHINode *ExitSum = nullptr;
+
+  bool match(Loop *Outer, LoopInfo &LI, DominatorTree &DT);
+  bool checkArray(GetElementPtrInst *Element, Loop *Outer, LoopInfo &LI,
+                  DominatorTree &DT, bool NeedsInit);
+  void apply(Loop *Outer, ScalarEvolution &SE);
+  void reuseSum(Loop *Outer);
+};
+} // namespace
+
+// Account for every access from allocation to last use. No reference can
+// escape, and no other loop may observe the omitted copies of the period.
+bool CJArrayReduction::checkArray(GetElementPtrInst *Element, Loop *Outer,
+                                  LoopInfo &LI, DominatorTree &DT,
+                                  bool NeedsInit) {
+  auto *Base = dyn_cast<GetElementPtrInst>(Element->getPointerOperand());
+  if (!Base || !Base->hasAllConstantIndices())
+    return false;
+  auto *Alloc = dyn_cast<CallInst>(Base->getPointerOperand());
+  if (!Alloc || !Alloc->hasOneUse() || !Alloc->hasRetAttr(Attribute::NoAlias) ||
+      !Alloc->getCalledFunction() || !Outer->isLoopInvariant(Alloc) ||
+      Alloc->arg_size() != 3 ||
+      Alloc->getArgOperand(1) != Update.Done->getOperand(1))
+    return false;
+  Type *Ty = Input->getType();
+  StringRef Name = Alloc->getCalledFunction()->getName();
+  if (!Alloc->getCalledFunction()->isDeclaration() ||
+      !((Ty->isIntegerTy(8) && Name == "CJ_MCC_NewArray8") ||
+        (Ty->isIntegerTy(16) && Name == "CJ_MCC_NewArray16") ||
+        (Ty->isIntegerTy(32) && Name == "CJ_MCC_NewArray32") ||
+        (Ty->isIntegerTy(64) && Name == "CJ_MCC_NewArray64")))
+    return false;
+
+  const DataLayout &DL = Alloc->getModule()->getDataLayout();
+  MapVector<Value *, APInt> Terms;
+  APInt Offset(64, 0);
+  if (!Element->collectOffset(DL, 64, Terms, Offset) ||
+      !Base->accumulateConstantOffset(DL, Offset) ||
+      Offset != CangjieRuntimeLayout::ArrayHeaderSize ||
+      Update.Count > (INT64_MAX - Offset.getZExtValue()) /
+                         DL.getTypeAllocSize(Ty).getFixedValue())
+    return false;
+
+  StoreInst *InitStore = nullptr;
+  for (User *U : Base->users()) {
+    auto *G = dyn_cast<GetElementPtrInst>(U);
+    if (!G || !G->isSameOperationAs(Element) ||
+        G->getSourceElementType() != Element->getSourceElementType())
+      return false;
+    for (unsigned I = 1; I + 1 < G->getNumOperands(); ++I)
+      if (G->getOperand(I) != Element->getOperand(I))
+        return false;
+    for (User *Access : G->users()) {
+      if (Access == Input || Access == Update.Store ||
+          llvm::is_contained(Update.Loads, Access))
+        continue;
+      auto *Store = dyn_cast<StoreInst>(Access);
+      if (!Store || InitStore || Store->getValueOperand()->getType() != Ty)
+        return false;
+      Loop *InitLoop = LI.getLoopFor(Store->getParent());
+      CJTraversal Init;
+      if (!Init.match(InitLoop) || InitLoop->getParentLoop() ||
+          !DT.dominates(Store->getParent(), Outer->getHeader()) ||
+          Init.Count != Update.Count || !Init.Loads.empty() ||
+          !getCJElement(G, Ty, Init.IV) ||
+          !isCJAffineInit(Store->getValueOperand(), Init.IV))
+        return false;
+      InitStore = Store;
+    }
+  }
+  // The destination needs no initializer if it is only written by the map.
+  return InitStore || !NeedsInit;
+}
+
+static bool isWrappingAdd(BinaryOperator *Add) {
+  return Add && Add->getOpcode() == Instruction::Add &&
+         !Add->hasNoSignedWrap() && !Add->hasNoUnsignedWrap();
+}
+
+bool CJArrayReduction::match(Loop *Outer, LoopInfo &LI, DominatorTree &DT) {
+  if (Outer->getParentLoop() || Outer->getSubLoops().size() != 2 ||
+      !Outer->getHeader()->getSingleSuccessor())
+    return false;
+  Loop *Map = LI.getLoopFor(Outer->getHeader()->getSingleSuccessor());
+  if (!Update.match(Map) || Map->getParentLoop() != Outer || !Update.Store ||
+      Update.Loads.empty() || Update.Loads.size() > 2)
+    return false;
+  BasicBlock *Between = Map->getUniqueExitBlock();
+  if (!Between || Between->getSinglePredecessor() != Map->getHeader() ||
+      !Between->getSingleSuccessor())
+    return false;
+  Loop *Reduce = LI.getLoopFor(Between->getSingleSuccessor());
+  if (!Read.match(Reduce, true) || Reduce->getLoopPreheader() != Between ||
+      Reduce->getParentLoop() != Outer || Read.Count != Update.Count ||
+      Read.Store || Read.Loads.size() != 1)
+    return false;
+
+  Input = Read.Loads.front();
+  Type *Ty = Input->getType();
+  if (!Ty->isIntegerTy() || Update.Count < 512)
+    return false;
+  auto *Dst = getCJElement(Update.Store->getPointerOperand(), Ty, Update.IV);
+  auto *Src = getCJElement(Input->getPointerOperand(), Ty, Read.IV);
+  if (!Dst || !Src || Src->getPointerOperand() != Dst->getPointerOperand() ||
+      !checkArray(Dst, Outer, LI, DT, false))
+    return false;
+
+  auto *Op = dyn_cast<BinaryOperator>(Update.Store->getValueOperand());
+  if (!Op || Op->getType() != Ty)
+    return false;
+  for (Value *V : Op->operands())
+    if (!isa<ConstantInt>(V) && !llvm::is_contained(Update.Loads, V))
+      return false;
+  bool InPlace = false;
+  for (auto *Load : Update.Loads) {
+    auto *G = getCJElement(Load->getPointerOperand(), Ty, Update.IV);
+    if (!G || Load->getType() != Ty || !Load->comesBefore(Update.Store) ||
+        !checkArray(G, Outer, LI, DT, true))
+      return false;
+    InPlace |= G->getPointerOperand() == Dst->getPointerOperand();
+  }
+
+  // Match acc' = (acc + bias) + f(element). A wrapping sum permits
+  // reassociation and scaling even if a partial sum crosses the sign bit.
+  BasicBlock *BB = Reduce->getHeader();
+  for (auto &Phi : BB->phis())
+    if (&Phi != Read.IV) {
+      if (Acc || Phi.getType() != Ty)
+        return false;
+      Acc = &Phi;
+    }
+  if (!Acc || !Acc->hasOneUse())
+    return false;
+  Sum = dyn_cast<BinaryOperator>(Acc->getIncomingValueForBlock(BB));
+  if (!isWrappingAdd(Sum) || !Sum->hasNUses(2))
+    return false;
+  Bias = dyn_cast<BinaryOperator>(Sum->getOperand(0));
+  auto *Term = dyn_cast<BinaryOperator>(Sum->getOperand(1));
+  if (!isWrappingAdd(Bias) || !Bias->hasOneUse() ||
+      Bias->getOperand(0) != Acc ||
+      !Reduce->isLoopInvariant(Bias->getOperand(1)) || !Term ||
+      Term->getOperand(0) != Input || !isa<ConstantInt>(Term->getOperand(1)))
+    return false;
+  for (Instruction &I : *BB)
+    if (&I != Sum && llvm::any_of(I.users(), [BB](User *U) {
+          return cast<Instruction>(U)->getParent() != BB;
+        }))
+      return false;
+  unsigned Bits = Ty->getIntegerBitWidth();
+  if (Bits <= 16 && Update.Count >= (2ULL << Bits))
+    return true;
+
+  // With immutable inputs the mapped values are identical on every trip.
+  // Require a single entry, latch and live-out for the cached reduction.
+  BasicBlock *Latch = Outer->getLoopLatch();
+  if (InPlace || !Latch || Latch != Reduce->getUniqueExitBlock() ||
+      Latch->getSinglePredecessor() != BB ||
+      pred_size(Outer->getHeader()) != 2 ||
+      Map->getLoopPreheader() != Outer->getHeader() ||
+      Outer->getNumBlocks() != 5)
+    return false;
+  for (PHINode &Phi : Latch->phis())
+    if (Phi.getIncomingValueForBlock(BB) == Sum)
+      ExitSum = &Phi;
+  return ExitSum;
+}
+
+void CJArrayReduction::reuseSum(Loop *Outer) {
+  BasicBlock *Header = Outer->getHeader();
+  BasicBlock *Latch = Outer->getLoopLatch();
+  BasicBlock *Pre = Outer->getLoopPreheader();
+  Type *Ty = Acc->getType();
+  IRBuilder<> B(&*Header->begin());
+  auto *First = B.CreatePHI(B.getInt1Ty(), 2, "first");
+  First->addIncoming(B.getTrue(), Pre);
+  First->addIncoming(B.getFalse(), Latch);
+  auto *Cached = B.CreatePHI(Ty, 2, "cached.sum");
+  Cached->addIncoming(PoisonValue::get(Ty), Pre);
+
+  // Keep the post-tested loops and their CFG. After the first complete
+  // traversal, one redundant private store is sufficient; ignore its sum.
+  B.SetInsertPoint(Header->getTerminator());
+  Value *Limit = B.CreateSelect(First, B.getInt64(Read.Count), B.getInt64(1));
+  Update.Done->setOperand(1, Limit);
+  Read.Done->setOperand(1, Limit);
+  unsigned Entry = Acc->getIncomingBlock(0) == Read.IV->getParent() ? 1 : 0;
+  Value *Seed = Acc->getIncomingValue(Entry);
+  Acc->setIncomingValue(Entry, ConstantInt::get(Ty, 0));
+  Sum->setOperand(0, Acc);
+
+  // Only the sum of f(element) is invariant. Restore the current seed and
+  // N copies of the current bias with wrapping arithmetic on every exit.
+  B.SetInsertPoint(&*Latch->getFirstInsertionPt());
+  Value *Total = B.CreateSelect(First, ExitSum, Cached);
+  Cached->addIncoming(Total, Latch);
+  Value *Offset =
+      B.CreateMul(Bias->getOperand(1), ConstantInt::get(Ty, Read.Count));
+  Value *Result = B.CreateAdd(B.CreateAdd(Seed, Offset), Total);
+  ExitSum->replaceUsesWithIf(Result, [Total](Use &U) {
+    return U.getUser() != Total;
+  });
+}
+
+void CJArrayReduction::apply(Loop *Outer, ScalarEvolution &SE) {
+  SE.forgetLoop(Outer);
+  if (ExitSum)
+    return reuseSum(Outer);
+  Type *Ty = Acc->getType();
+  uint64_t Period = 1ULL << Ty->getIntegerBitWidth();
+  IRBuilder<> B(Sum);
+  // Every pointwise update preserves the period, including in-place updates.
+  // The first N % P representatives occur once more than the other elements.
+  uint64_t Copies = Read.Count / Period;
+  Value *Weight = ConstantInt::get(Ty, Copies);
+  if (uint64_t Tail = Read.Count % Period)
+    Weight = B.CreateSelect(B.CreateICmpULT(Read.IV, B.getInt64(Tail)),
+                            ConstantInt::get(Ty, Copies + 1), Weight);
+  Value *Item = B.CreateAdd(Bias->getOperand(1), Sum->getOperand(1));
+  Sum->setOperand(0, Acc);
+  Sum->setOperand(1, B.CreateMul(Item, Weight));
+  Update.Done->setOperand(1, B.getInt64(Period));
+  Read.Done->setOperand(1, B.getInt64(Period));
+}
+
+// Collapse repeated indirect fills when the only loop-carried state is
+// the unused repetition counter. Every row pointer and bound is read from
+// one local table, disjoint from every destination. Thus the first complete
+// traversal performs the same writes in the same order as the last one.
+// Keep that traversal intact, including any early exits and reference reads.
+static bool foldCJRepeatedStores(Loop *L, AAResults &AA, ScalarEvolution &SE) {
+  if (L->isInnermost() || L->getLoopID() ||
+      !hasSingleElement(L->getHeader()->phis()))
+    return false;
+  auto *IV = L->getCanonicalInductionVariable();
+  auto *Done = L->getLatchCmpInst();
+  if (!IV || !IV->hasOneUse() || !Done || !Done->hasOneUse() ||
+      Done->getPredicate() != ICmpInst::ICMP_EQ ||
+      cast<BranchInst>(L->getLoopLatch()->getTerminator())->getSuccessor(1) !=
+          L->getHeader())
+    return false;
+  Value *Next = IV->getIncomingValueForBlock(L->getLoopLatch());
+  auto *Count = dyn_cast<ConstantInt>(Done->getOperand(1));
+  if (Done->getOperand(0) != Next || !Next->hasNUses(2) || !Count ||
+      !Count->getValue().isStrictlyPositive() || Count->isOne())
+    return false;
+
+  AllocaInst *Table = nullptr;
+  SmallPtrSet<Value *, 4> Rows;
+  for (BasicBlock *BB : L->blocks()) {
+    for (Instruction &I : *BB) {
+      if (auto *Load = dyn_cast<LoadInst>(&I)) {
+        auto *Object =
+            dyn_cast<AllocaInst>(getUnderlyingObject(Load->getPointerOperand()));
+        if (!Load->isSimple() || !Object || (Table && Table != Object))
+          return false;
+        Table = Object;
+      } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
+        Value *Row = getUnderlyingObject(Store->getPointerOperand());
+        if (!Store->isSimple() || !isa<ConstantInt>(Store->getValueOperand()) ||
+            Store->getCJStoreStrength() ||
+            Store->getMetadata(CJGCInstrReplace::GC_WRITE_REF_IID) ||
+            !isa<LoadInst>(Row) || !L->contains(cast<LoadInst>(Row)))
+          return false;
+        Rows.insert(Row);
+      } else if (!isa<PHINode, BinaryOperator, ICmpInst, CastInst,
+                      GetElementPtrInst, BranchInst>(I)) {
+        return false;
+      }
+    }
+  }
+  // Query the entire objects, without access-specific metadata or offsets
+  // that may only prove disjointness within a single inner iteration.
+  if (!Table || Rows.empty() ||
+      llvm::any_of(Rows, [&](Value *Row) { return !AA.isNoAlias(Table, Row); }))
+    return false;
+  SE.forgetLoop(L);
+  Done->setOperand(1, ConstantInt::get(Count->getType(), 1));
+  return true;
+}
+
 bool LoopIdiomRecognize::runOnLoop(Loop *L) {
   CurLoop = L;
   // If the loop could not be converted to canonical form, it must have an
@@ -376,6 +843,18 @@ bool LoopIdiomRecognize::runOnLoop(Loop *L) {
   // Determine if code size heuristics need to be applied.
   ApplyCodeSizeHeuristics =
       L->getHeader()->getParent()->hasOptSize() && UseLIRCodeSizeHeurs;
+
+  if (!ApplyCodeSizeHeuristics && L->getHeader()->getParent()->hasCangjieGC()) {
+    if (!MSSAU && foldCJPeriodicFill(L, *LI, *SE))
+      return true;
+    if (foldCJRepeatedStores(L, *AA, *SE))
+      return true;
+    CJArrayReduction Reduction;
+    if (Reduction.match(L, *LI, *DT)) {
+      Reduction.apply(L, *SE);
+      return true;
+    }
+  }
 
   HasMemset = TLI->has(LibFunc_memset);
   HasMemsetPattern = TLI->has(LibFunc_memset_pattern16);
