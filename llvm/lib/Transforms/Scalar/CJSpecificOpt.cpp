@@ -346,7 +346,26 @@ static bool insertResetFPState(Function &F, unsigned OptLevel) {
 static bool lowerCJIntrinsics(Function &F) {
   bool Changed = false;
   for (auto I = inst_begin(F); I != inst_end(F);) {
-    IntrinsicInst *CI = dyn_cast<IntrinsicInst>(&*I++);
+    Instruction *Inst = &*I++;
+    // Vector loop versioning freezes the minimum of several bounds. A
+    // freeze outside umin can return any integer for poison, hiding the
+    // constant upper bound from SCEV during safepoint placement. Freezing
+    // the variable input instead chooses a valid, bounded result even then.
+    if (auto *Freeze = dyn_cast<FreezeInst>(Inst)) {
+      auto *Min = dyn_cast<IntrinsicInst>(Freeze->getOperand(0));
+      if (Min && Min->getIntrinsicID() == Intrinsic::umin && Min->hasOneUse() &&
+          Min->getParent() == Freeze->getParent() &&
+          isa<ConstantInt>(Min->getArgOperand(1)) &&
+          !Min->hasMetadataOtherThanDebugLoc() && !Min->hasOperandBundles()) {
+        IRBuilder<> B(Min);
+        Min->setArgOperand(0, B.CreateFreeze(Min->getArgOperand(0)));
+        Freeze->replaceAllUsesWith(Min);
+        Freeze->eraseFromParent();
+        Changed = true;
+      }
+      continue;
+    }
+    IntrinsicInst *CI = dyn_cast<IntrinsicInst>(Inst);
     if (!CI || CI->getCalledFunction() == nullptr)
       continue;
 
