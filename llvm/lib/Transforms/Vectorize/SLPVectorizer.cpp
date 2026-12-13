@@ -5185,7 +5185,11 @@ void BoUpSLP::buildTree_rec(ArrayRef<Value *> VL, unsigned Depth,
       Type *SrcTy = VL0->getOperand(0)->getType();
       for (Value *V : VL) {
         Type *Ty = cast<Instruction>(V)->getOperand(0)->getType();
-        if (Ty != SrcTy || !isValidElementType(Ty)) {
+        // Address space 1 can also hold ordinary, non-integral pointers.
+        // Keep the scalar source restriction for GC code, but allow SLP
+        // to form a vector GEP feeding a cast in an unmanaged function.
+        bool UnmanagedPointer = Ty->isPointerTy() && !CJPipeline && !F->hasGC();
+        if (Ty != SrcTy || (!UnmanagedPointer && !isValidElementType(Ty))) {
           BS.cancelScheduling(VL, VL0);
           newTreeEntry(VL, None /*not vectorized*/, S, UserTreeIdx,
                        ReuseShuffleIndicies);
