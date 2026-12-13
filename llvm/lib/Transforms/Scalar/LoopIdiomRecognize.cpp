@@ -384,8 +384,10 @@ bool CJTraversal::match(Loop *L, bool AllowReduction) {
   Done = L->getLatchCmpInst();
   if (!IV || !IV->getType()->isIntegerTy(64) || !Done || !Done->hasOneUse() ||
       Done->getPredicate() != ICmpInst::ICMP_EQ ||
-      cast<BranchInst>(BB->getTerminator())->getSuccessor(1) != BB ||
       Done->getOperand(0) != IV->getIncomingValueForBlock(BB))
+    return false;
+  auto *Br = cast<BranchInst>(BB->getTerminator());
+  if (L->contains(Br->getSuccessor(0)) || Br->getSuccessor(1) != BB)
     return false;
   auto *Limit = dyn_cast<ConstantInt>(Done->getOperand(1));
   if (!Limit || !Limit->getValue().isStrictlyPositive())
@@ -456,6 +458,8 @@ static bool foldCJPeriodicFill(Loop *L, LoopInfo &LI, ScalarEvolution &SE) {
   // An adjacent traversal of the same range may overwrite the entire
   // initialization. Require a direct path with no intervening observer.
   BasicBlock *Between = L->getUniqueExitBlock();
+  if (!Between)
+    return false;
   if (Between->size() == 1 && isa<BranchInst>(Between->getTerminator()) &&
       Between->getSingleSuccessor()) {
     Loop *Next = LI.getLoopFor(Between->getSingleSuccessor());
@@ -784,11 +788,13 @@ static bool foldCJRepeatedStores(Loop *L, AAResults &AA, ScalarEvolution &SE) {
   auto *IV = L->getCanonicalInductionVariable();
   auto *Done = L->getLatchCmpInst();
   if (!IV || !IV->hasOneUse() || !Done || !Done->hasOneUse() ||
-      Done->getPredicate() != ICmpInst::ICMP_EQ ||
-      cast<BranchInst>(L->getLoopLatch()->getTerminator())->getSuccessor(1) !=
-          L->getHeader())
+      Done->getPredicate() != ICmpInst::ICMP_EQ)
     return false;
-  Value *Next = IV->getIncomingValueForBlock(L->getLoopLatch());
+  BasicBlock *Latch = L->getLoopLatch();
+  auto *BI = cast<BranchInst>(Latch->getTerminator());
+  if (L->contains(BI->getSuccessor(0)) || BI->getSuccessor(1) != L->getHeader())
+    return false;
+  Value *Next = IV->getIncomingValueForBlock(Latch);
   auto *Count = dyn_cast<ConstantInt>(Done->getOperand(1));
   if (Done->getOperand(0) != Next || !Next->hasNUses(2) || !Count ||
       !Count->getValue().isStrictlyPositive() || Count->isOne())

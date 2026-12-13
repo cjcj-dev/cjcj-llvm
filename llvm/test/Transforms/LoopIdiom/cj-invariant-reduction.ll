@@ -3,7 +3,6 @@ target datalayout = "e-p:64:64-p1:64:64-i64:64-n8:16:32:64"
 target triple = "x86_64-unknown-linux-gnu"
 
 declare noalias ptr addrspace(1) @CJ_MCC_NewArray32(ptr, i64, i64)
-declare void @escape(ptr addrspace(1))
 declare void @use(i32)
 
 define void @invariant_map(i32 %seed, i32 %bias) gc "cangjie" {
