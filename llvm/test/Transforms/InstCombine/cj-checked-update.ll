@@ -1,6 +1,10 @@
 ; RUN: opt --cangjie-pipeline -passes=instcombine -S %s | FileCheck %s
 ; RUN: opt -passes=instcombine -S %s | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/ptr addrspace(1) %%again, i64 %%i/ptr addrspace(1) %%again, i64 %%n/' %s | opt --cangjie-pipeline -passes=instcombine -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^define available_externally/s/ gc / inlinehint gc /' %s | opt --cangjie-pipeline -passes=instcombine -S | FileCheck %s --check-prefix=KEEP
+; RUN: sed '/^define available_externally/s/ gc / "function-inline-threshold"="400" gc /' %s | opt --cangjie-pipeline -passes=instcombine -S | FileCheck %s --check-prefix=HIGH
+; RUN: sed '/^  call void @set/s/$/ "function-inline-threshold"="400"/' %s | opt --cangjie-pipeline -passes=instcombine -S | FileCheck %s --check-prefix=HIGH
+; RUN: sed '/^  call void @set/s/$/ "function-inline-threshold"="250"/' %s | opt --cangjie-pipeline -passes=instcombine -S | FileCheck %s
 
 define available_externally void @set(ptr addrspace(1) %obj, i64 %i, i64 %x) gc "cangjie" {
   %slot = getelementptr i64, ptr addrspace(1) %obj, i64 %i
@@ -12,6 +16,9 @@ define available_externally void @set(ptr addrspace(1) %obj, i64 %i, i64 %x) gc 
 ; CHECK: call void @set({{.*}}) #[[ATTR:[0-9]+]]
 ; CHECK: attributes #[[ATTR]] = { {{.*}}"function-inline-threshold"="275"
 ; KEEP-NOT: function-inline-threshold
+; HIGH-NOT: "function-inline-threshold"="275"
+; HIGH: "function-inline-threshold"="400"
+; HIGH-NOT: "function-inline-threshold"="275"
 define void @update(ptr addrspace(1) %field, i64 %n) gc "cangjie" {
 entry:
   br label %loop

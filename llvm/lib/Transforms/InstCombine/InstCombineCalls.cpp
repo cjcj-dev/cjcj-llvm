@@ -74,6 +74,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -3118,6 +3119,8 @@ bool InstCombinerImpl::annotateAnyAllocSite(CallBase &Call,
   return Changed;
 }
 
+static constexpr int CJCheckedUpdateThreshold = 275;
+
 // An update after a checked read often repeats the same bounds check in
 // the callee. Give the inliner a little extra room for the slow path.
 // Matching a reload is only a profitability hint. GVN still has to prove
@@ -3128,9 +3131,20 @@ static bool isCJCheckedUpdate(CallBase &Call, DominatorTree &DT) {
       !Callee->hasCangjieGC() || !Call.getCaller()->hasCangjieGC() ||
       !Call.getType()->isVoidTy() || Call.getCaller()->hasOptSize() ||
       Callee->hasOptSize() || Callee->hasFnAttribute(Attribute::Cold) ||
-      Call.hasFnAttr("function-inline-threshold") || Call.isNoInline() ||
+      Callee->hasFnAttribute(Attribute::InlineHint) || Call.isNoInline() ||
       Call.arg_size() > 8)
     return false;
+
+  // A call-site threshold takes precedence over the callee's threshold.
+  for (AttributeList Attrs : {Call.getAttributes(), Callee->getAttributes()}) {
+    Attribute Attr = Attrs.getFnAttr("function-inline-threshold");
+    if (!Attr.isValid())
+      continue;
+    int Threshold;
+    if (Attr.getValueAsString().getAsInteger(10, Threshold) ||
+        Threshold >= CJCheckedUpdateThreshold)
+      return false;
+  }
 
   for (Value *Arg : Call.args()) {
     auto *Index = dyn_cast<PHINode>(Arg);
@@ -3167,7 +3181,7 @@ Instruction *InstCombinerImpl::visitCallBase(CallBase &Call) {
 
   if (CJPipeline && isCJCheckedUpdate(Call, DT)) {
     Call.addFnAttr(Attribute::get(Call.getContext(), "function-inline-threshold",
-                                  "275"));
+                                  std::to_string(CJCheckedUpdateThreshold)));
     Changed = true;
   }
 

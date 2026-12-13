@@ -5,13 +5,18 @@
 declare double @llvm.sin.f64(double)
 declare void @fail()
 
-; KEEP-NOT: alloca
+; KEEP-NOT: alloca [128 x
 ; KEEP: call double @llvm.sin.f64
 ; CHECK-LABEL: @rows(
-; CHECK: alloca [128 x i64]
-; CHECK: alloca [128 x double]
-; CHECK-NOT: alloca
-; CHECK: call void @llvm.memset
+; CHECK-NEXT: entry:
+; CHECK-NEXT: %trig.keys = alloca [128 x i64]
+; CHECK-NEXT: %trig.values = alloca [128 x double]
+; CHECK-NEXT: %root = alloca ptr addrspace(1)
+; CHECK-NEXT: %empty = icmp eq i64 %m, 0
+; CHECK-NEXT: br i1 %empty, label %end, label %preheader
+; CHECK: preheader:
+; CHECK-NEXT: call void @llvm.memset{{.*}}(ptr {{.*}}%trig.keys, i8 0, i64 1024, i1 false)
+; CHECK-NEXT: br label %row
 ; CHECK: and i64 {{.*}}, 127
 ; CHECK: freeze i64
 ; CHECK: icmp eq i64 {{.*}}, 0
@@ -25,9 +30,13 @@ declare void @fail()
 ; CHECK: fmul double
 define void @rows(ptr %a, i64 %n, i64 %m, i64 %len, double %scale) gc "cangjie" {
 entry:
+  %root = alloca ptr addrspace(1)
+  %empty = icmp eq i64 %m, 0
+  br i1 %empty, label %end, label %preheader
+preheader:
   br label %row
 row:
-  %r = phi i64 [ 0, %entry ], [ %inc, %latch ]
+  %r = phi i64 [ 0, %preheader ], [ %inc, %latch ]
   %factor = sitofp i64 %r to double
   %offset = mul i64 %n, %r
   br label %col

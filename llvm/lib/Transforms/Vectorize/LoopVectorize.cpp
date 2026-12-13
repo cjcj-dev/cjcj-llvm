@@ -10779,7 +10779,8 @@ static bool cacheRepeatedTrig(Loop &L, LoopInfo &LI, DominatorTree &DT,
     if (Trig)
       break;
   }
-  if (!Trig || SE.getSmallConstantTripCount(&L, Latch) > Slots)
+  BasicBlock *Preheader = Outer->getLoopPreheader();
+  if (!Trig || !Preheader || SE.getSmallConstantTripCount(&L, Latch) > Slots)
     return false;
 
   Function &F = *Trig->getFunction();
@@ -10792,9 +10793,12 @@ static bool cacheRepeatedTrig(Loop &L, LoopInfo &LI, DominatorTree &DT,
   auto *ValuesTy = ArrayType::get(Entry.getDoubleTy(), Slots);
   auto *Keys = Entry.CreateAlloca(KeysTy, nullptr, "trig.keys");
   auto *Values = Entry.CreateAlloca(ValuesTy, nullptr, "trig.values");
-  Entry.CreateMemSet(Keys, Entry.getInt8(0), Slots * 8, Keys->getAlign());
 
-  IRBuilder<> B(Trig);
+  // Keep entry allocas contiguous for CJWasmRoots and skip initialization
+  // on paths that bypass the loop nest.
+  IRBuilder<> B(Preheader->getTerminator());
+  B.CreateMemSet(Keys, B.getInt8(0), Slots * 8, Keys->getAlign());
+  B.SetInsertPoint(Trig);
   Value *Slot = B.CreateAnd(B.CreateFreeze(IV), Slots - 1);
   Value *KeyPtr = B.CreateInBoundsGEP(KeysTy, Keys, {B.getInt64(0), Slot});
   Value *ValuePtr =
