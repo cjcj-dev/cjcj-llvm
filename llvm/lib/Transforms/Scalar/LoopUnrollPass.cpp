@@ -54,6 +54,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Utils.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
@@ -1135,6 +1136,41 @@ shouldPartialUnroll(const unsigned LoopSize, const unsigned TripCount,
 
   return count;
 }
+
+// The default dereferenceability heuristic skips loops with stores. Managed
+// array updates often have several guarded reference loads whose slots are
+// invariant. Peeling exposes dominating reads to GVN without speculating any
+// access across a bounds check. GVN remains responsible for alias checks.
+static bool shouldPeelCJReads(Loop &L, DominatorTree &DT) {
+  Function *F = L.getHeader()->getParent();
+  if (!F->hasCangjieGC() || F->hasOptSize() || !L.isInnermost() ||
+      L.getExitingBlock() || !canPeel(&L) ||
+      findOptionMDForLoop(&L, "llvm.loop.peeled.count"))
+    return false;
+
+  unsigned Reads = 0;
+  bool HasStore = false;
+  for (BasicBlock *BB : L.blocks()) {
+    for (Instruction &I : *BB) {
+      if (auto *Store = dyn_cast<StoreInst>(&I)) {
+        if (!Store->isSimple() || Store->getPointerAddressSpace() != 1 ||
+            Store->getValueOperand()->getType()->isPointerTy())
+          return false;
+        HasStore = true;
+      } else if (I.mayWriteToMemory()) {
+        return false;
+      }
+      auto *Load = dyn_cast<LoadInst>(&I);
+      if (Load && Load->isSimple() && BB != L.getHeader() &&
+          Load->getMetadata(CJGCInstrReplace::GC_READ_REF_IID) &&
+          L.isLoopInvariant(Load->getPointerOperand()) &&
+          DT.dominates(BB, L.getLoopLatch()))
+        ++Reads;
+    }
+  }
+  return HasStore && Reads >= 2;
+}
+
 // Returns true if unroll count was set explicitly.
 // Calculates unroll count and writes it to UP.Count.
 // Unless IgnoreUser is true, will also use metadata and command-line options
@@ -1236,6 +1272,9 @@ bool llvm::computeUnrollCount(
 
   // 5th priority is loop peeling.
   computePeelCount(L, LoopSize, PP, TripCount, DT, SE, UP.Threshold);
+  if (CJPipeline && PP.AllowPeeling && !PP.PeelCount && !ExplicitUnroll &&
+      !TripCount && LoopSize <= UP.Threshold / 2 && shouldPeelCJReads(*L, DT))
+    PP.PeelCount = 1;
   if (PP.PeelCount) {
     UP.Runtime = false;
     UP.Count = 1;

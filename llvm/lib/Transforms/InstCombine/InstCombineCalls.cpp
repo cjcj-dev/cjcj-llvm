@@ -941,6 +941,44 @@ static Instruction *createOverflowTuple(IntrinsicInst *II, Value *Result,
   return InsertValueInst::Create(Struct, Result, 0);
 }
 
+// Return the strict upper bound established by a dominating check. Managed
+// indexing often combines the upper check with a negative-index test.
+static ICmpInst *findCJUpperCheck(Value *Index, Instruction &At,
+                                  DominatorTree &DT, bool SignedOnly) {
+  auto *Node = DT.getNode(At.getParent());
+  for (unsigned Depth = 0; Node && Depth < 16; ++Depth) {
+    Node = Node->getIDom();
+    if (!Node)
+      break;
+    auto *Br = dyn_cast<BranchInst>(Node->getBlock()->getTerminator());
+    if (!Br || !Br->isConditional())
+      continue;
+    Value *Cond = Br->getCondition();
+    auto *Cmp = dyn_cast<ICmpInst>(Cond);
+    auto *Op = dyn_cast<BinaryOperator>(Cond);
+    if (Op && (Op->getOpcode() == Instruction::Or ||
+               Op->getOpcode() == Instruction::And)) {
+      for (Value *V : Op->operands())
+        if (auto *C = dyn_cast<ICmpInst>(V))
+          if (C->getOperand(0) == Index && !isa<Constant>(C->getOperand(1)))
+            Cmp = C;
+    }
+    if (!Cmp || Cmp->getOperand(0) != Index ||
+        (SignedOnly && !Cmp->isSigned()))
+      continue;
+    auto Pred = Cmp->getPredicate();
+    bool Less = Pred == ICmpInst::ICMP_SLT || Pred == ICmpInst::ICMP_ULT;
+    if (!Less && Pred != ICmpInst::ICMP_SGE && Pred != ICmpInst::ICMP_UGE)
+      continue;
+    if (Op && Op->getOpcode() != (Less ? Instruction::And : Instruction::Or))
+      continue;
+    BasicBlockEdge Edge(Br->getParent(), Br->getSuccessor(Less ? 0 : 1));
+    if (Edge.isSingleEdge() && DT.dominates(Edge, At.getParent()))
+      return Cmp;
+  }
+  return nullptr;
+}
+
 Instruction *
 InstCombinerImpl::foldIntrinsicWithOverflowCommon(IntrinsicInst *II) {
   WithOverflowInst *WO = cast<WithOverflowInst>(II);
@@ -949,6 +987,23 @@ InstCombinerImpl::foldIntrinsicWithOverflowCommon(IntrinsicInst *II) {
   if (OptimizeOverflowCheck(WO->getBinaryOp(), WO->isSigned(), WO->getLHS(),
                             WO->getRHS(), *WO, OperationResult, OverflowResult))
     return createOverflowTuple(WO, OperationResult, OverflowResult);
+  Value *Index = WO->getLHS();
+  if (CJPipeline && II->getFunction()->hasCangjieGC() &&
+      II->getIntrinsicID() == Intrinsic::sadd_with_overflow &&
+      Index->getType()->isIntegerTy(64) && match(WO->getRHS(), m_One())) {
+    if (auto *Cmp = findCJUpperCheck(Index, *WO, DT, true)) {
+      // Tie the two uses together even when Index can contain undef.
+      if (!isGuaranteedNotToBeUndefOrPoison(Index, &AC, Cmp, &DT)) {
+        IRBuilderBase::InsertPointGuard Guard(Builder);
+        Builder.SetInsertPoint(Cmp);
+        Index = Builder.CreateFreeze(Index);
+        Cmp->setOperand(0, Index);
+        addToWorklist(Cmp);
+      }
+      return createOverflowTuple(
+          WO, Builder.CreateNSWAdd(Index, WO->getRHS()), Builder.getFalse());
+    }
+  }
   return nullptr;
 }
 
@@ -3063,9 +3118,58 @@ bool InstCombinerImpl::annotateAnyAllocSite(CallBase &Call,
   return Changed;
 }
 
+// An update after a checked read often repeats the same bounds check in
+// the callee. Give the inliner a little extra room for the slow path.
+// Matching a reload is only a profitability hint. GVN still has to prove
+// that neither the object nor its length changed before folding the check.
+static bool isCJCheckedUpdate(CallBase &Call, DominatorTree &DT) {
+  Function *Callee = Call.getCalledFunction();
+  if (!Callee || !Callee->hasAvailableExternallyLinkage() ||
+      !Callee->hasCangjieGC() || !Call.getCaller()->hasCangjieGC() ||
+      !Call.getType()->isVoidTy() || Call.getCaller()->hasOptSize() ||
+      Callee->hasOptSize() || Callee->hasFnAttribute(Attribute::Cold) ||
+      Call.hasFnAttr("function-inline-threshold") || Call.isNoInline() ||
+      Call.arg_size() > 8)
+    return false;
+
+  for (Value *Arg : Call.args()) {
+    auto *Index = dyn_cast<PHINode>(Arg);
+    if (!Index || !Index->getType()->isIntegerTy(64) ||
+        Index->getNumIncomingValues() != 2 ||
+        (!DT.dominates(Call.getParent(), Index->getIncomingBlock(0)) &&
+         !DT.dominates(Call.getParent(), Index->getIncomingBlock(1))))
+      continue;
+    auto *Cmp = findCJUpperCheck(Index, Call, DT, false);
+    if (!Cmp)
+      continue;
+    auto *Length = dyn_cast<LoadInst>(Cmp->getOperand(1));
+    if (!Length || !Length->isSimple())
+      continue;
+    auto *Object =
+        dyn_cast<LoadInst>(getUnderlyingObject(Length->getPointerOperand()));
+    if (!Object || !Object->isSimple() || !Object->getType()->isPointerTy() ||
+        Object->getType()->getPointerAddressSpace() != 1)
+      continue;
+    for (Value *Actual : Call.args()) {
+      auto *Reload = dyn_cast<LoadInst>(Actual);
+      if (Reload && Reload->getType() == Object->getType() &&
+          Reload->isSimple() &&
+          Reload->getPointerOperand() == Object->getPointerOperand())
+        return true;
+    }
+  }
+  return false;
+}
+
 /// Improvements for call, callbr and invoke instructions.
 Instruction *InstCombinerImpl::visitCallBase(CallBase &Call) {
   bool Changed = annotateAnyAllocSite(Call, &TLI);
+
+  if (CJPipeline && isCJCheckedUpdate(Call, DT)) {
+    Call.addFnAttr(Attribute::get(Call.getContext(), "function-inline-threshold",
+                                  "275"));
+    Changed = true;
+  }
 
   // Mark any parameters that are known to be non-null with the nonnull
   // attribute.  This is helpful for inlining calls to functions with null
