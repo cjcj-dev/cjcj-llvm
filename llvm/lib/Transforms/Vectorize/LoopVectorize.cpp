@@ -81,6 +81,7 @@
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/CodeMetrics.h"
 #include "llvm/Analysis/DemandedBits.h"
+#include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/LoopAccessAnalysis.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -10639,6 +10640,188 @@ bool LoopVectorizePass::processLoop(Loop *L) {
 }
 
 namespace {
+// Ordered reductions over successively longer prefixes cannot in general
+// be reassociated. If the bound only controls the exit, the state *entering*
+// the last iteration is also a valid starting state for the next prefix.
+// Repeat that last iteration so even a checked step on the backedge runs
+// only when the next element is actually needed.
+static bool reuseReductionPrefix(Loop &L, ScalarEvolution &SE) {
+  using namespace PatternMatch;
+  Loop *Outer = L.getParentLoop();
+  BasicBlock *Header = L.getHeader();
+  BasicBlock *Step = L.getLoopLatch();
+  if (!Outer || !Step || L.getNumBlocks() != 2 || !L.isInnermost() ||
+      hasDisableAllTransformsHint(Outer) ||
+      L.getLoopPreheader() != Outer->getHeader() || !Outer->getLoopPreheader())
+    return false;
+  BasicBlock *Advance = Outer->getLoopLatch();
+  auto *Br = dyn_cast<BranchInst>(Header->getTerminator());
+  if (!Advance || Advance->getSinglePredecessor() != Header || !Br ||
+      !Br->isConditional() || Br->getSuccessor(0) != Advance ||
+      Br->getSuccessor(1) != Step)
+    return false;
+
+  auto *Done = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Done || !Done->hasOneUse() || Done->getPredicate() != ICmpInst::ICMP_EQ)
+    return false;
+  auto *Index = dyn_cast<PHINode>(Done->getOperand(0));
+  auto *Bound = dyn_cast<PHINode>(Done->getOperand(1));
+  if (!Index || Index->getParent() != Header || !Bound ||
+      Bound->getParent() != Outer->getHeader() ||
+      !Index->getType()->isIntegerTy(64) ||
+      !match(Index->getIncomingValueForBlock(Step),
+             m_Add(m_Specific(Index), m_One())))
+    return false;
+  Value *Start = Index->getIncomingValueForBlock(Outer->getHeader());
+  Value *Next = Bound->getIncomingValueForBlock(Advance);
+  Value *First = Bound->getIncomingValueForBlock(Outer->getLoopPreheader());
+  if (!isa<ConstantInt>(Start) || !isa<ConstantInt>(First) ||
+      !match(Next, m_Shl(m_Specific(Bound), m_ConstantInt())))
+    return false;
+
+  // Require a closed scalar recurrence. Reject memory, freeze, arbitrary
+  // calls and any dependence on the current outer iteration (including
+  // the bound itself). The only allowed calls are overflow arithmetic.
+  bool HasDivision = false;
+  for (BasicBlock *BB : L.blocks()) {
+    for (Instruction &I : *BB) {
+      if (&I == Done || isa<DbgInfoIntrinsic>(I))
+        continue;
+      if (!isa<PHINode, BinaryOperator, UnaryOperator, CastInst, ExtractValueInst,
+               WithOverflowInst, BranchInst, ICmpInst>(I))
+        return false;
+      if (auto *WO = dyn_cast<WithOverflowInst>(&I))
+        if (WO->hasOperandBundles() || WO->isConvergent())
+          return false;
+      HasDivision |= I.getOpcode() == Instruction::FDiv;
+      for (Value *Op : I.operands()) {
+        if (isa<BasicBlock, Function, ConstantInt, ConstantFP>(Op))
+          continue;
+        if (auto *C = dyn_cast<ConstantStruct>(Op)) {
+          if (all_of(C->operands(), [](Value *V) { return isa<ConstantInt>(V); }))
+            continue;
+        }
+        auto *Def = dyn_cast<Instruction>(Op);
+        if (!Def || !L.contains(Def))
+          return false;
+      }
+    }
+  }
+  if (!HasDivision)
+    return false;
+
+  SE.forgetLoop(Outer);
+  IRBuilder<> B(Advance->getTerminator());
+  // If the bound wraps, start a fresh reduction. This also covers a
+  // previous traversal that wrapped past zero to reach its endpoint.
+  Value *Resume = B.CreateAnd(B.CreateICmpUGE(Bound, Start),
+                              B.CreateICmpUGE(Next, Bound), "prefix.resume");
+  Instruction *ExitIP = Advance->getFirstNonPHI();
+  BasicBlock *Row = Outer->getHeader();
+  Instruction *RowIP = Row->getFirstNonPHI();
+  for (PHINode &Phi : Header->phis()) {
+    Value *Init = Phi.getIncomingValueForBlock(Row);
+    auto *Last = PHINode::Create(Phi.getType(), 1, "prefix.last", ExitIP);
+    Last->addIncoming(&Phi, Header);
+    auto *Seed = PHINode::Create(Phi.getType(), 2, "prefix.seed", RowIP);
+    Seed->addIncoming(Init, Outer->getLoopPreheader());
+    Seed->addIncoming(B.CreateSelect(Resume, Last, Init), Advance);
+    Phi.setIncomingValueForBlock(Row, Seed);
+  }
+  return true;
+}
+
+// A scalar math library call can dominate a whole loop nest when every
+// row evaluates the same function of the column index. Look for a scaled
+// induction variable, optionally shifted by a constant. This is only a
+// profitability test; reuse below requires an exact argument match.
+static bool isRepeatedAngle(Value *Arg, PHINode *IV, Loop &Outer) {
+  using namespace PatternMatch;
+  Value *Scale, *Index;
+  if (!match(Arg, m_c_FMul(m_SIToFP(m_Value(Index)), m_Value(Scale))) ||
+      !Outer.isLoopInvariant(Scale))
+    return false;
+  return Index == IV ||
+         match(Index, m_Add(m_Specific(IV), m_ConstantInt()));
+}
+
+// For scalar loops that failed vectorization, keep a small direct-mapped
+// table on the stack. Index collisions, skipped rows and different trip
+// counts just cause misses. Use the complete bit pattern (including signed
+// zero and NaN payloads) and reserve zero as the empty key.
+static bool cacheRepeatedTrig(Loop &L, LoopInfo &LI, DominatorTree &DT,
+                              ScalarEvolution &SE) {
+  Loop *Outer = L.getParentLoop();
+  BasicBlock *Latch = L.getLoopLatch();
+  constexpr unsigned Slots = 128;
+  if (!Outer || !Latch || !L.isInnermost() || !L.isLoopExiting(Latch))
+    return false;
+  PHINode *IV = L.getCanonicalInductionVariable();
+  if (!IV || !IV->getType()->isIntegerTy(64))
+    return false;
+
+  IntrinsicInst *Trig = nullptr;
+  for (BasicBlock *BB : L.blocks()) {
+    if (!DT.dominates(BB, Latch))
+      continue;
+    for (Instruction &I : *BB) {
+      auto *II = dyn_cast<IntrinsicInst>(&I);
+      if (II && (II->getIntrinsicID() == Intrinsic::sin ||
+                 II->getIntrinsicID() == Intrinsic::cos) &&
+          II->getType()->isDoubleTy() && !II->hasOperandBundles() &&
+          !II->isStrictFP() && !II->isConvergent() && !II->isMustTailCall() &&
+          !II->getFastMathFlags().any() &&
+          isRepeatedAngle(II->getArgOperand(0), IV, *Outer)) {
+        Trig = II;
+        break;
+      }
+    }
+    if (Trig)
+      break;
+  }
+  if (!Trig || SE.getSmallConstantTripCount(&L, Latch) > Slots)
+    return false;
+
+  Function &F = *Trig->getFunction();
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  if (DL.getAllocaAddrSpace() != 0 ||
+      DL.getTypeAllocSize(IV->getType()) != 8)
+    return false;
+  IRBuilder<> Entry(&*F.getEntryBlock().getFirstInsertionPt());
+  auto *KeysTy = ArrayType::get(Entry.getInt64Ty(), Slots);
+  auto *ValuesTy = ArrayType::get(Entry.getDoubleTy(), Slots);
+  auto *Keys = Entry.CreateAlloca(KeysTy, nullptr, "trig.keys");
+  auto *Values = Entry.CreateAlloca(ValuesTy, nullptr, "trig.values");
+  Entry.CreateMemSet(Keys, Entry.getInt8(0), Slots * 8, Keys->getAlign());
+
+  IRBuilder<> B(Trig);
+  Value *Slot = B.CreateAnd(B.CreateFreeze(IV), Slots - 1);
+  Value *KeyPtr = B.CreateInBoundsGEP(KeysTy, Keys, {B.getInt64(0), Slot});
+  Value *ValuePtr =
+      B.CreateInBoundsGEP(ValuesTy, Values, {B.getInt64(0), Slot});
+  Value *Bits = B.CreateBitCast(Trig->getArgOperand(0), B.getInt64Ty());
+  // Use the same defined value for both the branch and the intrinsic.
+  Value *Key = B.CreateFreeze(Bits);
+  Value *Arg = B.CreateBitCast(Key, B.getDoubleTy());
+  Value *Empty = B.CreateICmpEQ(Key, B.getInt64(0));
+  Value *Old = B.CreateLoad(B.getInt64Ty(), KeyPtr);
+  Value *Miss = B.CreateOr(Empty, B.CreateICmpNE(Old, Key));
+  DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Eager);
+  Instruction *Then =
+      SplitBlockAndInsertIfThen(Miss, Trig, false, nullptr, &DTU, &LI);
+  B.SetInsertPoint(Trig);
+  auto *Result = B.CreateLoad(B.getDoubleTy(), ValuePtr, "trig.result");
+  SE.forgetLoop(Outer);
+  Trig->replaceAllUsesWith(Result);
+  Trig->moveBefore(Then);
+  Trig->setArgOperand(0, Arg);
+  Trig->setTailCall(false);
+  B.SetInsertPoint(Then);
+  B.CreateStore(Trig, ValuePtr);
+  B.CreateStore(Key, KeyPtr);
+  return true;
+}
+
 // Checked arithmetic turns an otherwise straight-line reduction into a loop
 // with a side exit per operation. For small read-only loops, prove the whole
 // chain safe under a single preheader guard. Leave the checked version intact
@@ -10918,6 +11101,9 @@ LoopVectorizeResult LoopVectorizePass::runImpl(
 
   LoopsAnalyzed += Worklist.size();
 
+  // Limit extra stack space to one table per function.
+  bool CanCacheTrig = true;
+
   // Now walk the identified inner loops.
   while (!Worklist.empty()) {
     Loop *L = Worklist.pop_back_val();
@@ -10934,8 +11120,19 @@ LoopVectorizeResult LoopVectorizePass::runImpl(
       }
     }
     L->IsInVectorizedProcess = true;
-    Changed |= CFGChanged |= processLoop(L);
+    bool Vectorized = processLoop(L);
+    Changed |= CFGChanged |= Vectorized;
     L->IsInVectorizedProcess = false;
+    if (Vectorized || !CJPipeline || !F.hasCangjieGC() || F.hasOptSize() ||
+        F.hasFnAttribute(Attribute::StrictFP) || VectorizeOnlyWhenForced ||
+        hasDisableAllTransformsHint(L) ||
+        (hasVectorizeTransformation(L) & TM_Disable))
+      continue;
+    Changed |= reuseReductionPrefix(*L, *SE);
+    if (CanCacheTrig && cacheRepeatedTrig(*L, *LI, *DT, *SE)) {
+      CanCacheTrig = false;
+      Changed = CFGChanged = true;
+    }
   }
 
   // Process each loop nest in the function.
