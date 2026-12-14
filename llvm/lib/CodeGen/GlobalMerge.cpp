@@ -625,8 +625,12 @@ bool GlobalMerge::doInitialization(Module &M) {
   });
   // Grab all non-const globals.
   for (auto &GV : M.globals()) {
-    // Merge is safe for "normal" internal or external globals only
-    if (GV.isDeclaration() || GV.isThreadLocal() || GV.hasImplicitSection())
+    // Merge is safe for "normal" internal or external globals only.
+    // Cangjie metadata/native globals carry implicit section or lowering
+    // semantics via IR attributes rather than explicit IR sections and must
+    // never be folded into _MergedGlobals.
+    if (GV.isDeclaration() || GV.isThreadLocal() || GV.hasImplicitSection() ||
+        GV.isCJMeta() || GV.hasAttribute("cj-native"))
       continue;
 
     // It's not safe to merge globals that may be preempted

@@ -104,6 +104,25 @@ static Align getAlign(GlobalVariable *GV) {
       GV->getParent()->getDataLayout().getPreferredAlign(GV));
 }
 
+static constexpr unsigned UnmergeableCJBucket = 5U;
+
+static unsigned getCJConstantMergeBucket(const GlobalVariable &GV) {
+  if (!GV.isCJMeta()) {
+    if (GV.hasAttribute("cjstring_literal"))
+      return 3;
+    if (GV.hasAttribute("cjstring_data"))
+      return 4;
+    return 0;
+  }
+  if (GV.isCJReflectGV())
+    return 1;
+  if (GV.isCJTypeName() || GV.isCJTIOffsets() || GV.isCJTITypeArgs() ||
+      GV.isCJTIFields() || GV.isCJTTFieldsFns() ||
+      GV.isCJReflectUpperBounds() || GV.isCJFunctableTable())
+    return 2;
+  return UnmergeableCJBucket;
+}
+
 static bool
 isUnmergeableGlobal(GlobalVariable *GV,
                     const SmallPtrSetImpl<const GlobalValue *> &UsedGlobals) {
@@ -112,6 +131,10 @@ isUnmergeableGlobal(GlobalVariable *GV,
          GV->getType()->getAddressSpace() != 0 || GV->hasSection() ||
          // Don't touch thread-local variables.
          GV->isThreadLocal() ||
+         // Cangjie native GVs need backend-specific lowering intact.
+         GV->hasAttribute("cj-native") ||
+         // Cangjie metadata outside mergeable buckets keeps dedicated identity.
+         getCJConstantMergeBucket(*GV) == UnmergeableCJBucket ||
          // Don't touch values marked with attribute(used).
          UsedGlobals.count(GV);
 }
@@ -153,8 +176,10 @@ static bool mergeConstants(Module &M) {
   FindUsedValues(M.getGlobalVariable("llvm.used"), UsedGlobals);
   FindUsedValues(M.getGlobalVariable("llvm.compiler.used"), UsedGlobals);
 
-  // Map unique constants to globals.
-  DenseMap<Constant *, GlobalVariable *> CMap;
+  // Map (unique constant, Cangjie metadata section bucket) to globals so
+  // Cangjie metadata constants never cross-merge with normal .rodata or
+  // another metadata section kind.
+  DenseMap<std::pair<Constant *, unsigned>, GlobalVariable *> CMap;
 
   SmallVector<std::pair<GlobalVariable *, GlobalVariable *>, 32>
       SameContentReplacements;
@@ -196,9 +221,11 @@ static bool mergeConstants(Module &M) {
         continue;
 
       Constant *Init = GV.getInitializer();
+      unsigned Bucket = getCJConstantMergeBucket(GV);
+      assert(Bucket != UnmergeableCJBucket);
 
       // Check to see if the initializer is already known.
-      GlobalVariable *&Slot = CMap[Init];
+      GlobalVariable *&Slot = CMap[{Init, Bucket}];
 
       // If this is the first constant we find or if the old one is local,
       // replace with the current one. If the current is externally visible
@@ -224,9 +251,11 @@ static bool mergeConstants(Module &M) {
         continue;
 
       Constant *Init = GV.getInitializer();
+      unsigned Bucket = getCJConstantMergeBucket(GV);
+      assert(Bucket != UnmergeableCJBucket);
 
       // Check to see if the initializer is already known.
-      auto Found = CMap.find(Init);
+      auto Found = CMap.find({Init, Bucket});
       if (Found == CMap.end())
         continue;
 
