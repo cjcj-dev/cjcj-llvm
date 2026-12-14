@@ -1,4 +1,4 @@
-; RUN: opt -passes=cj-simple-range-analysis -S < %s | FileCheck %s
+; RUN: opt -passes=cj-simple-range-analysis -verify-each -S < %s | FileCheck %s
 
 ; Wrapping subtraction on i8: (byte - 48) ugt 9 means byte is in
 ; {58..255, 0..47}, which STILL contains 46 ('.'). Must NOT fold (byte == 46).
@@ -203,4 +203,21 @@ entry:
   %a = add nsw nuw i8 %x, 100
   %b = add nsw nuw i8 %a, 100
   ret i8 %b
+}
+
+; When an FP chain early-stops at int32 overflow on an instruction (%a1) that
+; is itself folded in DeadFPInsts, resolving replacements before erasing must
+; never dereference an erased base instruction.
+; CHECK-LABEL: @fp_overflow_chain_no_dangling_base(
+; CHECK: [[A1:%.*]] = fadd double %x, 2.000000e+00
+; CHECK: %b = fadd double [[A1]], 0x41DFFFFFFFC00000
+; CHECK: [[C:%.*]] = fadd double [[A1]], 0x41DFFFFFFFC00000
+; CHECK: ret double [[C]]
+define double @fp_overflow_chain_no_dangling_base(double %x) {
+entry:
+  %a0 = fadd double %x, 1.000000e+00
+  %a1 = fadd double %a0, 1.000000e+00
+  %b = fadd double %a1, 0x41DFFFFFFFC00000
+  %c = fadd double %b, 0.000000e+00
+  ret double %c
 }

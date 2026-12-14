@@ -506,29 +506,41 @@ bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
         DeadFPInsts[&I] = {V, Diff};
     }
   }
+  DenseMap<Value *, Value *> Replaced;
+  auto ResolveBase = [&](Value *Base) {
+    while (Value *Next = Replaced.lookup(Base))
+      Base = Next;
+    return Base;
+  };
+  SmallVector<Instruction *, 8> ToErase;
   for (auto &Entry : DeadIntInsts) {
     Instruction *I = Entry.first;
     auto &Info = Entry.second;
+    Value *Base = ResolveBase(Info.first);
     // Do not copy nsw/nuw onto synthesized folded add: folding chains or
     // converting sub -> add can introduce overflow where intermediate steps
     // did not wrap.
-    auto *CV = ConstantInt::get(Info.first->getType(), Info.second);
-    auto *New = BinaryOperator::Create(Instruction::Add, Info.first, CV, "", I);
+    auto *CV = ConstantInt::get(Base->getType(), Info.second);
+    auto *New = BinaryOperator::Create(Instruction::Add, Base, CV, "", I);
     I->replaceAllUsesWith(New);
-    I->eraseFromParent();
+    Replaced[I] = New;
+    ToErase.push_back(I);
     Changed = true;
   }
   for (auto &Entry : DeadFPInsts) {
     Instruction *I = Entry.first;
     auto &Info = Entry.second;
-    auto *CV = ConstantFP::get(Info.first->getType(),
-                               static_cast<double>(Info.second));
-    auto *New =
-        BinaryOperator::Create(Instruction::FAdd, Info.first, CV, "", I);
+    Value *Base = ResolveBase(Info.first);
+    auto *CV =
+        ConstantFP::get(Base->getType(), static_cast<double>(Info.second));
+    auto *New = BinaryOperator::Create(Instruction::FAdd, Base, CV, "", I);
     I->replaceAllUsesWith(New);
-    I->eraseFromParent();
+    Replaced[I] = New;
+    ToErase.push_back(I);
     Changed = true;
   }
+  for (Instruction *I : ToErase)
+    I->eraseFromParent();
   return Changed;
 }
 
