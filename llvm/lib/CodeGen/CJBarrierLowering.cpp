@@ -2364,11 +2364,24 @@ static void analyzeSlotDomainLeaders(
       Hit = HoistRelocatedOwnerHit(L, Pre, cast<PHINode>(Group.BaseKey),
                                    Group.InitialOwner);
     }
+    SmallPtrSet<Instruction *, 4> ReplacedInteriorHits;
     for (CallInst *CI : Group.Reads) {
       VersionedReads.insert(CI);
       Domains.LeaderOf.erase(CI);
       Domains.LoopDomains.erase(CI);
-      Domains.InteriorHits.erase(CI);
+      if (Value *OldHit = Domains.InteriorHits.lookup(CI)) {
+        if (OldHit != Hit)
+          if (auto *OldInst = dyn_cast<Instruction>(OldHit))
+            ReplacedInteriorHits.insert(OldInst);
+        Domains.InteriorHits.erase(CI);
+      }
+    }
+    for (Instruction *DeadHit : ReplacedInteriorHits) {
+      bool StillReferenced = llvm::any_of(
+          Domains.InteriorHits,
+          [&](const auto &KV) { return KV.second == DeadHit; });
+      if (!StillReferenced)
+        RecursivelyDeleteTriviallyDeadInstructions(DeadHit);
     }
     Plans.push_back({L, Hit, std::move(Group.Reads)});
   }

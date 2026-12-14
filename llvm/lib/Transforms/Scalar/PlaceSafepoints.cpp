@@ -59,6 +59,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -613,7 +614,7 @@ static void scanInlinedCode(Instruction *Start, Instruction *End,
 // ThreadGCData* / LoadBadMask into strip.chunk.
 static Optional<CountedLoopStripInfo>
 getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
-                            ScalarEvolution *SE) {
+                            ScalarEvolution *SE, DominatorTree *DT) {
   BasicBlock *Pre = L->getLoopPreheader();
   BasicBlock *Header = L->getHeader();
   BasicBlock *Latch = L->getLoopLatch();
@@ -646,13 +647,24 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
 
   if (Header->hasNPredecessorsOrMore(3))
     return None;
+  unsigned NumHeaderPhis = 0;
   for (PHINode &PN : Header->phis()) {
     if (PN.getNumIncomingValues() != 2 || PN.getBasicBlockIndex(Pre) < 0 ||
         PN.getBasicBlockIndex(Latch) < 0)
       return None;
+    ++NumHeaderPhis;
   }
 
-  if (L->getNumBlocks() > 24)
+  // Nested dynamic-bound inner loops (such as short triangular inner loops)
+  // pay strip.chunk + strip.poll entry overhead on every outer iteration.
+  // Restrict nested loops to tight, low-PHI scans where per-iteration poll and
+  // LoadBadMask savings amortize chunk entry cost cleanly.
+  const bool IsNested = L->getParentLoop() != nullptr;
+  const unsigned MaxBlocks = IsNested ? 2 : 24;
+  const unsigned MaxInsts = IsNested ? 24 : 192;
+  if (IsNested && NumHeaderPhis > 2)
+    return None;
+  if (L->getNumBlocks() > MaxBlocks)
     return None;
 
   unsigned NumInsts = 0;
@@ -665,7 +677,7 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
     for (Instruction &I : *BB) {
       if (isa<DbgInfoIntrinsic>(I))
         continue;
-      if (++NumInsts > 192)
+      if (++NumInsts > MaxInsts)
         return None;
       if (auto *Call = dyn_cast<CallBase>(&I)) {
         if (auto *CI = dyn_cast<CallInst>(Call))
@@ -766,14 +778,23 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
   Info.LimitOpIdx = LimitOpIdx;
   Info.IsAscending = IsAscending;
   Info.ContinuePred = ContinuePred;
-  if (SE && (ContinuePred == ICmpInst::ICMP_SLT ||
-             ContinuePred == ICmpInst::ICMP_ULT ||
-             ContinuePred == ICmpInst::ICMP_SGT ||
-             ContinuePred == ICmpInst::ICMP_UGT)) {
+  if (SE && DT &&
+      (ContinuePred == ICmpInst::ICMP_SLT ||
+       ContinuePred == ICmpInst::ICMP_ULT ||
+       ContinuePred == ICmpInst::ICMP_SGT ||
+       ContinuePred == ICmpInst::ICMP_UGT)) {
     Value *Init = IV->getIncomingValueForBlock(Pre);
     Value *Limit = Cmp->getOperand(LimitOpIdx);
-    Info.EntryGuarded = SE->isLoopEntryGuardedByCond(
-        L, ContinuePred, SE->getSCEV(Init), SE->getSCEV(Limit));
+    // Require Init and Limit to be guaranteed non-undef/non-poison at Pre so
+    // freezing them in stripMineCountedLoop preserves the dominating entry
+    // guard ContinuePred(Init, Limit).
+    if (isGuaranteedNotToBeUndefOrPoison(Init, nullptr, Pre->getTerminator(),
+                                         DT) &&
+        isGuaranteedNotToBeUndefOrPoison(Limit, nullptr, Pre->getTerminator(),
+                                         DT)) {
+      Info.EntryGuarded = SE->isLoopEntryGuardedByCond(
+          L, ContinuePred, SE->getSCEV(Init), SE->getSCEV(Limit));
+    }
   }
   return Info;
 }
@@ -963,7 +984,7 @@ bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
         TripWidth >= CJStripMineChunkBits &&
         isCangjieFunc(Header->getParent())) {
       if (Optional<CountedLoopStripInfo> Info =
-              getStripMineableCountedLoop(L, *TLI, SE)) {
+              getStripMineableCountedLoop(L, *TLI, SE, DT)) {
         // Keep strip-mined loops out of PollLocations during loop analysis:
         // their poll lives only on strip.poll.backedge (not on exit), so an
         // enclosing parent loop must retain its own safepoint poll for

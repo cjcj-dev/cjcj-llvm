@@ -188,8 +188,9 @@ exit:
   ret i64 %sum2
 }
 
-; 5. Guarded SLT loop: when entry is guarded by (start < n), strip.chunk
-;    omits the redundant InRange select and clamps RawDist directly.
+; 5. Guarded SLT loop: when entry is guarded by (start < n) and Init/Limit
+;    are noundef, strip.chunk omits the redundant InRange select and clamps
+;    RawDist directly. Without noundef, the InRange select is preserved.
 ; CHECK-LABEL: @guarded_slt_no_select(
 ; CHECK: strip.chunk:
 ; CHECK: %strip.first = add i64 %strip.start, 1
@@ -197,7 +198,30 @@ exit:
 ; CHECK: %strip.step = call i64 @llvm.umin.i64(i64 %strip.dist, i64 1023)
 ; CHECK-NOT: select i1
 ; CHECK: %strip.stop = add i64 %strip.first, %strip.step
-define i64 @guarded_slt_no_select(i64 %start, i64 %n) gc "cangjie" {
+define i64 @guarded_slt_no_select(i64 noundef %start, i64 noundef %n) gc "cangjie" {
+entry:
+  %guard = icmp slt i64 %start, %n
+  br i1 %guard, label %preheader, label %exit
+
+preheader:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %start, %preheader ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %cond = icmp slt i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  %res = phi i64 [ 0, %entry ], [ %next, %loop ]
+  ret i64 %res
+}
+
+; CHECK-LABEL: @guarded_slt_maybe_undef_keeps_select(
+; CHECK: strip.chunk:
+; CHECK: icmp slt i64 %strip.first, %strip.limit
+; CHECK: %strip.step = select i1
+define i64 @guarded_slt_maybe_undef_keeps_select(i64 %start, i64 %n) gc "cangjie" {
 entry:
   %guard = icmp slt i64 %start, %n
   br i1 %guard, label %preheader, label %exit
@@ -260,7 +284,8 @@ exit:
   ret i64 %inner.sum2
 }
 
-; 6. Negative controls: non-gc-leaf call or optsize must NOT strip-mine.
+; 7. Negative controls: non-gc-leaf call, optsize, or heavy nested loop (>24
+;    insts or >2 header PHIs) must NOT strip-mine.
 ; CHECK-LABEL: @reject_non_leaf_call(
 ; CHECK-NOT: strip.chunk
 ; CHECK: loop:
@@ -296,6 +321,42 @@ loop:
 
 exit:
   ret i64 %next
+}
+
+; CHECK-LABEL: @reject_nested_heavy_loop(
+; CHECK-NOT: strip.chunk
+; CHECK: inner:
+; CHECK: @CJ_MCC_HandleSafepoint
+define double @reject_nested_heavy_loop(ptr %p, i64 %n, i64 %m) gc "cangjie" {
+entry:
+  br label %outer
+
+outer:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %outer.latch ]
+  %a0 = phi double [ 0.0, %entry ], [ %s1, %outer.latch ]
+  %b0 = phi double [ 1.0, %entry ], [ %s2, %outer.latch ]
+  br label %inner
+
+inner:
+  %j = phi i64 [ 0, %outer ], [ %j.next, %inner ]
+  %s1 = phi double [ %a0, %outer ], [ %t1, %inner ]
+  %s2 = phi double [ %b0, %outer ], [ %t2, %inner ]
+  %gep = getelementptr double, ptr %p, i64 %j
+  %v = load double, ptr %gep, align 8
+  %t1 = fadd fast double %s1, %v
+  %t2 = fmul fast double %s2, %v
+  %j.next = add i64 %j, 1
+  %inner.cond = icmp slt i64 %j.next, %m
+  br i1 %inner.cond, label %inner, label %outer.latch
+
+outer.latch:
+  %i.next = add i64 %i, 1
+  %outer.cond = icmp slt i64 %i.next, %n
+  br i1 %outer.cond, label %outer, label %exit
+
+exit:
+  %res = fadd fast double %s1, %s2
+  ret double %res
 }
 
 declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
