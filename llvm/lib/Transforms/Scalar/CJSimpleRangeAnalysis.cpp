@@ -18,6 +18,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
@@ -29,11 +30,9 @@ static cl::opt<bool> EnableCJSimpleRA("enable-cj-simple-ra", cl::Hidden,
 
 constexpr unsigned BIT_WIDTH_64 = 64;
 
-// Get constant int if valid.
+// Get integer value of a double ConstantFP if it is an exact int32 integer.
 std::pair<bool, int64_t>
-CJSimpleRangeAnalysisPass::getValidConstantInteger(Value *V) {
-  if (auto *CI = dyn_cast<ConstantInt>(V))
-    return {true, CI->getValue().getSExtValue()};
+CJSimpleRangeAnalysisPass::getValidFPConstantInteger(Value *V) {
   if (auto *CFP = dyn_cast<ConstantFP>(V)) {
     APFloat APF = CFP->getValueAPF();
     if (!APF.isIEEE() || APF.isInfinity() || !APF.isInteger() || APF.isNaN() ||
@@ -50,27 +49,23 @@ CJSimpleRangeAnalysisPass::getValidConstantInteger(Value *V) {
   return {false, 0};
 }
 
-// Calculate the difference of LHS based on base value and return base.
-Value *CJSimpleRangeAnalysisPass::getRangeFromInitValue(
-    Value *V, APInt &APValue, SmallSet<Value *, 8> &Visited) {
+// Calculate the modular width-W difference of integer V from its base value.
+Value *CJSimpleRangeAnalysisPass::getIntRangeFromInitValue(
+    Value *V, APInt &Diff, SmallSet<Value *, 8> &Visited) {
   Value *OPLHS;
   ConstantInt *OPConstInt;
   if (!Visited.insert(V).second)
     return V;
-  // Phi needs to ensure that all incoming values have the same base and
-  // difference.
   if (auto *Phi = dyn_cast<PHINode>(V)) {
     Value *OriginBV = nullptr;
-    APInt OriginDiff = APValue;
-    // Phi in loop header, stop.
+    APInt OriginDiff = Diff;
     auto *L = LI->getLoopFor(Phi->getParent());
     if (L && L->getHeader() == Phi->getParent())
       return V;
-    // Be sure all incoming values are from same base value.
     for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
-      APInt TmpDiff = APValue;
+      APInt TmpDiff = Diff;
       auto *BV =
-          getRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited);
+          getIntRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited);
       if (!OriginBV) {
         OriginBV = BV;
         OriginDiff = TmpDiff;
@@ -78,51 +73,124 @@ Value *CJSimpleRangeAnalysisPass::getRangeFromInitValue(
         return V;
       }
     }
-    APValue = OriginDiff;
+    if (!OriginBV)
+      return V;
+    Diff = OriginDiff;
     return OriginBV;
   }
   using namespace PatternMatch;
   if (match(V, m_Add(m_Value(OPLHS), m_ConstantInt(OPConstInt)))) {
-    APValue += OPConstInt->getSExtValue();
-    return getRangeFromInitValue(OPLHS, APValue, Visited);
+    Diff += OPConstInt->getValue();
+    return getIntRangeFromInitValue(OPLHS, Diff, Visited);
   }
   if (match(V, m_Sub(m_Value(OPLHS), m_ConstantInt(OPConstInt)))) {
-    APValue -= OPConstInt->getSExtValue();
-    return getRangeFromInitValue(OPLHS, APValue, Visited);
+    Diff -= OPConstInt->getValue();
+    return getIntRangeFromInitValue(OPLHS, Diff, Visited);
   }
+  return V;
+}
+
+// Calculate the integer-valued difference of double V from its base value.
+Value *CJSimpleRangeAnalysisPass::getFPRangeFromInitValue(
+    Value *V, int64_t &Diff, SmallSet<Value *, 8> &Visited) {
+  Value *OPLHS;
+  if (!Visited.insert(V).second)
+    return V;
+  if (auto *Phi = dyn_cast<PHINode>(V)) {
+    Value *OriginBV = nullptr;
+    int64_t OriginDiff = Diff;
+    auto *L = LI->getLoopFor(Phi->getParent());
+    if (L && L->getHeader() == Phi->getParent())
+      return V;
+    for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
+      int64_t TmpDiff = Diff;
+      auto *BV =
+          getFPRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited);
+      if (!OriginBV) {
+        OriginBV = BV;
+        OriginDiff = TmpDiff;
+      } else if (OriginBV != BV || OriginDiff != TmpDiff) {
+        return V;
+      }
+    }
+    if (!OriginBV)
+      return V;
+    Diff = OriginDiff;
+    return OriginBV;
+  }
+  using namespace PatternMatch;
   ConstantFP *OPConstFP;
   if (match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
-    auto [Valid, IV] = getValidConstantInteger(OPConstFP);
-    if (Valid) {
-      APValue += IV;
-      return getRangeFromInitValue(OPLHS, APValue, Visited);
+    std::pair<bool, int64_t> Parsed = getValidFPConstantInteger(OPConstFP);
+    int64_t Next;
+    if (Parsed.first && !AddOverflow(Diff, Parsed.second, Next) &&
+        Next >= INT32_MIN && Next <= INT32_MAX) {
+      Diff = Next;
+      return getFPRangeFromInitValue(OPLHS, Diff, Visited);
     }
   }
   if (match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
-    auto [Valid, IV] = getValidConstantInteger(OPConstFP);
-    if (Valid) {
-      APValue -= IV;
-      return getRangeFromInitValue(OPLHS, APValue, Visited);
+    std::pair<bool, int64_t> Parsed = getValidFPConstantInteger(OPConstFP);
+    int64_t Next;
+    if (Parsed.first && !SubOverflow(Diff, Parsed.second, Next) &&
+        Next >= INT32_MIN && Next <= INT32_MAX) {
+      Diff = Next;
+      return getFPRangeFromInitValue(OPLHS, Diff, Visited);
     }
   }
   return V;
 }
 
-std::pair<Value *, int64_t>
-CJSimpleRangeAnalysisPass::checkAndGetConditionBaseDiff(BranchInst *BI,
-                                                        APInt &Diff) {
-  if (auto *Cmp =
-          dyn_cast<CmpInst>(BI->getCondition())) { // Now only support cmp.
-    Value *CmpLHS = Cmp->getOperand(0);
-    Value *CmpRHS = Cmp->getOperand(1);
-    // Currently, only deal with (cmp pred %x, constant integer).
-    auto [Tag, IV] = getValidConstantInteger(CmpRHS);
-    if (!Tag)
-      return {nullptr, 0};
+CJSimpleRangeAnalysisPass::ConditionState
+CJSimpleRangeAnalysisPass::extractConditionState(BranchInst *BI,
+                                                 ConditionResult CR,
+                                                 BasicBlock *BB) {
+  if (auto *ICmp = dyn_cast<ICmpInst>(BI->getCondition())) {
+    Value *CmpLHS = ICmp->getOperand(0);
+    Value *CmpRHS = ICmp->getOperand(1);
+    if (!CmpLHS->getType()->isIntegerTy())
+      return ConditionState();
+    auto *RHSConst = dyn_cast<ConstantInt>(CmpRHS);
+    if (!RHSConst)
+      return ConditionState();
+    unsigned W = CmpLHS->getType()->getIntegerBitWidth();
+    APInt Diff(W, 0);
     SmallSet<Value *, 8> Visited;
-    return {getRangeFromInitValue(CmpLHS, Diff, Visited), IV};
+    Value *BV = getIntRangeFromInitValue(CmpLHS, Diff, Visited);
+    ConditionState CS;
+    CS.BV = BV;
+    CS.IsFP = false;
+    CS.Diff = std::move(Diff);
+    CS.CI = RHSConst->getValue();
+    CS.Pred = ICmp->getPredicate();
+    CS.PredCR = CR;
+    CS.BB = BB;
+    return CS;
   }
-  return {nullptr, 0};
+  if (auto *FCmp = dyn_cast<FCmpInst>(BI->getCondition())) {
+    Value *CmpLHS = FCmp->getOperand(0);
+    Value *CmpRHS = FCmp->getOperand(1);
+    CmpInst::Predicate Pred = FCmp->getPredicate();
+    if (!CmpLHS->getType()->isDoubleTy() || Pred < CmpInst::FCMP_OEQ ||
+        Pred > CmpInst::FCMP_ONE)
+      return ConditionState();
+    std::pair<bool, int64_t> Parsed = getValidFPConstantInteger(CmpRHS);
+    if (!Parsed.first)
+      return ConditionState();
+    int64_t FPDiff = 0;
+    SmallSet<Value *, 8> Visited;
+    Value *BV = getFPRangeFromInitValue(CmpLHS, FPDiff, Visited);
+    ConditionState CS;
+    CS.BV = BV;
+    CS.IsFP = true;
+    CS.FPDiff = FPDiff;
+    CS.FPCI = Parsed.second;
+    CS.Pred = Pred;
+    CS.PredCR = CR;
+    CS.BB = BB;
+    return CS;
+  }
+  return ConditionState();
 }
 
 // This function does exactly what its name implies, and in addition
@@ -143,35 +211,66 @@ CJSimpleRangeAnalysisPass::findMostRecentConditionBr(BasicBlock *BB,
     auto *Pred = BB->getSinglePredecessor();
     // Must be single, not unique.
     if (!Pred)
-      return {nullptr, APInt(BIT_WIDTH_64, 0),
-              CmpInst::Predicate::BAD_ICMP_PREDICATE, ConditionResult::UNKNOWN,
-              0};
+      return ConditionState();
     Succ = BB;
     BB = Pred;
   }
-  APInt Diff(64, 0);
   auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
   if (!BI || !isa<CmpInst>(BI->getCondition()))
-    return {nullptr, Diff, CmpInst::Predicate::BAD_ICMP_PREDICATE,
-            ConditionResult::UNKNOWN, 0};
+    return ConditionState();
   assert(BI->isConditional());
-  auto [Base, IV] = checkAndGetConditionBaseDiff(BI, Diff);
   ConditionResult CR = BI->getSuccessor(0) == Succ ? ConditionResult::TRUE
                                                    : ConditionResult::FALSE;
-  return {Base, Diff, cast<CmpInst>(BI->getCondition())->getPredicate(), CR,
-          IV};
+  return extractConditionState(BI, CR);
 }
 
 // Return Prev CR and Curr CR.
 std::pair<ConstantRange, ConstantRange>
 CJSimpleRangeAnalysisPass::getCRs(const ConditionState &Prev,
                                   const ConditionState &Curr) {
-  auto UnsignedLessCheck = [](const ConditionState &CS, ConstantRange &CR) {
-    if (CS.Pred == CmpInst::ICMP_ULT || CS.Pred == CmpInst::ICMP_ULE ||
-        CS.Pred == CmpInst::FCMP_ULT || CS.Pred == CmpInst::FCMP_ULE)
-      CR = ConstantRange(APInt(BIT_WIDTH_64, -CS.Diff.getSExtValue()),
-                         CR.getUpper());
+  if (!Prev.BV || !Curr.BV || Prev.IsFP != Curr.IsFP ||
+      Prev.BV->getType() != Curr.BV->getType())
+    return {ConstantRange::getFull(BIT_WIDTH_64),
+            ConstantRange::getFull(BIT_WIDTH_64)};
+
+  auto LookupCachedPrev = [&](ConstantRange &OutCR) -> bool {
+    auto BBIt = BBValueCRs.find(Prev.BB);
+    if (BBIt == BBValueCRs.end())
+      return false;
+    auto ValIt = BBIt->second.find(Prev.BV);
+    if (ValIt == BBIt->second.end())
+      return false;
+    OutCR = Prev.PredCR == ConditionResult::FALSE ? ValIt->second.FCR
+                                                  : ValIt->second.TCR;
+    return true;
   };
+
+  // Integer path: exact modular arithmetic at exact bitwidth W.
+  if (!Prev.IsFP) {
+    if (!CmpInst::isIntPredicate(Prev.Pred) ||
+        !CmpInst::isIntPredicate(Curr.Pred))
+      return {ConstantRange::getFull(BIT_WIDTH_64),
+              ConstantRange::getFull(BIT_WIDTH_64)};
+    unsigned W = Curr.BV->getType()->getIntegerBitWidth();
+    assert(Prev.CI.getBitWidth() == W && Prev.Diff.getBitWidth() == W &&
+           Curr.CI.getBitWidth() == W && Curr.Diff.getBitWidth() == W);
+    auto BuildIntCR = [](const ConditionState &CS) {
+      return ConstantRange::makeExactICmpRegion(CS.Pred, CS.CI)
+          .sub(ConstantRange(CS.Diff));
+    };
+    ConstantRange CurrCR = BuildIntCR(Curr);
+    ConstantRange PrevCR = ConstantRange::getFull(W);
+    if (!LookupCachedPrev(PrevCR)) {
+      PrevCR = BuildIntCR(Prev);
+      if (Prev.PredCR == ConditionResult::FALSE)
+        PrevCR = PrevCR.inverse();
+    }
+    assert(PrevCR.getBitWidth() == W && CurrCR.getBitWidth() == W);
+    return {PrevCR, CurrCR};
+  }
+
+  // Double FP path: map ordered FP predicates with integer-valued bounds to
+  // 64-bit signed integer ranges.
   DenseMap<unsigned, CmpInst::Predicate> FP2Int = {
       {static_cast<unsigned>(CmpInst::FCMP_OLE), CmpInst::ICMP_SLE},
       {static_cast<unsigned>(CmpInst::FCMP_OLT), CmpInst::ICMP_SLT},
@@ -179,52 +278,24 @@ CJSimpleRangeAnalysisPass::getCRs(const ConditionState &Prev,
       {static_cast<unsigned>(CmpInst::FCMP_OGT), CmpInst::ICMP_SGT},
       {static_cast<unsigned>(CmpInst::FCMP_OEQ), CmpInst::ICMP_EQ},
       {static_cast<unsigned>(CmpInst::FCMP_ONE), CmpInst::ICMP_NE}};
-  int64_t PrevValue = Prev.CI - Prev.Diff.getSExtValue();
-  int64_t CurrValue = Curr.CI - Curr.Diff.getSExtValue();
-  // The pred types of prev and curr must be the same. For FP, since we are
-  // guaranteed to be able to cast to an integer, we map FP pred to Integer pred
-  // processing.
   if (Prev.Pred >= CmpInst::FCMP_OEQ && Prev.Pred <= CmpInst::FCMP_ONE &&
       Curr.Pred >= CmpInst::FCMP_OEQ && Curr.Pred <= CmpInst::FCMP_ONE) {
+    int64_t PrevValue = Prev.FPCI - Prev.FPDiff;
+    int64_t CurrValue = Curr.FPCI - Curr.FPDiff;
     ConstantRange CurrCR = ConstantRange::makeExactICmpRegion(
-        FP2Int[Curr.Pred], APInt(64, CurrValue));
-    UnsignedLessCheck(Curr, CurrCR);
-    ConstantRange PrevCR = ConstantRange::getFull(64);
-    if (BBValueCRs.count(Prev.BB) && BBValueCRs[Prev.BB].count(Prev.BV)) {
-      PrevCR = Prev.PredCR == ConditionResult::FALSE
-                   ? BBValueCRs[Prev.BB][Prev.BV].FCR
-                   : BBValueCRs[Prev.BB][Prev.BV].TCR;
-    } else {
+        FP2Int[Curr.Pred], APInt(BIT_WIDTH_64, CurrValue));
+    ConstantRange PrevCR = ConstantRange::getFull(BIT_WIDTH_64);
+    if (!LookupCachedPrev(PrevCR)) {
       PrevCR = ConstantRange::makeExactICmpRegion(
           FP2Int[Prev.Pred], APInt(BIT_WIDTH_64, PrevValue));
-      UnsignedLessCheck(Prev, PrevCR);
       if (Prev.PredCR == ConditionResult::FALSE)
         PrevCR = PrevCR.inverse();
     }
     return {PrevCR, CurrCR};
   }
-  if (Prev.Pred >= CmpInst::ICMP_EQ && Prev.Pred <= CmpInst::ICMP_SLE &&
-      Curr.Pred >= CmpInst::ICMP_EQ && Curr.Pred <= CmpInst::ICMP_SLE) {
-    ConstantRange CurrCR = ConstantRange::makeExactICmpRegion(
-        Curr.Pred, APInt(BIT_WIDTH_64, CurrValue));
-    UnsignedLessCheck(Curr, CurrCR);
-    ConstantRange PrevCR = ConstantRange::getFull(64);
-    if (BBValueCRs.count(Prev.BB) && BBValueCRs[Prev.BB].count(Prev.BV)) {
-      PrevCR = Prev.PredCR == ConditionResult::FALSE
-                   ? BBValueCRs[Prev.BB][Prev.BV].FCR
-                   : BBValueCRs[Prev.BB][Prev.BV].TCR;
-    } else {
-      PrevCR = ConstantRange::makeExactICmpRegion(
-          Prev.Pred, APInt(BIT_WIDTH_64, PrevValue));
-      UnsignedLessCheck(Prev, PrevCR);
-      if (Prev.PredCR == ConditionResult::FALSE)
-        PrevCR = PrevCR.inverse();
-    }
 
-    return {PrevCR, CurrCR};
-  }
-
-  return {ConstantRange::getFull(64), ConstantRange::getFull(64)};
+  return {ConstantRange::getFull(BIT_WIDTH_64),
+          ConstantRange::getFull(BIT_WIDTH_64)};
 }
 
 void CJSimpleRangeAnalysisPass::rewriteUses(
@@ -315,12 +386,15 @@ CJSimpleRangeAnalysisPass::ConditionResult
 CJSimpleRangeAnalysisPass::getConditionResult(const ConditionState &Prev,
                                               const ConditionState &Curr) {
   // Optimization is possible only when the base of the compared value is the
-  // same.
-  if (Prev.BV != Curr.BV)
+  // same and both conditions have the same type and representation.
+  if (!Prev.BV || Prev.BV != Curr.BV || Prev.IsFP != Curr.IsFP ||
+      Prev.BV->getType() != Curr.BV->getType())
     return ConditionResult::UNKNOWN;
-  auto [PrevCR, CurrCR] = getCRs(Prev, Curr);
+  std::pair<ConstantRange, ConstantRange> CRs = getCRs(Prev, Curr);
+  const ConstantRange &PrevCR = CRs.first;
+  const ConstantRange &CurrCR = CRs.second;
   assert(Prev.PredCR != ConditionResult::UNKNOWN);
-  if (PrevCR.isFullSet() || CurrCR.isFullSet())
+  if (PrevCR.isFullSet() || PrevCR.isEmptySet() || CurrCR.isFullSet())
     return ConditionResult::UNKNOWN;
   if (CurrCR.contains(PrevCR))
     return ConditionResult::TRUE;
@@ -338,14 +412,21 @@ void CJSimpleRangeAnalysisPass::updateBBValueCRs(
   auto *Single = BB->getSinglePredecessor();
   if (!Single)
     return;
-  for (auto &[PredBB, CS] : PredInfo) {
-    if (!CS.BV || CurrCS.BV != CS.BV || PredBB != Single)
+  for (auto &Entry : PredInfo) {
+    BasicBlock *PredBB = Entry.first;
+    const ConditionState &CS = Entry.second;
+    if (!CS.BV || CurrCS.BV != CS.BV || CS.IsFP != CurrCS.IsFP ||
+        CS.BV->getType() != CurrCS.BV->getType() || PredBB != Single)
       continue;
-    auto [PredCR, CurrCR] = getCRs(CS, CurrCS);
+    std::pair<ConstantRange, ConstantRange> CRs = getCRs(CS, CurrCS);
+    const ConstantRange &PredCR = CRs.first;
+    const ConstantRange &CurrCR = CRs.second;
     if (PredCR.isFullSet() || CurrCR.isFullSet())
       return;
-    BBValueCRs[BB][CurrCS.BV].TCR = CurrCR.intersectWith(PredCR);
-    BBValueCRs[BB][CurrCS.BV].FCR = CurrCR.inverse().intersectWith(PredCR);
+    auto &ValMap = BBValueCRs[BB];
+    ValMap.erase(CurrCS.BV);
+    ValMap.try_emplace(CurrCS.BV, CurrCR.intersectWith(PredCR),
+                       CurrCR.inverse().intersectWith(PredCR));
   }
   return;
 }
@@ -358,15 +439,10 @@ bool CJSimpleRangeAnalysisPass::processBasicBlock(BasicBlock &BB) {
   if (auto *Loop = LI->getLoopFor(&BB))
     if (Loop->getHeader() == &BB)
       return false;
-  APInt Diff(64, 0);
-  // Get base value and difference of cmp lhs, and constant integer of cmp rhs.
-  auto [BV, IV] = checkAndGetConditionBaseDiff(BI, Diff);
-  if (!BV)
+  ConditionState CurrCS =
+      extractConditionState(BI, ConditionResult::UNKNOWN, &BB);
+  if (!CurrCS.BV)
     return false;
-  assert(isa<CmpInst>(BI->getCondition()) &&
-         "Base is valid, and condition must be Cmp");
-  auto *Cmp = cast<CmpInst>(BI->getCondition());
-  CmpInst::Predicate Pred = Cmp->getPredicate();
   // Traverse each edge that reaches BB through conditional br and check
   // whether the condition of BB is true for each edge.
   //            bb0 (we find this basic block)
@@ -386,8 +462,9 @@ bool CJSimpleRangeAnalysisPass::processBasicBlock(BasicBlock &BB) {
     PredInfo[PredBB] = TP;
   }
   bool Changed = false;
-  ConditionState CurrCS = {BV, Diff, Pred, ConditionResult::UNKNOWN, IV, &BB};
-  for (auto &[PredBB, CS] : PredInfo) {
+  for (auto &Entry : PredInfo) {
+    BasicBlock *PredBB = Entry.first;
+    const ConditionState &CS = Entry.second;
     if (!CS.BV)
       continue;
     ConditionResult CR = getConditionResult(CS, CurrCS);
@@ -405,37 +482,49 @@ bool CJSimpleRangeAnalysisPass::processBasicBlock(BasicBlock &BB) {
 // => %1 = fadd double %n, -4.000000e+00
 bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
   bool Changed = false;
-  SmallMapVector<Instruction *, std::pair<Value *, int64_t>, 8> DeadInsts;
-  // 0: nsw, 1: nuw
-  SmallMapVector<Instruction *, std::pair<bool, bool>, 8> NswNuwInfo;
+  SmallMapVector<Instruction *, std::pair<Value *, APInt>, 8> DeadIntInsts;
+  SmallMapVector<Instruction *, std::pair<Value *, int64_t>, 8> DeadFPInsts;
   for (auto &I : instructions(F)) {
-    if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
-      APInt Diff(64, 0);
+    auto *BO = dyn_cast<BinaryOperator>(&I);
+    if (!BO)
+      continue;
+    unsigned Opcode = BO->getOpcode();
+    if ((Opcode == Instruction::Add || Opcode == Instruction::Sub) &&
+        BO->getType()->isIntegerTy()) {
+      unsigned W = BO->getType()->getIntegerBitWidth();
+      APInt Diff(W, 0);
       SmallSet<Value *, 8> Visited;
-      Value *V = getRangeFromInitValue(&I, Diff, Visited);
-      if (V && V != &I) {
-        DeadInsts[&I] = {V, Diff.getSExtValue()};
-        if (BO->getType()->isIntegerTy())
-          NswNuwInfo[&I] = {BO->hasNoSignedWrap(), BO->hasNoUnsignedWrap()};
-      }
+      Value *V = getIntRangeFromInitValue(&I, Diff, Visited);
+      if (V && V != &I && V != BO->getOperand(0))
+        DeadIntInsts[&I] = {V, std::move(Diff)};
+    } else if ((Opcode == Instruction::FAdd || Opcode == Instruction::FSub) &&
+               BO->getType()->isDoubleTy()) {
+      int64_t Diff = 0;
+      SmallSet<Value *, 8> Visited;
+      Value *V = getFPRangeFromInitValue(&I, Diff, Visited);
+      if (V && V != &I && V != BO->getOperand(0))
+        DeadFPInsts[&I] = {V, Diff};
     }
   }
-  for (auto [I, Info] : DeadInsts) {
-    auto OP = I->getOpcode() == Instruction::FAdd ||
-                      I->getOpcode() == Instruction::FSub
-                  ? Instruction::FAdd
-                  : Instruction::Add;
-    auto *CV = I->getOpcode() == Instruction::FAdd ||
-                       I->getOpcode() == Instruction::FSub
-                   ? ConstantFP::get(Info.first->getType(),
-                                     static_cast<double>(Info.second))
-                   : ConstantInt::get(Info.first->getType(), Info.second);
-    auto *New = BinaryOperator::Create(OP, Info.first, CV, "", I);
-    if (New->getType()->isIntegerTy()) {
-      New->setHasNoSignedWrap(NswNuwInfo[I].first);
-      if (Info.second >= 0) // add nuw %x, -1 -> -1 by instcombine.
-        New->setHasNoUnsignedWrap(NswNuwInfo[I].second);
-    }
+  for (auto &Entry : DeadIntInsts) {
+    Instruction *I = Entry.first;
+    auto &Info = Entry.second;
+    // Do not copy nsw/nuw onto synthesized folded add: folding chains or
+    // converting sub -> add can introduce overflow where intermediate steps
+    // did not wrap.
+    auto *CV = ConstantInt::get(Info.first->getType(), Info.second);
+    auto *New = BinaryOperator::Create(Instruction::Add, Info.first, CV, "", I);
+    I->replaceAllUsesWith(New);
+    I->eraseFromParent();
+    Changed = true;
+  }
+  for (auto &Entry : DeadFPInsts) {
+    Instruction *I = Entry.first;
+    auto &Info = Entry.second;
+    auto *CV = ConstantFP::get(Info.first->getType(),
+                               static_cast<double>(Info.second));
+    auto *New =
+        BinaryOperator::Create(Instruction::FAdd, Info.first, CV, "", I);
     I->replaceAllUsesWith(New);
     I->eraseFromParent();
     Changed = true;

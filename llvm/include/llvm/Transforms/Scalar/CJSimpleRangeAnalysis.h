@@ -40,28 +40,35 @@ struct CJSimpleRangeAnalysisPass
   // combinatorial explosion that occurs when there are multiple predecessors
   // and multiple successors.
   struct TermCR {
-    ConstantRange TCR = ConstantRange::getFull(64);
-    ConstantRange FCR = ConstantRange::getFull(64);
+    ConstantRange TCR;
+    ConstantRange FCR;
+    TermCR(ConstantRange T, ConstantRange F)
+        : TCR(std::move(T)), FCR(std::move(F)) {}
   };
   DenseMap<BasicBlock *, DenseMap<Value *, TermCR>> BBValueCRs;
 
   struct ConditionState {
-    Value *BV;                // base value
-    APInt Diff;               // difference from base value
-    CmpInst::Predicate Pred;  // cmp predicate
-    ConditionResult PredCR;   // cmp predicate result to succ, determine whether
-                              // ConstantRage needs to be inverted.
-    int64_t CI;               // cmp constant integer compare value
+    Value *BV = nullptr;      // base value
+    bool IsFP = false;        // true for double FP, false for integer APInt
+    APInt Diff = APInt(1, 0); // integer diff from base value at exact width W
+    APInt CI = APInt(1, 0);   // integer cmp RHS constant at exact width W
+    int64_t FPDiff = 0;       // double FP integer-valued diff
+    int64_t FPCI = 0;         // double FP integer-valued cmp RHS
+    CmpInst::Predicate Pred = CmpInst::Predicate::BAD_ICMP_PREDICATE;
+    ConditionResult PredCR = ConditionResult::UNKNOWN;
     BasicBlock *BB = nullptr; // BB to which this condition state belongs
   };
 
-  std::pair<bool, int64_t> getValidConstantInteger(Value *V);
+  std::pair<bool, int64_t> getValidFPConstantInteger(Value *V);
 
-  Value *getRangeFromInitValue(Value *V, APInt &APValue,
-                               SmallSet<Value *, 8> &Visited);
+  Value *getIntRangeFromInitValue(Value *V, APInt &Diff,
+                                  SmallSet<Value *, 8> &Visited);
 
-  std::pair<Value *, int64_t> checkAndGetConditionBaseDiff(BranchInst *BI,
-                                                           APInt &Diff);
+  Value *getFPRangeFromInitValue(Value *V, int64_t &Diff,
+                                 SmallSet<Value *, 8> &Visited);
+
+  ConditionState extractConditionState(BranchInst *BI, ConditionResult CR,
+                                       BasicBlock *BB = nullptr);
 
   ConditionState findMostRecentConditionBr(BasicBlock *BB, BasicBlock *Succ);
 
