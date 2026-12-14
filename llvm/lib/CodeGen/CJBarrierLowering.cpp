@@ -1830,21 +1830,112 @@ static Value *getLoopInteriorHit(Loop &L, BasicBlock *Pre, Value *Key,
   return Hit;
 }
 
-static bool isSmallReferenceScan(Loop &L, CallInst *Read) {
-  if (!L.isInnermost() || L.getNumBlocks() < 2 || L.getNumBlocks() > 6 ||
+static Value *getRelocatedLoopOwner(PHINode *Phi, Loop &L, BasicBlock *Pre) {
+  Value *Initial = Phi->getIncomingValueForBlock(Pre);
+  if (!Initial)
+    return nullptr;
+  SmallVector<Value *, 8> Worklist;
+  for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
+    if (Phi->getIncomingBlock(I) == Pre)
+      continue;
+    Worklist.push_back(Phi->getIncomingValue(I));
+  }
+  if (Worklist.empty())
+    return nullptr;
+  SmallPtrSet<Value *, 16> Seen;
+  Seen.insert(Phi);
+  while (!Worklist.empty()) {
+    Value *Cur = Worklist.pop_back_val();
+    if (Cur == Phi || Cur == Initial)
+      continue;
+    if (!Seen.insert(Cur).second)
+      continue;
+    if (Seen.size() > 32)
+      return nullptr;
+    auto *Inst = dyn_cast<Instruction>(Cur);
+    if (!Inst || !L.contains(Inst))
+      return nullptr;
+    if (auto *InnerPhi = dyn_cast<PHINode>(Inst)) {
+      append_range(Worklist, InnerPhi->incoming_values());
+    } else if (auto *Reloc = dyn_cast<GCRelocateInst>(Inst)) {
+      if (Reloc->getIntrinsicID() != Intrinsic::cj_gc_relocate ||
+          Reloc->getBasePtr() != Reloc->getDerivedPtr())
+        return nullptr;
+      Worklist.push_back(Reloc->getDerivedPtr());
+    } else {
+      return nullptr;
+    }
+  }
+  return Initial;
+}
+
+static bool isSafepointPoll(const GCStatepointInst *SP) {
+  const Function *Callee = SP->getActualCalledFunction();
+  if (!Callee)
+    return false;
+  return Callee->getName() == SafepointStub || Callee->isCangjieSafePoint();
+}
+
+static bool isVersionableReferenceLoop(
+    Loop &L, const SmallPtrSetImpl<const CallInst *> &Reads) {
+  if (!L.isInnermost() || L.getNumBlocks() < 1 || L.getNumBlocks() > 24 ||
       !L.isSafeToClone())
+    return false;
+  Function *F = L.getHeader()->getParent();
+  if (F->hasMinSize() || F->hasOptSize())
     return false;
   unsigned Size = 0;
   for (BasicBlock *BB : L.blocks()) {
     if (BB->isEHPad() || BB->hasAddressTaken() ||
         !isa<BranchInst>(BB->getTerminator()))
       return false;
-    for (Instruction &I : *BB)
-      if (++Size > 32 || I.mayWriteToMemory() ||
-          (&I != Read && isa<CallBase>(I) && !isa<DbgInfoIntrinsic>(I)))
+    for (Instruction &I : *BB) {
+      if (++Size > 192)
         return false;
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (Reads.contains(dyn_cast<CallInst>(CB)) ||
+            isa<DbgInfoIntrinsic>(CB) || isa<GCRelocateInst>(CB))
+          continue;
+        if (isa<IntrinsicInst>(CB) && CB->doesNotAccessMemory())
+          continue;
+        if (auto *SP = dyn_cast<GCStatepointInst>(CB))
+          if (isSafepointPoll(SP))
+            continue;
+        return false;
+      }
+      if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        if (SI->isVolatile() || SI->isAtomic())
+          return false;
+        continue;
+      }
+      if (I.mayWriteToMemory())
+        return false;
+    }
   }
   return true;
+}
+
+// Emit a loop-invariant strict-interior reservation check in Pre for a
+// relocated loop-header owner PHI whose payload GEP adds a small non-negative
+// constant offset (< 64 bytes). Freezing the preheader owner and comparing
+// 64-byte intervals guarantees both the owner and its payload lie strictly
+// inside reservation zero on entry; ZGC relocation preserves heap membership.
+static Value *emitRelocatedOwnerInteriorHit(BasicBlock *Pre, PHINode *OwnerPhi,
+                                            Value *InitialOwner) {
+  IRBuilder<> B(Pre->getTerminator());
+  Value *BaseOwner = B.CreateFreeze(InitialOwner, "cj.loop.owner");
+  for (unsigned I = 0, E = OwnerPhi->getNumIncomingValues(); I != E; ++I)
+    if (OwnerPhi->getIncomingBlock(I) == Pre)
+      OwnerPhi->setIncomingValue(I, BaseOwner);
+  constexpr unsigned Shift = 6;
+  Value *Addr = B.CreateLShr(B.CreatePtrToInt(BaseOwner, B.getInt64Ty()), Shift);
+  Module *M = Pre->getModule();
+  Value *Start = B.CreateLShr(loadFirstHeapBound(B, M, "g_cjHeapRangeStart"),
+                              Shift);
+  Value *End = B.CreateLShr(loadFirstHeapBound(B, M, "g_cjHeapRangeEnd"),
+                            Shift);
+  return B.CreateAnd(B.CreateICmpUGT(Addr, Start), B.CreateICmpULT(Addr, End),
+                     "cj.loop.interior");
 }
 
 // The frozen payload lies strictly inside a reservation on the hot edge.
@@ -1856,7 +1947,7 @@ static void versionReferenceScan(Loop &L, Value *Hit) {
   Function *F = Pre->getParent();
   BasicBlock *Fast = Pre->splitBasicBlock(Pre->getTerminator(), "scan.heap");
   ValueToValueMapTy Map;
-  SmallVector<BasicBlock *, 8> Copies;
+  SmallVector<BasicBlock *, 16> Copies;
   auto Clone = [&](BasicBlock *BB) {
     BasicBlock *Copy = CloneBasicBlock(BB, Map, ".fallback", F);
     Map[BB] = Copy;
@@ -1866,8 +1957,13 @@ static void versionReferenceScan(Loop &L, Value *Hit) {
   for (BasicBlock *BB : L.blocks())
     Clone(BB);
   remapInstructionsInBlocks(Copies, Map);
+  for (BasicBlock *Copy : Copies)
+    for (Instruction &I : *Copy)
+      if (auto *II = dyn_cast<IntrinsicInst>(&I))
+        if (II->getIntrinsicID() == Intrinsic::cj_gcread_ref)
+          II->addFnAttr(Attribute::Cold);
 
-  SmallVector<Loop::Edge, 4> Edges;
+  SmallVector<Loop::Edge, 8> Edges;
   L.getExitEdges(Edges);
   for (const auto &Edge : Edges)
     for (PHINode &PN : Edge.second->phis()) {
@@ -1901,7 +1997,14 @@ static void analyzeSlotDomainLeaders(
   };
   MapVector<BasicBlock *, LoopProbeGroup> LoopProbes;
   SmallVector<CallInst *, 8> ReadProbes;
-  SmallVector<std::pair<Loop *, CallInst *>, 4> Scans;
+  struct VersionGroup {
+    enum ModeKind { InvariantPayload, RelocatedOwner } Mode = InvariantPayload;
+    Value *BaseKey = nullptr;
+    Value *InitialOwner = nullptr;
+    SmallVector<CallInst *, 4> Reads;
+    bool Valid = true;
+  };
+  MapVector<Loop *, VersionGroup> VersionCandidates;
   const DataLayout &DL = F.getParent()->getDataLayout();
   for (CallInst *CI : Barriers) {
     if (!CI->getParent() || CompactBarriers.contains(CI))
@@ -2020,9 +2123,6 @@ static void analyzeSlotDomainLeaders(
         (Key != Slot && !getKnownSlotExtent(Key, DL))) {
       if (Read) {
         if (Value *Hit = getLoopInteriorHit(*L, Pre, Key, Slot)) {
-          if (ID == Intrinsic::cj_gcread_ref && L->isLoopInvariant(Hit) &&
-              L->getHeader() == CI->getParent() && isSmallReferenceScan(*L, CI))
-            Scans.emplace_back(L, CI);
           Domains.InteriorHits[CI] = Hit;
           continue;
         }
@@ -2056,6 +2156,212 @@ static void analyzeSlotDomainLeaders(
                      }))
       Hoist[{Pre->getTerminator(), Key}].push_back(CI);
   }
+  // Identify innermost loops whose reference reads all index a single
+  // loop-invariant or purely-relocated heap base, and version the loop on a
+  // preheader strict-interior check before emitting shared bounds or hoists.
+  if (!F.hasMinSize() && !F.hasOptSize()) {
+    if (!DT)
+      DT.emplace(F);
+    if (!LI)
+      LI.emplace(*DT);
+  }
+  if (LI && !LI->empty() && !F.hasMinSize() && !F.hasOptSize()) {
+    for (CallInst *CI : Barriers) {
+      if (!CI->getParent() || CompactBarriers.contains(CI) ||
+          HeapSlots.count(CI) || CI->getMetadata(BarrierElidedMD))
+        continue;
+      Loop *L = LI->getLoopFor(CI->getParent());
+      if (!L || !L->isInnermost())
+        continue;
+      auto &Group = VersionCandidates[L];
+      if (!Group.Valid)
+        continue;
+      if (CI->getIntrinsicID() != Intrinsic::cj_gcread_ref) {
+        Group.Valid = false;
+        continue;
+      }
+      BasicBlock *Pre = L->getLoopPreheader();
+      if (!Pre || !isa<BranchInst>(Pre->getTerminator())) {
+        Group.Valid = false;
+        continue;
+      }
+      Value *Slot = getPointerArg(CI);
+      auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
+      if (!GEP || !GEP->isInBounds() || !L->contains(GEP) ||
+          GEP->hasAllConstantIndices()) {
+        Group.Valid = false;
+        continue;
+      }
+      Value *Key = GEP->getPointerOperand();
+      // If getLoopInteriorHit already wrapped the loop-invariant base in a
+      // freeze in Pre, unwrap it so all reads in L share one BaseKey.
+      Value *UnwrappedKey = Key;
+      if (auto *FI = dyn_cast<FreezeInst>(Key))
+        if (FI->getParent() == Pre)
+          UnwrappedKey = FI->getOperand(0);
+      VersionGroup::ModeKind Mode;
+      Value *BaseKey = nullptr;
+      Value *InitialOwner = nullptr;
+      if (L->isLoopInvariant(UnwrappedKey)) {
+        Mode = VersionGroup::InvariantPayload;
+        BaseKey = UnwrappedKey;
+      } else if (auto *Payload = dyn_cast<GetElementPtrInst>(UnwrappedKey)) {
+        if (!Payload->hasAllConstantIndices()) {
+          Group.Valid = false;
+          continue;
+        }
+        if (Payload->hasOneUse() &&
+            L->isLoopInvariant(Payload->getPointerOperand())) {
+          Mode = VersionGroup::InvariantPayload;
+          BaseKey = Payload;
+        } else {
+          APInt ConstOff(DL.getIndexTypeSizeInBits(Payload->getType()), 0);
+          auto *OwnerPhi = dyn_cast<PHINode>(Payload->getPointerOperand());
+          if (!OwnerPhi || OwnerPhi->getParent() != L->getHeader() ||
+              !Payload->accumulateConstantOffset(DL, ConstOff) ||
+              ConstOff.isNegative() || !ConstOff.ult(64)) {
+            Group.Valid = false;
+            continue;
+          }
+          InitialOwner = getRelocatedLoopOwner(OwnerPhi, *L, Pre);
+          if (!InitialOwner) {
+            Group.Valid = false;
+            continue;
+          }
+          Mode = VersionGroup::RelocatedOwner;
+          BaseKey = OwnerPhi;
+        }
+      } else {
+        Group.Valid = false;
+        continue;
+      }
+      if (Group.Reads.empty()) {
+        Group.Mode = Mode;
+        Group.BaseKey = BaseKey;
+        Group.InitialOwner = InitialOwner;
+      } else if (Group.Mode != Mode || Group.BaseKey != BaseKey) {
+        Group.Valid = false;
+        continue;
+      }
+      Group.Reads.push_back(CI);
+    }
+  }
+
+  struct VersionPlan {
+    Loop *L;
+    Value *Hit;
+    SmallVector<CallInst *, 4> Reads;
+  };
+  SmallVector<VersionPlan, 4> Plans;
+  SmallPtrSet<const CallInst *, 16> VersionedReads;
+  DenseMap<PHINode *, Value *> RelocatedOwnerHits;
+  for (auto &Entry : VersionCandidates) {
+    Loop *L = Entry.first;
+    VersionGroup &Group = Entry.second;
+    if (!Group.Valid || Group.Reads.empty())
+      continue;
+    SmallPtrSet<const CallInst *, 8> LoopReadSet(Group.Reads.begin(),
+                                                 Group.Reads.end());
+    if (!isVersionableReferenceLoop(*L, LoopReadSet))
+      continue;
+    BasicBlock *Pre = L->getLoopPreheader();
+    Value *Hit = nullptr;
+    if (Group.Mode == VersionGroup::InvariantPayload) {
+      // Reuse a preheader InteriorHit already created for the first read if any.
+      for (CallInst *CI : Group.Reads) {
+        Value *Existing = Domains.InteriorHits.lookup(CI);
+        if (Existing && L->isLoopInvariant(Existing)) {
+          Hit = Existing;
+          auto *FirstGEP = cast<GetElementPtrInst>(getPointerArg(CI));
+          Value *FrozenBase = FirstGEP->getPointerOperand();
+          for (CallInst *Other : Group.Reads)
+            cast<GetElementPtrInst>(getPointerArg(Other))
+                ->setOperand(0, FrozenBase);
+          break;
+        }
+      }
+      if (!Hit) {
+        if (auto *Payload = dyn_cast<GetElementPtrInst>(Group.BaseKey))
+          if (!L->isLoopInvariant(Payload))
+            Payload->moveBefore(Pre->getTerminator());
+        IRBuilder<> B(Pre->getTerminator());
+        Value *Base = B.CreateFreeze(Group.BaseKey, "cj.loop.base");
+        Value *Addr = B.CreatePtrToInt(Base, B.getInt64Ty());
+        Module *M = Pre->getModule();
+        Value *Start = loadFirstHeapBound(B, M, "g_cjHeapRangeStart");
+        Value *End = loadFirstHeapBound(B, M, "g_cjHeapRangeEnd");
+        Hit = B.CreateAnd(B.CreateICmpUGT(Addr, Start),
+                          B.CreateICmpULT(Addr, End), "cj.loop.interior");
+        for (CallInst *CI : Group.Reads)
+          cast<GetElementPtrInst>(getPointerArg(CI))->setOperand(0, Base);
+      }
+    } else {
+      // Walk up enclosing loops while the owner PHI remains a purely-relocated
+      // same-object chain so the interior check is hoisted once outside all
+      // enclosing loops (e.g. shared across sibling inner loops).
+      PHINode *RootPhi = cast<PHINode>(Group.BaseKey);
+      Value *RootInit = Group.InitialOwner;
+      BasicBlock *RootPre = Pre;
+      Loop *CurL = L;
+      while (Loop *ParentL = CurL->getParentLoop()) {
+        BasicBlock *ParentPre = ParentL->getLoopPreheader();
+        auto *OuterPhi = dyn_cast<PHINode>(RootInit);
+        if (!ParentPre || !isa<BranchInst>(ParentPre->getTerminator()) ||
+            !OuterPhi || OuterPhi->getParent() != ParentL->getHeader())
+          break;
+        Value *OuterInit = getRelocatedLoopOwner(OuterPhi, *ParentL, ParentPre);
+        if (!OuterInit)
+          break;
+        RootPhi = OuterPhi;
+        RootInit = OuterInit;
+        RootPre = ParentPre;
+        CurL = ParentL;
+      }
+      Value *&CachedHit = RelocatedOwnerHits[RootPhi];
+      if (!CachedHit)
+        CachedHit = emitRelocatedOwnerInteriorHit(RootPre, RootPhi, RootInit);
+      Hit = CachedHit;
+    }
+    for (CallInst *CI : Group.Reads) {
+      VersionedReads.insert(CI);
+      Domains.LeaderOf.erase(CI);
+      Domains.LoopDomains.erase(CI);
+      Domains.InteriorHits.erase(CI);
+    }
+    Plans.push_back({L, Hit, std::move(Group.Reads)});
+  }
+
+  // Strong reads in enclosing loops that index the same relocated RootPhi
+  // payload (< 64 bytes offset) can reuse the already-emitted preheader Hit
+  // directly (on a miss CJ_MCC_ReadRefField classifies the actual slot).
+  if (!RelocatedOwnerHits.empty()) {
+    for (CallInst *CI : Barriers) {
+      if (!CI->getParent() || CompactBarriers.contains(CI) ||
+          HeapSlots.count(CI) || VersionedReads.contains(CI) ||
+          CI->getIntrinsicID() != Intrinsic::cj_gcread_ref ||
+          CI->getMetadata(BarrierElidedMD))
+        continue;
+      auto *GEP = dyn_cast<GetElementPtrInst>(getPointerArg(CI));
+      if (!GEP || !GEP->isInBounds())
+        continue;
+      auto *Payload = dyn_cast<GetElementPtrInst>(GEP->getPointerOperand());
+      if (!Payload || !Payload->hasAllConstantIndices())
+        continue;
+      APInt ConstOff(DL.getIndexTypeSizeInBits(Payload->getType()), 0);
+      auto *OwnerPhi = dyn_cast<PHINode>(Payload->getPointerOperand());
+      if (!OwnerPhi || !Payload->accumulateConstantOffset(DL, ConstOff) ||
+          ConstOff.isNegative() || !ConstOff.ult(64))
+        continue;
+      Value *Hit = RelocatedOwnerHits.lookup(OwnerPhi);
+      if (Hit && DT->dominates(cast<Instruction>(Hit), CI)) {
+        Domains.LoopDomains[CI] = Hit;
+        Domains.LeaderOf.erase(CI);
+        Domains.InteriorHits.erase(CI);
+        VersionedReads.insert(CI);
+      }
+    }
+  }
+
   const Triple TT(F.getParent()->getTargetTriple());
   const bool LinuxX86 = TT.isOSLinux() && TT.getArch() == Triple::x86_64;
   Domains.CompareBounds = LinuxX86 && LI && !LI->empty() && Barriers.size() > 1;
@@ -2080,33 +2386,44 @@ static void analyzeSlotDomainLeaders(
     if (ReadProbes.size() >= 3)
       ShareRange(ReadProbes.front(), ReadProbes, "cj.read.size");
     for (auto &Group : LoopProbes) {
+      SmallVector<CallInst *, 4> ActiveProbes;
+      for (CallInst *CI : Group.second.Probes)
+        if (!VersionedReads.contains(CI))
+          ActiveProbes.push_back(CI);
       // A single indexed header read executes on every trip, even when
       // its payload is rematerialized from a relocated loop phi.
-      if (Group.second.Probes.size() < 2 && !Group.second.IndexedHeaderRead)
+      if (ActiveProbes.empty() ||
+          (ActiveProbes.size() < 2 && !Group.second.IndexedHeaderRead))
         continue;
-      ShareRange(Group.first->getTerminator(), Group.second.Probes,
-                 "cj.loop.size");
+      ShareRange(Group.first->getTerminator(), ActiveProbes, "cj.loop.size");
     }
   }
 
   // Make all live-outs explicit while the dominator tree is current. After
-  // cloning, the original read is heap-only and publishes no shared domain
-  // decision to any follower outside the scan.
-  for (auto &Scan : Scans)
-    formLCSSA(*Scan.first, *DT, &*LI, nullptr);
-  for (auto &Scan : Scans) {
-    versionReferenceScan(*Scan.first, Domains.InteriorHits.lookup(Scan.second));
-    HeapSlots.insert(Scan.second);
+  // cloning, the original reads are heap-only and publish no shared domain
+  // decision to any follower outside the loop.
+  for (auto &Plan : Plans)
+    formLCSSA(*Plan.L, *DT, &*LI, nullptr);
+  for (auto &Plan : Plans) {
+    versionReferenceScan(*Plan.L, Plan.Hit);
+    for (CallInst *CI : Plan.Reads)
+      HeapSlots.insert(CI);
   }
 
   // Emitting a range check splits its insertion block. Keep the original
   // terminator as the insertion point, and finish all loop queries first.
   for (auto &Group : Hoist) {
+    SmallVector<CallInst *, 2> ActiveHoist;
+    for (CallInst *CI : Group.second)
+      if (!VersionedReads.contains(CI))
+        ActiveHoist.push_back(CI);
+    if (ActiveHoist.empty())
+      continue;
     IRBuilder<> B(Group.first.first);
     Value *Addr = B.CreatePtrToInt(Group.first.second, B.getInt64Ty());
     Value *Domain =
         emitReservedHeapSlot(B, F.getParent(), Addr, "cj.loop.inheap");
-    for (CallInst *CI : Group.second)
+    for (CallInst *CI : ActiveHoist)
       Domains.LoopDomains[CI] = Domain;
   }
 }
@@ -2180,14 +2497,9 @@ public:
     Rec.GCDataLoad = GCDataLoad;
     Rec.MaskLoad = MaskLoad;
     Rec.PrimaryMaskSlot = Weak ? ES_MarkBad : ES_LoadBad;
-    bool Versioned = HeapSlot && Domains && Domains->InteriorHits.count(ReadBarrier);
     const bool Erased = splitFastPathAndSlowPath(FastTestBB, CmpEQ, PtrToInt,
                                                  RefFieldPtr, Domain, InHeap,
                                                  Rec);
-    // Keep the single-read scan contiguous even when its mask is hoisted.
-    if (Versioned)
-      FastTestBB->getTerminator()->setMetadata(
-          LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
     if (InHeap && !ReusedDomain)
       threadReservedHeapSlot(InHeap);
     if (Domain && Domains && Domains->ReceiverReads.contains(ReadBarrier) &&
@@ -2291,8 +2603,10 @@ public:
       Value *Loaded = PtrToInt->getOperand(0);
       FunctionType *Ty = FunctionType::get(
           DstTy, {Loaded->getType(), RefFieldPtr->getType()}, false);
-      SlowValue = B.CreateCall(M->getOrInsertFunction(Name, Ty),
-                               {Loaded, RefFieldPtr});
+      CallInst *SlowCall = B.CreateCall(M->getOrInsertFunction(Name, Ty),
+                                        {Loaded, RefFieldPtr});
+      SlowCall->addFnAttr(Attribute::Cold);
+      SlowValue = SlowCall;
       if (Domain) {
         Accessor = BasicBlock::Create(C, "loadAccessor", SplitBB->getParent(), Succ);
         BranchInst::Create(Succ, Accessor);
@@ -2303,6 +2617,8 @@ public:
                        MDBuilder(C).createBranchWeights(2000, 1));
         OldBranch->eraseFromParent();
       }
+    } else {
+      ReadInst->addFnAttr(Attribute::Cold);
     }
     Rec.ReadFastArmBB = Fast;
     Rec.JoinBB = Succ;
@@ -3255,10 +3571,10 @@ static void optimizeGCEpoch(Function &F, BarrierEpochTracker &Tracker) {
     return;
   SmallPtrSet<BasicBlock *, 32> HoistedLoopBlocks;
   hoistCallFreeLoopsGCEpoch(F, Tracker, HoistedLoopBlocks);
-  // Keep the fast path contiguous with the read. In loops with hoisted
-  // masks the extra loop-carried values increase register pressure. Leave
-  // their weights alone so cold splitting doesn't spill accumulators on the
-  // fast path to save reloads around a rare runtime call.
+  // Keep the fast path contiguous with the read. For non-hoisted barriers
+  // attach explicit 2000:1 weights; in loops with hoisted masks, Attribute::Cold
+  // on the slow call already gives BPI cold-call layout (fast fallthrough,
+  // out-of-line slow path) without triggering RAGreedy extreme-weight spills.
   for (const auto &Rec : Tracker.Records) {
     if (Rec.BarrierKind != LoweredBarrierRecord::ReadFast ||
         HoistedLoopBlocks.contains(Rec.FastTestBB))

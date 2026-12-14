@@ -14,21 +14,25 @@ target triple = "x86_64-unknown-linux-gnu"
 ; CHECK-DAG: icmp ugt i64 [[ADDR]],
 ; CHECK-DAG: icmp ult i64 [[ADDR]],
 ; CHECK: [[HIT:%.*]] = and i1
+; CHECK: br i1 [[HIT]], label %scan.heap, label %scan.heap.fallback
+; CHECK: scan.heap:
+; CHECK: %cj.loadbadmask.loop.init = load
 ; CHECK: loop:
 ; CHECK: getelementptr inbounds ptr, ptr addrspace(1) [[BASE]], i64 %i
-; CHECK: br i1 [[HIT]], label %loadFast, label %cj.read.inheap.check
-; CHECK: cj.read.inheap.check:
-; CHECK: load i64, ptr @g_cjHeapRangeStart
-; CHECK: call {{.*}}@__cj_heap_range_scan_slow
-; CHECK: loadFast:
+; CHECK-NOT: @g_cjHeapRange
 ; CHECK: load ptr addrspace(1), ptr addrspace(1) %slot
-; CHECK: br i1 {{.*}}, label %gcNoMarked, label %gcMarked{{$}}
-; CHECK: call {{.*}}@CJ_MCC_ReadRefField
+; CHECK: br i1 {{.*}}, label %gcNoMarked, label %gcMarked
+; CHECK: call {{.*}}@CJ_MCC_LoadBarrierOnOopFieldPreloaded{{.*}}#[[COLD:[0-9]+]]
+; CHECK: loop.fallback:
+; CHECK: call {{.*}}@CJ_MCC_ReadRefField{{.*}}#[[COLD]]
 ; REMAT-LABEL: define ptr addrspace(1) @search(
 ; REMAT: %payload = getelementptr ptr, ptr addrspace(1) %p, i64 1
 ; REMAT: freeze ptr addrspace(1) %payload
+; REMAT: br i1 %cj.loop.interior, label %scan.heap, label %scan.heap.fallback
 ; REMAT: loop:
-; REMAT: br i1 %cj.loop.interior, label %loadFast, label %cj.read.inheap.check
+; REMAT-NOT: @g_cjHeapRange
+; REMAT: loop.fallback:
+; REMAT: call {{.*}}@CJ_MCC_ReadRefField
 ; KEEP-LABEL: define ptr addrspace(1) @search(
 ; KEEP-NOT: @g_cjHeapRangeStart
 ; KEEP: loop:
@@ -51,4 +55,41 @@ exit:
   ret ptr addrspace(1) %value
 }
 
+; When a call prevents loop versioning, the preheader interior hit still guards
+; the inline domain probe inside the loop.
+; CHECK-LABEL: define ptr addrspace(1) @search_with_call(
+; CHECK: [[BASE2:%.*]] = freeze ptr addrspace(1) %q
+; CHECK: [[ADDR2:%.*]] = ptrtoint ptr addrspace(1) [[BASE2]] to i64
+; CHECK-DAG: icmp ugt i64 [[ADDR2]],
+; CHECK-DAG: icmp ult i64 [[ADDR2]],
+; CHECK: [[HIT2:%.*]] = and i1
+; CHECK: loop:
+; CHECK: getelementptr inbounds ptr, ptr addrspace(1) [[BASE2]], i64 %i
+; CHECK: br i1 [[HIT2]], label %loadFast, label %cj.read.inheap.check
+; CHECK: cj.read.inheap.check:
+; CHECK: load i64, ptr @g_cjHeapRangeStart
+; CHECK: call {{.*}}@__cj_heap_range_scan_slow
+; CHECK: loadFast:
+; CHECK: load ptr addrspace(1), ptr addrspace(1) %slot
+; CHECK: br i1 {{.*}}, label %gcNoMarked, label %gcMarked, !prof !
+; CHECK: call {{.*}}@CJ_MCC_LoadBarrierOnOopFieldPreloaded{{.*}}#{{[0-9]+}}
+; CHECK: call {{.*}}@CJ_MCC_ReadRefField
+define ptr addrspace(1) @search_with_call(ptr addrspace(1) %q, ptr addrspace(1) %owner, i64 %n) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %slot = getelementptr inbounds ptr, ptr addrspace(1) %q, i64 %i
+  %value = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %owner, ptr addrspace(1) %slot)
+  call void @observe(ptr addrspace(1) %value)
+  %inc = add i64 %i, 1
+  %done = icmp eq i64 %inc, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret ptr addrspace(1) %value
+}
+
+declare void @observe(ptr addrspace(1))
 declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
