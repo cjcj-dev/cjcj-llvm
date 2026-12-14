@@ -20,6 +20,7 @@
 #include "llvm/CodeGen/CodeGenPassBuilder.h"
 #include "llvm/CodeGen/GCMetadata.h"
 #include "llvm/CodeGen/StackMaps.h"
+#include "llvm/IR/Comdat.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/InstIterator.h"
@@ -672,9 +673,10 @@ void CJMetadataInfo::emitMethodInfoTable() {
     StringRef Group = F->getComdat()->getName();
     MCSection *CJComdatMethodInfoSection = nullptr;
     if (TT.isOSBinFormatELF()) {
+      bool IsComdat = F->getComdat()->getSelectionKind() == Comdat::Any;
       CJComdatMethodInfoSection = Context.getELFSection(
           ".cjmetadata.methodinfo." + Group, ELF::SHT_PROGBITS,
-          ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GROUP, 0, Group, false);
+          ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GROUP, 0, Group, IsComdat);
     } else if (TT.isOSBinFormatCOFF()) {
       CJComdatMethodInfoSection = Context.getCOFFSection(
           ".cjmthd.",

@@ -58,7 +58,7 @@ attributes #0 = { "cjinit" }
 ; SPLIT-DAG: .Lmethod_desc.live_fn:
 ; SPLIT-DAG: .section .cjmetadata.methodinfo.dead_fn,"aw",@progbits
 ; SPLIT-DAG: .section .cjmetadata.methodinfo.init_fn,"aw",@progbits
-; SPLIT-DAG: .section .cjmetadata.methodinfo.comdat_fn,"aGw",@progbits,comdat_fn
+; SPLIT-DAG: .section .cjmetadata.methodinfo.comdat_fn,"aGw",@progbits,comdat_fn,comdat
 ; SPLIT-DAG: .section .cjmetadata.stringpool.0,"aw",@progbits
 
 ; Verify ELF object section table for both x86_64 and aarch64.
