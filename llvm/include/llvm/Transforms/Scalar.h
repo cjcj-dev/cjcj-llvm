@@ -584,7 +584,8 @@ ModulePass *createCJRuntimeLoweringLegacyPass();
 //
 // CheckFastCall - Checks the fastcall from the optimized code and marks it
 //
-ModulePass *createCangjieSpecificOptLegacyPass(unsigned OptLevel);
+ModulePass *createCangjieSpecificOptLegacyPass(unsigned OptLevel,
+                                               bool OptForSize = false);
 ModulePass *createCJMemsetLoweringLegacyPass();
 
 //===----------------------------------------------------------------------===//

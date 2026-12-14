@@ -23,10 +23,12 @@ namespace llvm {
 class Module;
 
 struct CJSpecificOpt : public PassInfoMixin<CJSpecificOpt> {
-  CJSpecificOpt(unsigned OptLevel = 0) : OptLevel(OptLevel) {};
+  CJSpecificOpt(unsigned OptLevel = 0, bool OptForSize = false)
+      : OptLevel(OptLevel), OptForSize(OptForSize) {};
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) const;
 
   unsigned OptLevel;
+  bool OptForSize;
 };
 } // namespace llvm
 

@@ -35,6 +35,7 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Scalar/CJFillMetadata.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/CallPromotionUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -57,6 +58,16 @@ STATISTIC(NumUsesRewritten, "Number of constant uses redirected to aliases");
 static cl::opt<bool>
     DisableDeadAllocaElimination("disable-dead-alloca-elimination", cl::Hidden,
                                  cl::init(false));
+
+static cl::opt<bool> EnableCJInlineUpdateVMT(
+    "cj-inline-update-vmt", cl::Hidden, cl::init(true),
+    cl::desc("Inline the ExtensionData::IsFuncTableUpdated fast path before "
+             "CJ_MCC_UpdateVMT calls"));
+
+static cl::opt<bool> EnableCJInlineIsSubType(
+    "cj-inline-is-subtype", cl::Hidden, cl::init(true),
+    cl::desc("Inline the non-null pointer equality fast path before "
+             "CJ_MCC_IsSubType calls"));
 
 namespace llvm {
 extern cl::opt<bool> CangjieJIT;
@@ -594,7 +605,216 @@ static bool fuseResidualMTableOuterTIPairs(Function &F) {
   return Changed;
 }
 
-static bool runOnFunction(Function &F, unsigned OptLevel) {
+static bool hasStatepointOrRelocate(Function &F) {
+  for (Instruction &I : instructions(F)) {
+    if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      if (II->getIntrinsicID() == Intrinsic::experimental_gc_statepoint ||
+          II->getIntrinsicID() == Intrinsic::experimental_gc_relocate)
+        return true;
+    }
+  }
+  return false;
+}
+
+static uint64_t getExtensionDefFlagOffset(Module &M, bool &Valid) {
+  Valid = false;
+  LLVMContext &C = M.getContext();
+  const DataLayout &DL = M.getDataLayout();
+  Type *Int8PtrTy = Type::getInt8PtrTy(C);
+  StructType *ExtTy = StructType::getTypeByName(C, "ExtensionDef");
+  if (!ExtTy || ExtTy->isOpaque()) {
+    // Matches runtime ExtensionData (ExtensionData.h, ATTR_PACKED(4)) and
+    // CJRuntimeLowering::replaceGetVTableFunc.
+    ExtTy = StructType::get(C, {Type::getInt32Ty(C), Type::getInt8Ty(C),
+                                Type::getInt8Ty(C), Type::getInt16Ty(C),
+                                Int8PtrTy, Int8PtrTy, Int8PtrTy, Int8PtrTy});
+  }
+  if (!ExtTy->isSized() || ExtTy->getNumElements() <= ET_FLAG ||
+      !ExtTy->getElementType(ET_FLAG)->isIntegerTy(8))
+    return 0;
+  Valid = true;
+  return DL.getStructLayout(ExtTy)->getElementOffset(ET_FLAG);
+}
+
+// Inline ExtensionData::IsFuncTableUpdated() (ExtensionData.h:57-61,
+// CompilerCalls.cpp:2419-2424) after devirtualization and loop hoisting:
+//   if ((__atomic_load_n(&extensionData->flag, __ATOMIC_ACQUIRE) & 0x6) != 0x6)
+//     CJ_MCC_UpdateVMT(ti, itf, extensionData);
+// The acquire load pairs with ExtensionData::SetFuncTableUpdated()'s release
+// store so the subsequent funcTable load observes the published table.
+static bool inlineUpdateVMTFastPath(Function &F) {
+  if (!EnableCJInlineUpdateVMT)
+    return false;
+  Module &M = *F.getParent();
+  const DataLayout &DL = M.getDataLayout();
+  const Triple TT(M.getTargetTriple());
+  if (DL.getPointerSize() != 8 || TT.isArch32Bit() || TT.isWasm())
+    return false;
+
+  bool FlagOffsetValid = false;
+  uint64_t FlagOffset = getExtensionDefFlagOffset(M, FlagOffsetValid);
+  if (!FlagOffsetValid)
+    return false;
+
+  LLVMContext &C = F.getContext();
+  Type *Int8PtrTy = Type::getInt8PtrTy(C);
+  SmallVector<CallInst *, 8> Candidates;
+  for (Instruction &I : instructions(F)) {
+    auto *CI = dyn_cast<CallInst>(&I);
+    if (!CI || CI->isMustTailCall() || CI->isConvergent())
+      continue;
+    Function *Callee = CI->getCalledFunction();
+    if (!Callee || Callee->getName() != "CJ_MCC_UpdateVMT" ||
+        !Callee->isDeclaration() || !Callee->hasFnAttribute("cj-runtime") ||
+        !Callee->hasFnAttribute("gc-leaf-function"))
+      continue;
+    if (CI->arg_size() != 3 || !CI->getType()->isVoidTy())
+      continue;
+    Value *ExtData = CI->getArgOperand(2);
+    if (ExtData->getType() != Int8PtrTy || isa<UndefValue>(ExtData) ||
+        isa<ConstantPointerNull>(ExtData))
+      continue;
+    Candidates.push_back(CI);
+  }
+  if (Candidates.empty())
+    return false;
+
+  constexpr uint8_t UpdatedFlagMask = 0x06; // bits 1&2 == 11: updated already
+  for (CallInst *CI : Candidates) {
+    IRBuilder<> B(CI);
+    B.SetCurrentDebugLocation(CI->getDebugLoc());
+    Value *ExtData = CI->getArgOperand(2);
+    Value *FlagPtr = B.CreateInBoundsGEP(B.getInt8Ty(), ExtData,
+                                         B.getInt64(FlagOffset), "vmt.flag.ptr");
+    LoadInst *Flag = B.CreateLoad(B.getInt8Ty(), FlagPtr, "vmt.flag");
+    Flag->setAtomic(AtomicOrdering::Acquire);
+    Flag->setAlignment(Align(1));
+    Value *Bits =
+        B.CreateAnd(Flag, B.getInt8(UpdatedFlagMask), "vmt.flag.bits");
+    Value *NeedUpdate = B.CreateICmpNE(Bits, B.getInt8(UpdatedFlagMask),
+                                       "vmt.need.update");
+    Instruction *SlowTerm = SplitBlockAndInsertIfThen(
+        NeedUpdate, CI, /*Unreachable=*/false,
+        MDBuilder(C).createBranchWeights(1, 1000));
+    SlowTerm->getParent()->setName("vmt.slow");
+    CI->getParent()->setName("vmt.cont");
+    CI->moveBefore(SlowTerm);
+    CI->addFnAttr(Attribute::Cold);
+  }
+  return true;
+}
+
+// Inline the exact-pointer-match fast path of CJ_MCC_IsSubType
+// (CompilerCalls.cpp:2000-2007) after devirtualization:
+//   if (ti == superTI && superTI != nullptr) return true;
+//   return CJ_MCC_IsSubType(ti, superTI);
+// Never short-circuit ti != superTI to false: distinct TypeInfo pointers across
+// DSOs can still share a UUID (generateLocalAliasForTIMetadata), and Nothing is
+// a subtype of every type.
+static bool inlineIsSubTypeFastPath(Function &F) {
+  if (!EnableCJInlineIsSubType)
+    return false;
+  Module &M = *F.getParent();
+  const Triple TT(M.getTargetTriple());
+  if (TT.isWasm())
+    return false;
+
+  LLVMContext &C = F.getContext();
+  const DataLayout &DL = M.getDataLayout();
+  Type *Int8PtrTy = Type::getInt8PtrTy(C);
+  SmallVector<CallInst *, 8> Candidates;
+  for (Instruction &I : instructions(F)) {
+    auto *CI = dyn_cast<CallInst>(&I);
+    if (!CI || CI->isMustTailCall() || CI->isConvergent() || CI->use_empty())
+      continue;
+    Function *Callee = CI->getCalledFunction();
+    if (!Callee || Callee->getName() != "CJ_MCC_IsSubType" ||
+        !Callee->isDeclaration() || !Callee->hasFnAttribute("cj-runtime") ||
+        !Callee->hasFnAttribute("gc-leaf-function"))
+      continue;
+    if (CI->arg_size() != 2 || !CI->getType()->isIntegerTy(1))
+      continue;
+    Value *TI = CI->getArgOperand(0);
+    Value *SuperTI = CI->getArgOperand(1);
+    if (TI->getType() != Int8PtrTy || SuperTI->getType() != Int8PtrTy ||
+        isa<UndefValue>(TI) || isa<UndefValue>(SuperTI) ||
+        isa<ConstantPointerNull>(TI) || isa<ConstantPointerNull>(SuperTI))
+      continue;
+    Candidates.push_back(CI);
+  }
+  if (Candidates.empty())
+    return false;
+
+  for (CallInst *CI : Candidates) {
+    Value *TI = CI->getArgOperand(0);
+    Value *SuperTI = CI->getArgOperand(1);
+    const bool SuperNonNull = isKnownNonZero(SuperTI, DL);
+    if (TI == SuperTI && SuperNonNull) {
+      CI->replaceAllUsesWith(ConstantInt::getTrue(C));
+      CI->eraseFromParent();
+      continue;
+    }
+
+    IRBuilder<> B(CI);
+    B.SetCurrentDebugLocation(CI->getDebugLoc());
+    if (!isGuaranteedNotToBeUndefOrPoison(TI)) {
+      TI = B.CreateFreeze(TI, "subtype.ti");
+      CI->setArgOperand(0, TI);
+    }
+    if (!isGuaranteedNotToBeUndefOrPoison(SuperTI)) {
+      SuperTI = B.CreateFreeze(SuperTI, "subtype.super");
+      CI->setArgOperand(1, SuperTI);
+    }
+
+    Value *NeedSlow = B.CreateICmpNE(TI, SuperTI, "subtype.ne");
+    if (!SuperNonNull) {
+      Value *SuperNull = B.CreateICmpEQ(
+          SuperTI, ConstantPointerNull::get(cast<PointerType>(SuperTI->getType())),
+          "subtype.super.null");
+      NeedSlow = B.CreateOr(NeedSlow, SuperNull, "subtype.need.slow");
+    }
+
+    BasicBlock *OrigBB = CI->getParent();
+    auto *BI = dyn_cast_or_null<BranchInst>(CI->getNextNode());
+    if (CI->hasOneUse() && !CI->isUsedByMetadata() && BI &&
+        BI->isConditional() && BI->getCondition() == CI &&
+        BI->getSuccessor(0) != BI->getSuccessor(1)) {
+      BasicBlock *TrueBB = BI->getSuccessor(0);
+      BasicBlock *FalseBB = BI->getSuccessor(1);
+      BasicBlock *SlowBB =
+          BasicBlock::Create(C, "subtype.slow", &F, OrigBB->getNextNode());
+      CI->moveBefore(*SlowBB, SlowBB->end());
+      BI->moveBefore(*SlowBB, SlowBB->end());
+      B.SetInsertPoint(OrigBB);
+      BranchInst *FastBr = B.CreateCondBr(NeedSlow, SlowBB, TrueBB);
+      FastBr->setMetadata(LLVMContext::MD_prof,
+                          MDBuilder(C).createBranchWeights(1, 8));
+      for (PHINode &PN : TrueBB->phis())
+        PN.addIncoming(PN.getIncomingValueForBlock(OrigBB), SlowBB);
+      FalseBB->replacePhiUsesWith(OrigBB, SlowBB);
+      continue;
+    }
+
+    Instruction *SlowTerm = SplitBlockAndInsertIfThen(
+        NeedSlow, CI, /*Unreachable=*/false,
+        MDBuilder(C).createBranchWeights(1, 8));
+    BasicBlock *SlowBB = SlowTerm->getParent();
+    BasicBlock *ContBB = CI->getParent();
+    SlowBB->setName("subtype.slow");
+    ContBB->setName("subtype.cont");
+    CI->moveBefore(SlowTerm);
+
+    PHINode *Res =
+        PHINode::Create(B.getInt1Ty(), 2, "subtype.res", &ContBB->front());
+    Res->setDebugLoc(CI->getDebugLoc());
+    CI->replaceAllUsesWith(Res);
+    Res->addIncoming(ConstantInt::getTrue(C), OrigBB);
+    Res->addIncoming(CI, SlowBB);
+  }
+  return true;
+}
+
+static bool runOnFunction(Function &F, unsigned OptLevel, bool OptForSize) {
   if (F.isDeclaration() || F.empty() || !F.hasCangjieGC() || F.hasOptNone())
     return false;
 
@@ -610,6 +830,11 @@ static bool runOnFunction(Function &F, unsigned OptLevel) {
   const Triple TT(F.getParent()->getTargetTriple());
   Changed |= insertStackCheck(F);
   Changed |= insertResetFPState(F, OptLevel);
+  if (!CangjieLTOPreOpt && OptLevel >= 2 && !OptForSize && !F.hasOptSize() &&
+      !F.hasMinSize() && !hasStatepointOrRelocate(F)) {
+    Changed |= inlineUpdateVMTFastPath(F);
+    Changed |= inlineIsSubTypeFastPath(F);
+  }
   return Changed;
 }
 
@@ -857,7 +1082,7 @@ static bool promoteLoopGetters(Module &M) {
   return !Calls.empty();
 }
 
-static bool processCangjieIR(Module &M, unsigned OptLevel) {
+static bool processCangjieIR(Module &M, unsigned OptLevel, bool OptForSize) {
   bool Changed = false;
 
   // Lower @llvm.cj.vfe.info intrinsic calls to their first argument (identity).
@@ -893,7 +1118,7 @@ static bool processCangjieIR(Module &M, unsigned OptLevel) {
   if (!CangjieJIT && OptLevel >= 2)
     Changed |= promoteLoopGetters(M);
   for (Function &F : M) {
-    Changed |= runOnFunction(F, OptLevel);
+    Changed |= runOnFunction(F, OptLevel, OptForSize);
   }
 
   // llvm.used is not needed after opt, clear it. Otherwise it would cause
@@ -908,7 +1133,7 @@ static bool processCangjieIR(Module &M, unsigned OptLevel) {
 }
 
 PreservedAnalyses CJSpecificOpt::run(Module &M, ModuleAnalysisManager &) const {
-  if (processCangjieIR(M, OptLevel)) {
+  if (processCangjieIR(M, OptLevel, OptForSize)) {
     return PreservedAnalyses::none();
   }
   return PreservedAnalyses::all();
@@ -947,22 +1172,27 @@ class CangjieSpecificOptLegacyPass : public ModulePass {
 public:
   static char ID;
   unsigned OptLevel;
+  bool OptForSize;
 
-  explicit CangjieSpecificOptLegacyPass(unsigned OptLevel = 0)
-      : ModulePass(ID), OptLevel(OptLevel) {
+  explicit CangjieSpecificOptLegacyPass(unsigned OptLevel = 0,
+                                        bool OptForSize = false)
+      : ModulePass(ID), OptLevel(OptLevel), OptForSize(OptForSize) {
     initializeCangjieSpecificOptLegacyPassPass(
         *PassRegistry::getPassRegistry());
   }
   ~CangjieSpecificOptLegacyPass() = default;
 
-  bool runOnModule(Module &M) override { return processCangjieIR(M, OptLevel); }
+  bool runOnModule(Module &M) override {
+    return processCangjieIR(M, OptLevel, OptForSize);
+  }
 };
 } // namespace
 
 char CangjieSpecificOptLegacyPass::ID = 0;
 
-ModulePass *llvm::createCangjieSpecificOptLegacyPass(unsigned OptLevel) {
-  return new CangjieSpecificOptLegacyPass(OptLevel);
+ModulePass *llvm::createCangjieSpecificOptLegacyPass(unsigned OptLevel,
+                                                     bool OptForSize) {
+  return new CangjieSpecificOptLegacyPass(OptLevel, OptForSize);
 }
 
 INITIALIZE_PASS(CangjieSpecificOptLegacyPass, "cj-specific-opt",

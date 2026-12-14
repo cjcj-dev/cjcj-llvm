@@ -613,7 +613,7 @@ void PassManagerBuilder::populateModulePassManager(
 
   auto addCangjiePasses = [&]() {
     if (CJPipeline) {
-      MPM.add(createCangjieSpecificOptLegacyPass(OptLevel));
+      MPM.add(createCangjieSpecificOptLegacyPass(OptLevel, SizeLevel > 0));
       // Must precede CJRewriteStatepoint: the Remove call is a potential
       // safepoint, so the object pointer it takes has to be relocated.
       MPM.add(createCJInsertRemoveLocalFinalizerLegacyPass());

@@ -1209,7 +1209,7 @@ void PassBuilder::addCangjiePostOptPasses(ModulePassManager &MPM,
     return;
 
   MPM.addPass(ManagedABIGateVerifierPass());
-  MPM.addPass(CJSpecificOpt(SpeedupLevel));
+  MPM.addPass(CJSpecificOpt(SpeedupLevel, Level.isOptimizingForSize()));
   MPM.addPass(CJAnnotationOutline());
   // Removing a finalizer can safepoint; generate the call before rewriting
   // statepoints so its object argument can be relocated.
