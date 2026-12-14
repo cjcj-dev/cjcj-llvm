@@ -20,6 +20,7 @@ target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; CHECK-LABEL: define void @object_noninbounds(
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK-NOT: CJ_MCC_StoreBarrierOnHeapField
+; CHECK-NOT: __cj_store_barrier_medium_slow
 ; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK: store atomic i64 %cj.store.colored
@@ -40,7 +41,7 @@ entry:
 ; The slot [16, 24) ends past the 16-byte allocation: full barrier.
 ; CHECK-LABEL: define void @object_past_end(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 ; CHECK: store atomic i64 %cj.store.colored
 define void @object_past_end(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
@@ -58,7 +59,7 @@ entry:
 ; allocation-origin path, which this change does not alter.)
 ; CHECK-LABEL: define void @object_typeinfo_slot(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @object_typeinfo_slot(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64)* @CJ_MCC_NewObject, i32 2, i32 0, i8* %type, i64 24)
@@ -73,7 +74,7 @@ entry:
 ; and let the collector flip phases) invalidates the fresh-allocation fact.
 ; CHECK-LABEL: define void @object_safepoint(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @object_safepoint(i8* %type, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64)* @CJ_MCC_NewObject, i32 2, i32 0, i8* %type, i64 24)
@@ -89,7 +90,7 @@ entry:
 ; a constant non-inbounds offset alone prove nothing.
 ; CHECK-LABEL: define void @existing_object(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @existing_object(i8 addrspace(1)* nonnull %obj, i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %f = getelementptr i8, i8 addrspace(1)* %obj, i64 8
@@ -102,6 +103,7 @@ entry:
 ; CHECK-LABEL: define void @array_alias_inbounds(
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK-NOT: CJ_MCC_StoreBarrierOnHeapField
+; CHECK-NOT: __cj_store_barrier_medium_slow
 ; CHECK: store atomic i64 %cj.store.colored
 ; CHECK: ret void
 define void @array_alias_inbounds(i8 addrspace(1)* %value) gc "cangjie" {
@@ -119,6 +121,7 @@ entry:
 ; CHECK-LABEL: define void @array_alias_noninbounds(
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK-NOT: CJ_MCC_StoreBarrierOnHeapField
+; CHECK-NOT: __cj_store_barrier_medium_slow
 ; CHECK: store atomic i64 %cj.store.colored
 ; CHECK-NOT: cj.store.prev.low
 ; CHECK: store atomic i64 %cj.store.colored
@@ -139,7 +142,7 @@ entry:
 ; Element [32, 40) ends past the 2-element extent (16 + 2 * 8): full barrier.
 ; CHECK-LABEL: define void @array_alias_past_end(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @array_alias_past_end(i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64, i64)* @CJ_MCC_NewArray, i32 3, i32 0, i8* bitcast (%ati* @array_ti_alias to i8*), i64 2, i64 poison)
@@ -153,7 +156,7 @@ entry:
 ; The array length field (offset 8) is header, not an element slot.
 ; CHECK-LABEL: define void @array_alias_length_slot(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @array_alias_length_slot(i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64, i64)* @CJ_MCC_NewArray, i32 3, i32 0, i8* bitcast (%ati* @array_ti_alias to i8*), i64 2, i64 poison)
@@ -168,7 +171,7 @@ entry:
 ; its initializer bounds nothing (stripPointerCastsAndAliases would follow it).
 ; CHECK-LABEL: define void @array_weak_alias(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @array_weak_alias(i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64, i64)* @CJ_MCC_NewArray, i32 3, i32 0, i8* bitcast (%ati* @array_ti_weak to i8*), i64 2, i64 poison)
@@ -183,7 +186,7 @@ entry:
 ; runtime skips on_slowpath_allocation_exit, so no allocation dominator.
 ; CHECK-LABEL: define void @array_alias_too_large(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @array_alias_too_large(i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64, i64)* @CJ_MCC_NewArray, i32 3, i32 0, i8* bitcast (%ati* @array_ti_alias to i8*), i64 8191, i64 poison)
@@ -199,7 +202,7 @@ entry:
 ; CHECK-LABEL: define void @array_alias_safepoint_domain(
 ; CHECK-NOT: cj.store.inheap
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @array_alias_safepoint_domain(i8 addrspace(1)* %value) gc "cangjie" {
 entry:
   %token = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, i8 addrspace(1)* (i8*, i64, i64)* @CJ_MCC_NewArray, i32 3, i32 0, i8* bitcast (%ati* @array_ti_alias to i8*), i64 2, i64 poison)

@@ -18,7 +18,7 @@ entry:
 ; CHECK-LABEL: define i8 addrspace(1)* @probe(
 ; CHECK: store volatile i64 %word, i64* %alias
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 ; CHECK: store atomic i64 %cj.store.colored{{[0-9]*}}
 ; CHECK: ret i8 addrspace(1)* %value
   %point = call token (...) @llvm.cj.gc.statepoint(i64 1, i32 0, void ()* @safepoint, i32 0, i32 0)

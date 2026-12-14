@@ -114,8 +114,10 @@ public:
 
 private:
   // Helpers recreate calls with the ordinary C ABI and drop call-site
-  // attributes. Allow only parameter and return attributes safe to drop.
-  static bool hasOrdinaryCallABI(const CallInst *CI) {
+  // attributes. Allow only parameter and return attributes safe to drop
+  // (plus "cj-agg-type" on parameters when the caller forwards it).
+  static bool hasOrdinaryCallABI(const CallInst *CI,
+                                 bool AllowAggType = false) {
     const auto *Callee = dyn_cast<Function>(CI->getCalledOperand());
     if (!Callee || CI->getCallingConv() != CallingConv::C ||
         Callee->getCallingConv() != CallingConv::C ||
@@ -152,16 +154,44 @@ private:
         return false;
       }
     };
-    auto HasOnlyDroppableAttrs = [CI, &IsDroppableAttr](AttributeList Attrs) {
+    // "cj-agg-type" is an opaque-pointer layout hint (not an ABI modifier);
+    // only constructor and factory helpers forward it onto helper params and
+    // the indirect call.
+    auto IsAllowedParamAttr = [&IsDroppableAttr, AllowAggType](Attribute Attr) {
+      if (Attr.isStringAttribute())
+        return AllowAggType && Attr.getKindAsString() == "cj-agg-type";
+      return IsDroppableAttr(Attr);
+    };
+    auto HasOnlyDroppableAttrs = [CI, &IsDroppableAttr,
+                                  &IsAllowedParamAttr](AttributeList Attrs) {
       if (!llvm::all_of(Attrs.getRetAttrs(), IsDroppableAttr))
         return false;
       for (unsigned I = 0, E = CI->arg_size(); I < E; ++I)
-        if (!llvm::all_of(Attrs.getParamAttrs(I), IsDroppableAttr))
+        if (!llvm::all_of(Attrs.getParamAttrs(I), IsAllowedParamAttr))
           return false;
       return true;
     };
     return HasOnlyDroppableAttrs(CI->getAttributes()) &&
            HasOnlyDroppableAttrs(Callee->getAttributes());
+  }
+
+  // Extract a consistent "cj-agg-type" attribute for parameter I from the call
+  // site and callee. Returns false only if both carry conflicting values.
+  static bool collectParamAggType(const CallInst *CI, unsigned ParamIdx,
+                                  std::string &Out) {
+    Out.clear();
+    Attribute CallAttr = CI->getParamAttr(ParamIdx, "cj-agg-type");
+    Attribute CalleeAttr;
+    if (const auto *Callee = dyn_cast<Function>(CI->getCalledOperand()))
+      CalleeAttr = Callee->getAttributes().getParamAttr(ParamIdx, "cj-agg-type");
+    if (CallAttr.isValid() && CalleeAttr.isValid() &&
+        CallAttr.getValueAsString() != CalleeAttr.getValueAsString())
+      return false;
+    if (CallAttr.isValid())
+      Out = CallAttr.getValueAsString().str();
+    else if (CalleeAttr.isValid())
+      Out = CalleeAttr.getValueAsString().str();
+    return true;
   }
 
   // Keep the canonical typed constructor shapes. When the IR uses opaque
@@ -291,12 +321,13 @@ private:
     Function *Helper;
     FunctionType *IndirectCallTy;
     Constant *Personality;
+    SmallVector<std::string, 4> ParamAggTypes;
   };
 
-  std::pair<Function *, bool> getOrCreateHelper(StringRef Name,
-                                               FunctionType *HelperTy,
-                                               FunctionType *IndirectCallTy,
-                                               Function &Caller) {
+  std::pair<Function *, bool>
+  getOrCreateHelper(StringRef Name, FunctionType *HelperTy,
+                    FunctionType *IndirectCallTy, Function &Caller,
+                    ArrayRef<std::string> ParamAggTypes = {}) {
     Constant *Personality = Caller.hasPersonalityFn()
                                 ? Caller.getPersonalityFn()
                                 : M.getFunction("__cj_personality_v0$");
@@ -304,7 +335,8 @@ private:
     for (const HelperEntry &Entry : Entries)
       if (Entry.Helper->getFunctionType() == HelperTy &&
           Entry.IndirectCallTy == IndirectCallTy &&
-          Entry.Personality == Personality)
+          Entry.Personality == Personality &&
+          ArrayRef<std::string>(Entry.ParamAggTypes) == ParamAggTypes)
         return {Entry.Helper, false};
 
     // The indirect signature is part of the key even if opaque pointers or
@@ -323,7 +355,13 @@ private:
       Func.setUWTableKind(UWTableKind::Default);
     if (Personality)
       Func.setPersonalityFn(Personality);
-    Entries.push_back({&Func, IndirectCallTy, Personality});
+    for (unsigned I = 0, E = ParamAggTypes.size(); I < E; ++I)
+      if (!ParamAggTypes[I].empty())
+        Func.addParamAttr(I, Attribute::get(C, "cj-agg-type", ParamAggTypes[I]));
+    SmallVector<std::string, 4> StoredAggTypes(ParamAggTypes.begin(),
+                                               ParamAggTypes.end());
+    Entries.push_back(
+        {&Func, IndirectCallTy, Personality, std::move(StoredAggTypes)});
     return {&Func, true};
   }
 
@@ -351,7 +389,8 @@ private:
   void buildExceptionTailHelperBody(Function &Func,
                                     ExceptionTailHelperKind Kind,
                                     PointerType *TypeInfoTy, Type *MsgTy,
-                                    Type *CtorRetTy, bool AllocationNoAlias) {
+                                    Type *CtorRetTy, bool AllocationNoAlias,
+                                    StringRef MsgAggType) {
     auto *RefTy = Type::getInt8PtrTy(C, 1);
     Function *NewObjFunc = getOrInsertNewObjectFunc();
     Function *ThrowFunc = getOrInsertThrowExceptionFunc();
@@ -390,6 +429,9 @@ private:
       auto *CtorTy = FunctionType::get(CtorRetTy,
                                       {RefTy, MsgTy, TypeInfoTy}, false);
       Initialized = IRB.CreateCall(CtorTy, Ctor, {Obj, Msg, TypeInfo});
+      if (!MsgAggType.empty())
+        Initialized->addParamAttr(1,
+                                  Attribute::get(C, "cj-agg-type", MsgAggType));
     }
     // Registration may relocate the receiver. The managed constructor's
     // returned reference, not its input allocation, is the throw operand.
@@ -401,6 +443,7 @@ private:
   Function *getOrInsertExceptionTailFunc(ExceptionTailHelperKind Kind,
                                          PointerType *TypeInfoTy, Type *MsgTy,
                                          Type *CtorRetTy, bool AllocationNoAlias,
+                                         StringRef MsgAggType,
                                          Function &Caller) {
     auto *RefTy = Type::getInt8PtrTy(C, 1);
     SmallVector<Type *, 3> CtorArgTys{RefTy};
@@ -415,8 +458,11 @@ private:
     SmallVector<Type *, 5> HelperArgTys{Type::getInt8PtrTy(C),
                                        Type::getInt32Ty(C),
                                        PointerType::getUnqual(CtorTy), TypeInfoTy};
-    if (Kind == ExceptionTailHelperKind::CtorString)
+    SmallVector<std::string, 5> HelperAggTypes(4);
+    if (Kind == ExceptionTailHelperKind::CtorString) {
       HelperArgTys.push_back(MsgTy);
+      HelperAggTypes.push_back(MsgAggType.str());
+    }
     auto *FT = FunctionType::get(Type::getVoidTy(C), HelperArgTys, false);
 
     // Void and ref-returning constructors have different indirect-call ABIs.
@@ -426,16 +472,17 @@ private:
       Name += "_ref";
     if (AllocationNoAlias)
       Name += "_alloc_noalias";
-    auto Entry = getOrCreateHelper(Name, FT, CtorTy, Caller);
+    auto Entry = getOrCreateHelper(Name, FT, CtorTy, Caller, HelperAggTypes);
     if (Entry.second)
       buildExceptionTailHelperBody(*Entry.first, Kind, TypeInfoTy, MsgTy, CtorRetTy,
-                                   AllocationNoAlias);
+                                   AllocationNoAlias, MsgAggType);
     return Entry.first;
   }
 
   /// Body of the factory helper: everything the factory needs to run, then the
   /// throw of whatever object it handed back.
-  void buildFactoryTailHelperBody(Function &Func, FunctionType *FactoryTy) {
+  void buildFactoryTailHelperBody(Function &Func, FunctionType *FactoryTy,
+                                  ArrayRef<std::string> ParamAggTypes) {
     auto *RefTy = Type::getInt8PtrTy(C, 1);
     Function *ThrowFunc = getOrInsertThrowExceptionFunc();
     BasicBlock *Entry = BasicBlock::Create(C, "entry", &Func);
@@ -451,7 +498,12 @@ private:
     Argument *Factory = &*ArgIt;
     Factory->setName("factory");
 
-    Value *Obj = IRB.CreateCall(FactoryTy, Factory, Args, "obj");
+    CallInst *ObjCall = IRB.CreateCall(FactoryTy, Factory, Args, "obj");
+    for (unsigned I = 0, E = FactoryTy->getNumParams(); I < E; ++I)
+      if (I < ParamAggTypes.size() && !ParamAggTypes[I].empty())
+        ObjCall->addParamAttr(
+            I, Attribute::get(C, "cj-agg-type", ParamAggTypes[I]));
+    Value *Obj = ObjCall;
     if (Obj->getType() != RefTy)
       Obj = IRB.CreateBitCast(Obj, RefTy);
     IRB.CreateCall(ThrowFunc, {Obj});
@@ -459,6 +511,7 @@ private:
   }
 
   Function *getOrInsertFactoryTailFunc(FunctionType *FactoryTy,
+                                       ArrayRef<std::string> FactoryAggTypes,
                                        Function &Caller) {
     SmallVector<Type *, 4> HelperArgTys(FactoryTy->param_begin(),
                                         FactoryTy->param_end());
@@ -466,13 +519,16 @@ private:
       if (Ty->isPointerTy() && Ty->getPointerAddressSpace() == 1)
         Ty = Type::getInt8PtrTy(C, 1);
     HelperArgTys.push_back(PointerType::getUnqual(FactoryTy));
+    SmallVector<std::string, 5> HelperAggTypes(FactoryAggTypes.begin(),
+                                               FactoryAggTypes.end());
+    HelperAggTypes.emplace_back(); // factory pointer itself
     auto *FT = FunctionType::get(Type::getVoidTy(C), HelperArgTys, false);
 
     StringRef Name =
         getExceptionTailHelperName(ExceptionTailHelperKind::Factory);
-    auto Entry = getOrCreateHelper(Name, FT, FactoryTy, Caller);
+    auto Entry = getOrCreateHelper(Name, FT, FactoryTy, Caller, HelperAggTypes);
     if (Entry.second)
-      buildFactoryTailHelperBody(*Entry.first, FactoryTy);
+      buildFactoryTailHelperBody(*Entry.first, FactoryTy, HelperAggTypes);
     return Entry.first;
   }
 
@@ -483,11 +539,14 @@ private:
   /// so the helper is shared by every site with the same constructor type.
   Function *getOrInsertCtorArgsTailFunc(FunctionType *CtorTy,
                                         bool AllocationNoAlias,
+                                        ArrayRef<std::string> TrailingAggTypes,
                                         Function &Caller) {
     SmallVector<Type *, 6> HelperArgTys{Type::getInt8PtrTy(C),
                                        Type::getInt32Ty(C),
                                        PointerType::getUnqual(CtorTy)};
     HelperArgTys.append(std::next(CtorTy->param_begin()), CtorTy->param_end());
+    SmallVector<std::string, 6> HelperAggTypes(3);
+    HelperAggTypes.append(TrailingAggTypes.begin(), TrailingAggTypes.end());
     auto *FT = FunctionType::get(Type::getVoidTy(C), HelperArgTys, false);
 
     std::string Name = (Twine(ExceptionCtorArgsMangleStr) +
@@ -497,7 +556,7 @@ private:
       Name += "_ref";
     if (AllocationNoAlias)
       Name += "_alloc_noalias";
-    auto Entry = getOrCreateHelper(Name, FT, CtorTy, Caller);
+    auto Entry = getOrCreateHelper(Name, FT, CtorTy, Caller, HelperAggTypes);
     if (!Entry.second)
       return Entry.first;
 
@@ -521,6 +580,10 @@ private:
     for (; ArgIt != Func.arg_end(); ++ArgIt)
       CtorArgs.push_back(&*ArgIt);
     CallInst *Initialized = IRB.CreateCall(CtorTy, Ctor, CtorArgs);
+    for (unsigned I = 0, E = TrailingAggTypes.size(); I < E; ++I)
+      if (!TrailingAggTypes[I].empty())
+        Initialized->addParamAttr(
+            I + 1, Attribute::get(C, "cj-agg-type", TrailingAggTypes[I]));
     // As in the canonical helpers: a ref-returning constructor hands back the
     // (possibly relocated) receiver, which is what must be thrown.
     Value *Thrown =
@@ -537,7 +600,8 @@ private:
   bool tryExtractFactoryTail(CallInst *ThrowCI, CallInst *FactoryCall) {
     // The object must feed the throw and nothing else, otherwise erasing the
     // call would drop the value another instruction still needs.
-    if (FactoryCall->getNumUses() != 1 || !hasOrdinaryCallABI(FactoryCall))
+    if (FactoryCall->getNumUses() != 1 ||
+        !hasOrdinaryCallABI(FactoryCall, /*AllowAggType=*/true))
       return false;
     // The helper moves the factory call next to the throw, so the tail has to
     // be one self contained cold block.
@@ -547,20 +611,30 @@ private:
     if (ThrowCI->getArgOperand(0) != FactoryCall)
       return false;
     SmallVector<Value *, 4> HelperArgs;
-    for (Value *Arg : FactoryCall->args()) {
-      Value *Transferable = getTransferableArgument(Arg);
+    SmallVector<std::string, 4> FactoryAggTypes;
+    for (unsigned I = 0, E = FactoryCall->arg_size(); I < E; ++I) {
+      Value *Transferable =
+          getTransferableArgument(FactoryCall->getArgOperand(I));
       if (!Transferable)
         return false;
+      std::string AggType;
+      if (!collectParamAggType(FactoryCall, I, AggType))
+        return false;
       HelperArgs.push_back(Transferable);
+      FactoryAggTypes.push_back(std::move(AggType));
     }
     HelperArgs.push_back(FactoryCall->getCalledOperand());
 
-    Function *Helper =
-        getOrInsertFactoryTailFunc(FactoryCall->getFunctionType(),
-                                   *ThrowCI->getFunction());
+    Function *Helper = getOrInsertFactoryTailFunc(
+        FactoryCall->getFunctionType(), FactoryAggTypes,
+        *ThrowCI->getFunction());
 
     IRBuilder<> IRB(ThrowCI);
     auto *HelperCall = IRB.CreateCall(Helper, HelperArgs);
+    for (unsigned I = 0, E = FactoryAggTypes.size(); I < E; ++I)
+      if (!FactoryAggTypes[I].empty())
+        HelperCall->addParamAttr(
+            I, Attribute::get(C, "cj-agg-type", FactoryAggTypes[I]));
     HelperCall->setDebugLoc(ThrowCI->getDebugLoc());
     HelperCall->setDoesNotReturn();
 
@@ -606,7 +680,7 @@ private:
     // Both forms must remain adjacent and entirely owned by this tail.
     auto *CtorCall = dyn_cast_or_null<CallInst>(
         ThrowCI->getPrevNonDebugInstruction());
-    if (!CtorCall || !hasOrdinaryCallABI(CtorCall) ||
+    if (!CtorCall || !hasOrdinaryCallABI(CtorCall, /*AllowAggType=*/true) ||
         CtorCall->arg_empty())
       return false;
     bool ReturnsRef = CtorCall->getType() == RefTy;
@@ -655,7 +729,9 @@ private:
     if (Arity == 2 || Arity == 3) {
       TypeInfo = CtorCall->getArgOperand(Arity - 1);
       Msg = Arity == 3 ? CtorCall->getArgOperand(1) : nullptr;
-      if (!isConstructorPointer(TypeInfo, "TypeInfo") ||
+      std::string LastAggType;
+      if (!collectParamAggType(CtorCall, Arity - 1, LastAggType) ||
+          !LastAggType.empty() || !isConstructorPointer(TypeInfo, "TypeInfo") ||
           (Msg && !isConstructorPointer(Msg, "record.std.core:String")))
         TypeInfo = Msg = nullptr;
     }
@@ -679,21 +755,52 @@ private:
         }))
       return false;
 
-    if (TypeInfo)
+    if (TypeInfo) {
+      std::string MsgAggType;
+      if (Msg && !collectParamAggType(CtorCall, 1, MsgAggType))
+        return false;
+      // Refuse if an unexpected "cj-agg-type" sits on receiver or TypeInfo.
+      std::string UnusedAgg;
+      if (!collectParamAggType(CtorCall, 0, UnusedAgg) || !UnusedAgg.empty() ||
+          !collectParamAggType(CtorCall, Arity - 1, UnusedAgg) ||
+          !UnusedAgg.empty())
+        return false;
       Helper = getOrInsertExceptionTailFunc(
           Msg ? ExceptionTailHelperKind::CtorString
               : ExceptionTailHelperKind::Ctor0,
           cast<PointerType>(TypeInfo->getType()),
           Msg ? Msg->getType() : nullptr, CtorCall->getType(),
-          AllocationNoAlias, *ThrowCI->getFunction());
-    else
+          AllocationNoAlias, MsgAggType, *ThrowCI->getFunction());
+      IRBuilder<> IRB(ThrowCI);
+      auto *HelperCall = IRB.CreateCall(Helper, HelperArgs);
+      if (Msg && !MsgAggType.empty())
+        HelperCall->addParamAttr(
+            4, Attribute::get(C, "cj-agg-type", MsgAggType));
+      HelperCall->setDebugLoc(ThrowCI->getDebugLoc());
+      HelperCall->setDoesNotReturn();
+    } else {
+      std::string RecvAgg;
+      if (!collectParamAggType(CtorCall, 0, RecvAgg) || !RecvAgg.empty())
+        return false;
+      SmallVector<std::string, 3> TrailingAggTypes;
+      for (unsigned I = 1; I < Arity; ++I) {
+        std::string AggType;
+        if (!collectParamAggType(CtorCall, I, AggType))
+          return false;
+        TrailingAggTypes.push_back(std::move(AggType));
+      }
       Helper = getOrInsertCtorArgsTailFunc(CtorCall->getFunctionType(),
-                                           AllocationNoAlias,
+                                           AllocationNoAlias, TrailingAggTypes,
                                            *ThrowCI->getFunction());
-    IRBuilder<> IRB(ThrowCI);
-    auto *HelperCall = IRB.CreateCall(Helper, HelperArgs);
-    HelperCall->setDebugLoc(ThrowCI->getDebugLoc());
-    HelperCall->setDoesNotReturn();
+      IRBuilder<> IRB(ThrowCI);
+      auto *HelperCall = IRB.CreateCall(Helper, HelperArgs);
+      for (unsigned I = 0, E = TrailingAggTypes.size(); I < E; ++I)
+        if (!TrailingAggTypes[I].empty())
+          HelperCall->addParamAttr(
+              I + 3, Attribute::get(C, "cj-agg-type", TrailingAggTypes[I]));
+      HelperCall->setDebugLoc(ThrowCI->getDebugLoc());
+      HelperCall->setDoesNotReturn();
+    }
 
     Instruction *ThrownArgInst =
         dyn_cast<Instruction>(ThrowCI->getArgOperand(0));

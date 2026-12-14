@@ -13,7 +13,7 @@ entry:
   %slot = bitcast i8 addrspace(1)* %field to i8 addrspace(1)* addrspace(1)*
 ; CHECK-LABEL: define i8 addrspace(1)* @probe(
 ; CHECK: cj.store.prev.low
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 ; CHECK: store atomic i64 %cj.store.colored
 ; CHECK: ret i8 addrspace(1)* %value
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %heap, i8 addrspace(1)* addrspace(1)* %slot, i32 1)

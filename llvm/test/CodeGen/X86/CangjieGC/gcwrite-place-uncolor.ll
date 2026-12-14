@@ -11,7 +11,7 @@ define void @write_ref_place(i8 addrspace(1)* %val, i8 addrspace(1)* %base,
 ; CHECK: load i16
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
 ; CHECK: storeSlow:
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 ; CHECK: storeFinish:
 ; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 entry:

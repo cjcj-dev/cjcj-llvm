@@ -11,7 +11,7 @@ define void @p01_write(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
 ; CHECK: %cj.store.bad = and i32
 ; CHECK: storeSlow:
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 ; CHECK: storeFinish:
 ; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: [[VALUE:%.*]] = ptrtoint i8 addrspace(1)* %value to i64

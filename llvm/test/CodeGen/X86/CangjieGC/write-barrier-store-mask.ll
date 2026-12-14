@@ -7,9 +7,9 @@
 ; CHECK: load i16
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
 ; CHECK: %cj.store.bad = and i32
-; CHECK: br i1 {{.*}}, label %storeFinish, label %storeMedium
+; CHECK: br i1 {{.*}}, label %storeFinish, label %storeSlow
 ; CHECK: storeSlow:
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 ; CHECK: storeFinish:
 ; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: [[BITS:%.*]] = ptrtoint i8 addrspace(1)* %val to i64
@@ -101,7 +101,7 @@ entry:
 ; CHECK-LABEL: define void @write_loaded_ref(
 ; CHECK: gcNoMarked:
 ; CHECK: storeSlow:
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: call void @__cj_store_barrier_medium_slow
 define void @write_loaded_ref(i8 addrspace(1)* %srcobj,
                               i8 addrspace(1)* addrspace(1)* %srcfield,
                               i8 addrspace(1)* %dstobj,

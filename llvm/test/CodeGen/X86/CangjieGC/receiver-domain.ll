@@ -55,7 +55,7 @@ define ptr addrspace(1) @past_end(ptr addrspace(1) dereferenceable(24) %obj) gc 
 ; CHECK: @CJ_MCC_LoadBarrierOnOopFieldPreloaded
 ; CHECK: br i1 %cj.inheap.known, label %storeFast
 ; CHECK: cj.storebadmask = load
-; CHECK: @CJ_MCC_StoreBarrierOnHeapField
+; CHECK: @__cj_store_barrier_medium_slow
 ; CHECK: cj.storegoodmask = load
 ; CHECK: @llvm.cj.gc.statepoint
 ; CHECK: @llvm.cj.gc.relocate

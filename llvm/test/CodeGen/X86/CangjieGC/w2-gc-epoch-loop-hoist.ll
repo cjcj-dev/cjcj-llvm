@@ -166,16 +166,16 @@ exit:
 ; IR: [[SG_SA:%cj\.storegoodmask\.slow[0-9]*]] = load i64
 ; IR: [[SB_SA:%cj\.storebadmask\.slow[0-9]*]] = load i32
 ; IR: storeSlow:
-; IR: call void @CJ_MCC_StoreBarrierOnHeapField(
+; IR: call void @__cj_store_barrier_medium_slow(
 ; IR: [[GC_SS:%cj\.gcdata[0-9]*]] = call i8* asm
 ; IR: [[LB_SS:%cj\.loadbadmask\.slow[0-9]*]] = load i64
 ; IR: [[SG_SS:%cj\.storegoodmask\.slow[0-9]*]] = load i64
 ; IR: [[SB_SS:%cj\.storebadmask\.slow[0-9]*]] = load i32
 ; IR: storeFinish:
-; IR-DAG: [[SB_SF:%cj\.storebadmask\.epoch[0-9]*]] = phi i32 [ [[SB_SS]], %storeSlow ], [ [[SB_LF]], %storeAppend ], [ [[SB_LF]], %storeFast ]
-; IR-DAG: [[SG_SF:%cj\.storegoodmask\.epoch[0-9]*]] = phi i64 [ [[SG_SS]], %storeSlow ], [ [[SG_LF]], %storeAppend ], [ [[SG_LF]], %storeFast ]
-; IR-DAG: [[LB_SF:%cj\.loadbadmask\.epoch[0-9]*]] = phi i64 [ [[LB_SS]], %storeSlow ], [ [[LB_LF]], %storeAppend ], [ [[LB_LF]], %storeFast ]
-; IR-DAG: [[GC_SF:%cj\.gcdata\.epoch[0-9]*]] = phi i8* [ [[GC_SS]], %storeSlow ], [ [[GC_LF]], %storeAppend ], [ [[GC_LF]], %storeFast ]
+; IR-DAG: [[SB_SF:%cj\.storebadmask\.epoch[0-9]*]] = phi i32 [ [[SB_SS]], %storeSlow ], [ [[SB_LF]], %storeFast ]
+; IR-DAG: [[SG_SF:%cj\.storegoodmask\.epoch[0-9]*]] = phi i64 [ [[SG_SS]], %storeSlow ], [ [[SG_LF]], %storeFast ]
+; IR-DAG: [[LB_SF:%cj\.loadbadmask\.epoch[0-9]*]] = phi i64 [ [[LB_SS]], %storeSlow ], [ [[LB_LF]], %storeFast ]
+; IR-DAG: [[GC_SF:%cj\.gcdata\.epoch[0-9]*]] = phi i8* [ [[GC_SS]], %storeSlow ], [ [[GC_LF]], %storeFast ]
 ; IR: storeDone:
 ; IR-DAG: [[SB_DONE]] = phi i32 [ [[SB_SF]], %storeFinish ], [ [[SB_SA]], %storeAccessor ]
 ; IR-DAG: [[SG_DONE]] = phi i64 [ [[SG_SF]], %storeFinish ], [ [[SG_SA]], %storeAccessor ]

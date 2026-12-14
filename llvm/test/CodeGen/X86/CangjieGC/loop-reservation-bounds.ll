@@ -37,7 +37,7 @@ target triple = "x86_64-unknown-linux-gnu"
 ; STORE: icmp ult i64 {{.*}}, [[SIZE]]
 ; STORE: @__cj_heap_range_scan_slow
 ; STORE: cj.storebadmask = load
-; STORE: @CJ_MCC_StoreBarrierOnHeapField
+; STORE: @__cj_store_barrier_medium_slow
 ; STORE: cj.storegoodmask{{[0-9]*}} = load
 define ptr addrspace(1) @fields(ptr addrspace(1) %a, ptr addrspace(1) %b, i1 %repeat) gc "cangjie" {
 entry:

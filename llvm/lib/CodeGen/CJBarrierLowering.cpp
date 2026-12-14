@@ -62,6 +62,18 @@ static cl::opt<bool> CJFixedLoadShift(
 static cl::opt<bool> CJBarrierDomainReuse(
     "cj-barrier-domain-reuse", cl::init(true), cl::Hidden,
     cl::desc("Reuse a dominating slot-domain decision for the same object"));
+static cl::opt<bool> CJOutlineStoreBarrierMedium(
+    "cj-outline-store-barrier-medium", cl::init(true), cl::Hidden,
+    cl::desc("Outline ZGC write-barrier buffer append + slow call into one module helper"));
+static cl::opt<bool> CJSkipFastPathInMinSize(
+    "cj-skip-fast-path-in-minsize", cl::init(true), cl::Hidden,
+    cl::desc("Use compact runtime accessors instead of inline barrier fast paths in minsize functions"));
+static cl::opt<bool> CJSkipFastPathInColdBlocks(
+    "cj-skip-fast-path-in-cold-blocks", cl::init(true), cl::Hidden,
+    cl::desc("Use compact runtime accessors instead of inline barrier fast paths in unreachable-terminated cold blocks"));
+static cl::opt<unsigned> CJNonLoopBarrierThreshold(
+    "cj-nonloop-barrier-threshold", cl::init(0), cl::Hidden,
+    cl::desc("Use compact runtime accessors for non-loop ref barriers when a function has at least N non-elided non-loop barriers (0 disables)"));
 
 namespace llvm {
 extern cl::opt<bool> CangjieJIT;
@@ -1874,10 +1886,10 @@ static void versionReferenceScan(Loop &L, Value *Hit) {
 // unproven leader lends its run-time decision. The leader dominates in the
 // CFG that precedes barrier lowering, which only splits blocks around each
 // access and rejoins, so the leader's join still dominates the follower.
-static void analyzeSlotDomainLeaders(Function &F,
-                                     const SetVector<CallInst *> &Barriers,
-                                     SmallPtrSetImpl<CallInst *> &HeapSlots,
-                                     SlotDomainCache &Domains) {
+static void analyzeSlotDomainLeaders(
+    Function &F, const SetVector<CallInst *> &Barriers,
+    const SmallPtrSetImpl<const CallInst *> &CompactBarriers,
+    SmallPtrSetImpl<CallInst *> &HeapSlots, SlotDomainCache &Domains) {
   DenseMap<Value *, SmallVector<CallInst *, 4>> Seen;
   DenseMap<Value *, GetElementPtrInst *> Payloads;
   Optional<DominatorTree> DT;
@@ -1892,7 +1904,7 @@ static void analyzeSlotDomainLeaders(Function &F,
   SmallVector<std::pair<Loop *, CallInst *>, 4> Scans;
   const DataLayout &DL = F.getParent()->getDataLayout();
   for (CallInst *CI : Barriers) {
-    if (!CI->getParent())
+    if (!CI->getParent() || CompactBarriers.contains(CI))
       continue;
     const unsigned ID = CI->getIntrinsicID();
     const bool Read = ID == Intrinsic::cj_gcread_ref ||
@@ -2110,6 +2122,7 @@ public:
   ~ReadBarrier() = default;
 
   SlotDomainCache *Domains = nullptr;
+  Function **StoreBarrierMediumSlowHelper = nullptr;
 
   bool readFastPath(CallInst *ReadBarrier, Value *RefFieldPtr, bool HeapSlot,
                     uint64_t Order = 0) {
@@ -2355,6 +2368,7 @@ public:
       : M(F.getParent()), C(F.getContext()), Tracker(Tracker) {}
 
   SlotDomainCache *Domains = nullptr;
+  Function **StoreBarrierMediumSlowHelper = nullptr;
 
   bool storeFastPath(CallInst *CI, bool HeapSlot) {
     IRBuilder<> B(CI);
@@ -2388,20 +2402,23 @@ public:
     // Resolve a dominating decision while this block still has a terminator.
     Value *KnownInHeap =
         !HeapSlot && Domains ? Domains->lookup(CI) : nullptr;
+    unsigned Strength = storeStrength(CI);
     Function *F = CI->getFunction();
     BasicBlock *Entry = CI->getParent();
     BasicBlock *Done = Entry->splitBasicBlock(CI, "storeDone");
     BasicBlock *Native = HeapSlot ? nullptr :
         BasicBlock::Create(C, "storeAccessor", F, Done);
     BasicBlock *Fast = BasicBlock::Create(C, "storeFast", F, Done);
-    BasicBlock *Medium = BasicBlock::Create(C, "storeMedium", F, Done);
+    const bool OutlinedMedium =
+        CJOutlineStoreBarrierMedium && Strength != GCWriteRef::NoKeepAlive;
+    BasicBlock *Medium =
+        OutlinedMedium ? nullptr : BasicBlock::Create(C, "storeMedium", F, Done);
     BasicBlock *Slow = BasicBlock::Create(C, "storeSlow", F, Done);
     BasicBlock *Store = BasicBlock::Create(C, "storeFinish", F, Done);
     Entry->getTerminator()->eraseFromParent();
     B.SetInsertPoint(Entry);
     // Cangjie value types may name stack/plain storage. Classify the slot
     // before entering the heap barrier, as the runtime accessor does.
-    unsigned Strength = storeStrength(CI);
     if (HeapSlot) {
       B.CreateBr(Fast);
     } else if (KnownInHeap) {
@@ -2430,17 +2447,29 @@ public:
     Value *Data = loadThreadGCData(B, M, Place);
     Value *WordPtr = B.CreateBitCast(Place,
         PointerType::get(I64, Place->getType()->getPointerAddressSpace()));
-    Instruction *StoreBadMask = storeBarrierFast(B, Place, Medium, Store, Data);
+    Instruction *StoreBadMask =
+        storeBarrierFast(B, Place, OutlinedMedium ? Slow : Medium, Store, Data);
 
-    B.SetInsertPoint(Medium);
-    storeBarrierMedium(B, Strength, Data, WordPtr, Slow, Store);
+    if (OutlinedMedium) {
+      B.SetInsertPoint(Slow);
+      Value *PlaceI = B.CreatePtrToInt(Place, I64, "cj.store.place.i");
+      CallInst *HelperCall = B.CreateCall(
+          getStoreBarrierMediumSlow(M, *F, Place->getType(),
+                                    StoreBarrierMediumSlowHelper),
+          {PlaceI, Data});
+      HelperCall->addFnAttr(Attribute::Cold);
+      HelperCall->setDoesNotThrow();
+    } else {
+      B.SetInsertPoint(Medium);
+      storeBarrierMedium(B, Strength, Data, WordPtr, Slow, Store);
 
-    B.SetInsertPoint(Slow);
-    StringRef Name = Strength == GCWriteRef::NoKeepAlive
-        ? "CJ_MCC_StoreBarrierOnHeapFieldNoKeepAlive"
-        : "CJ_MCC_StoreBarrierOnHeapField";
-    FunctionType *SlowTy = FunctionType::get(B.getVoidTy(), {Place->getType()}, false);
-    B.CreateCall(M->getOrInsertFunction(Name, SlowTy), {Place});
+      B.SetInsertPoint(Slow);
+      StringRef Name = Strength == GCWriteRef::NoKeepAlive
+          ? "CJ_MCC_StoreBarrierOnHeapFieldNoKeepAlive"
+          : "CJ_MCC_StoreBarrierOnHeapField";
+      FunctionType *SlowTy = FunctionType::get(B.getVoidTy(), {Place->getType()}, false);
+      B.CreateCall(M->getOrInsertFunction(Name, SlowTy), {Place});
+    }
     // Only this edge has called out. Never feed the pre-call carrier into the
     // coloring operation after a potential change of mutator.
     Value *Reloaded = loadThreadGCData(B, M, Place);
@@ -2520,6 +2549,119 @@ private:
     }
     Value *Colored = B.CreateOr(B.CreateShl(NewBits, Shift), Good, "cj.store.colored");
     return Colored;
+  }
+
+  // Shared cold helper for ZGC store-barrier medium (buffer append) + slow
+  // (CJ_MCC_StoreBarrierOnHeapField) paths (ZGC zBarrierSetAssembler_x86.cpp:544-578).
+  // Deliberately omits "gc-leaf-function" so BarrierEpochTracker treats calls to
+  // this helper as an epoch boundary identical to CJ_MCC_StoreBarrierOnHeapField.
+  static Function *getStoreBarrierMediumSlow(Module *M, const Function &Caller,
+                                             Type *DefaultPlaceTy,
+                                             Function **CachedHelper) {
+    constexpr StringRef HelperName = "__cj_store_barrier_medium_slow";
+    LLVMContext &C = M->getContext();
+    Type *I64 = Type::getInt64Ty(C);
+    Type *I8Ptr = Type::getInt8PtrTy(C);
+    auto *FTy = FunctionType::get(Type::getVoidTy(C), {I64, I8Ptr}, false);
+    if (CachedHelper && *CachedHelper && (*CachedHelper)->getParent() == M &&
+        (*CachedHelper)->getFunctionType() == FTy)
+      return *CachedHelper;
+    Function *F = Function::Create(FTy, GlobalValue::InternalLinkage,
+                                   HelperName, M);
+    if (CachedHelper)
+      *CachedHelper = F;
+    // Keep the Cangjie managed frame contract (FP + start-PC slot + FuncDesc)
+    // so signal-based stack walking classifies this in-image PC safely.
+    // Mark "cj_fast_call" to suppress return-poll safepoints (the barrier
+    // callsite is lowered post-statepoint so the caller holds live refs without
+    // a stackmap) while deliberately omitting "gc-leaf-function" so
+    // BarrierEpochTracker still treats calls to this helper as epoch boundaries.
+    // Force frame-pointer=all so AArch64/x86_64 always emit FP + start-PC even
+    // when the first caller does not carry an explicit frame-pointer attribute.
+    F->setGC("cangjie");
+    F->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    F->addFnAttr(Attribute::NoInline);
+    F->addFnAttr(Attribute::Cold);
+    F->addFnAttr(Attribute::NoUnwind);
+    F->addFnAttr(Attribute::OptimizeForSize);
+    F->addFnAttr(Attribute::MinSize);
+    F->addFnAttr("cj_fast_call");
+    F->addFnAttr("frame-pointer", "all");
+    for (StringRef Key : {"target-cpu", "target-features"})
+      if (Caller.hasFnAttribute(Key))
+        F->addFnAttr(Caller.getFnAttribute(Key));
+    const Triple TT(M->getTargetTriple());
+    if (Caller.hasFnAttribute(Attribute::UWTable))
+      F->addFnAttr(Caller.getFnAttribute(Attribute::UWTable));
+    else if (TT.isOSWindows())
+      F->setUWTableKind(UWTableKind::Default);
+
+    Argument *Place = F->getArg(0);
+    Place->setName("place");
+    Argument *Data = F->getArg(1);
+    Data->setName("gcdata");
+
+    BasicBlock *Entry = BasicBlock::Create(C, "entry", F);
+    BasicBlock *Append = BasicBlock::Create(C, "append", F);
+    BasicBlock *Slow = BasicBlock::Create(C, "slow", F);
+    IRBuilder<> B(Entry);
+
+    auto CurrentOffset = StoreBarrierBufferABI::getCurrentOffset(*M);
+    auto GetOffset = [&](StringRef Symbol, uint64_t Offset) -> Value * {
+      if (CurrentOffset)
+        return B.getInt64(Offset);
+      return B.CreateLoad(I64, M->getOrInsertGlobal(Symbol, I64),
+                          Symbol.drop_front(2));
+    };
+    auto GetField = [&](Value *Base, StringRef Symbol, uint64_t Offset,
+                        Type *FieldTy) {
+      Value *Address =
+          B.CreateGEP(B.getInt8Ty(), Base, GetOffset(Symbol, Offset));
+      return B.CreateBitCast(Address, FieldTy->getPointerTo());
+    };
+
+    Value *Buffer =
+        B.CreateLoad(I8Ptr,
+                     threadGCField(B, Data, ThreadGCDataABI::StoreBarrierBuffer,
+                                   I8Ptr),
+                     "cj.store.buffer");
+    Value *CurrentPtr = GetField(Buffer, "g_cjStoreBarrierBufferCurrentOffset",
+                                 CurrentOffset.value_or(0), I64);
+    Value *Current = B.CreateLoad(I64, CurrentPtr, "cj.store.current");
+    B.CreateCondBr(B.CreateICmpEQ(Current, B.getInt64(0)), Slow, Append);
+
+    B.SetInsertPoint(Append);
+    Value *Next = B.CreateSub(
+        Current,
+        GetOffset("g_cjStoreBarrierEntrySize",
+                  StoreBarrierBufferABI::EntrySize),
+        "cj.store.next");
+    B.CreateStore(Next, CurrentPtr);
+    Value *Entries = GetField(Buffer, "g_cjStoreBarrierBufferBufferOffset",
+                              StoreBarrierBufferABI::Buffer, B.getInt8Ty());
+    Value *EntrySlot = B.CreateGEP(B.getInt8Ty(), Entries, Next, "cj.store.entry");
+    B.CreateStore(Place,
+                  GetField(EntrySlot, "g_cjStoreBarrierEntryPOffset",
+                           StoreBarrierBufferABI::EntryP, I64));
+    Value *WordPtr = B.CreateIntToPtr(Place, I64->getPointerTo(), "cj.store.slot");
+    Value *Prev = B.CreateLoad(I64, WordPtr, "cj.store.buffer.prev");
+    B.CreateStore(Prev, GetField(EntrySlot, "g_cjStoreBarrierEntryPrevOffset",
+                                 StoreBarrierBufferABI::EntryPrev, I64));
+    B.CreateRetVoid();
+
+    B.SetInsertPoint(Slow);
+    Type *SlowArgTy = DefaultPlaceTy;
+    if (Function *Existing = M->getFunction("CJ_MCC_StoreBarrierOnHeapField"))
+      if (Existing->arg_size() == 1 && Existing->getArg(0)->getType()->isPointerTy())
+        SlowArgTy = Existing->getArg(0)->getType();
+    Value *PlacePtr = B.CreateIntToPtr(Place, SlowArgTy, "cj.store.place");
+    FunctionType *SlowTy = FunctionType::get(B.getVoidTy(), {SlowArgTy}, false);
+    CallInst *SlowCall = B.CreateCall(
+        M->getOrInsertFunction("CJ_MCC_StoreBarrierOnHeapField", SlowTy),
+        {PlacePtr});
+    SlowCall->setTailCall(true);
+    B.CreateRetVoid();
+    return F;
   }
 
   void storeBarrierMedium(IRBuilder<> &B, unsigned Strength, Value *Data,
@@ -3144,10 +3286,13 @@ class CJBarrierLowering : public FunctionPass {
                                 const DebugLoc &Loc);
   bool lowerFastPathBarriers(Function &F, SetVector<CallInst *> &Barriers,
                              const SmallPtrSetImpl<CallInst *> &HeapSlots,
+                             const SmallPtrSetImpl<const CallInst *> &CompactBarriers,
                              SlotDomainCache &Domains,
                              BarrierEpochTracker &Tracker,
                              bool UseTaggedPointer);
   void doLowering(Function &F);
+  const Module *CachedHelperModule = nullptr;
+  Function *StoreBarrierMediumSlowHelper = nullptr;
 
 public:
   static char ID;
@@ -3156,6 +3301,18 @@ public:
   CJBarrierLowering(CodeGenOpt::Level OptLevel = CodeGenOpt::Default);
   StringRef getPassName() const override;
   void getAnalysisUsage(AnalysisUsage &AU) const override;
+  bool doInitialization(Module &M) override {
+    CachedHelperModule = &M;
+    StoreBarrierMediumSlowHelper = nullptr;
+    return false;
+  }
+  bool doFinalization(Module &M) override {
+    if (CachedHelperModule == &M) {
+      CachedHelperModule = nullptr;
+      StoreBarrierMediumSlowHelper = nullptr;
+    }
+    return false;
+  }
 
   bool runOnFunction(Function &F) override;
 };
@@ -3250,6 +3407,7 @@ void CJBarrierLowering::getAnalysisUsage(AnalysisUsage &AU) const {
 bool CJBarrierLowering::lowerFastPathBarriers(
     Function &F, SetVector<CallInst *> &Barriers,
     const SmallPtrSetImpl<CallInst *> &HeapSlots,
+    const SmallPtrSetImpl<const CallInst *> &CompactBarriers,
     SlotDomainCache &Domains,
     BarrierEpochTracker &Tracker, bool UseTaggedPointer) {
   bool ReadsGCState = false;
@@ -3258,9 +3416,17 @@ bool CJBarrierLowering::lowerFastPathBarriers(
     WriteBarrier WB(F, Tracker);
     RB.Domains = &Domains;
     WB.Domains = &Domains;
+    if (CachedHelperModule != F.getParent()) {
+      CachedHelperModule = F.getParent();
+      StoreBarrierMediumSlowHelper = nullptr;
+    }
+    WB.StoreBarrierMediumSlowHelper = &StoreBarrierMediumSlowHelper;
     SmallVector<CallInst *, 8> Elided;
     for (CallInst *CI : Barriers) {
       if (!CI->getParent())
+        continue;
+      const bool IsElided = CI->getMetadata(BarrierElidedMD) != nullptr;
+      if (!IsElided && CompactBarriers.contains(CI))
         continue;
       unsigned ID = CI->getIntrinsicID();
       if (ID == Intrinsic::cj_gcread_ref ||
@@ -3532,14 +3698,67 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
     return Changed;
   }
 
+  const bool SkipFastPathForSize = CJSkipFastPathInMinSize && F.hasMinSize();
+  auto isFastPathEligible = [](const CallInst *CI) {
+    unsigned ID = CI->getIntrinsicID();
+    if (ID == Intrinsic::cj_gcread_ref || ID == Intrinsic::cj_gcread_weakref ||
+        ID == Intrinsic::cj_gcread_static_ref)
+      return true;
+    if (ID == Intrinsic::cj_atomic_load)
+      return isa<ConstantInt>(getAtomicOrder(CI));
+    if (ID == Intrinsic::cj_gcwrite_ref)
+      return storeStrength(CI) != GCWriteRef::Unknown;
+    return false;
+  };
+
+  SmallPtrSet<const CallInst *, 16> CompactBarriers;
+  SmallVector<CallInst *, 16> RemainingFastPath;
+  if (UseTaggedPointer) {
+    for (CallInst *CI : Barriers) {
+      if (!isFastPathEligible(CI) || CI->getMetadata(BarrierElidedMD))
+        continue;
+      if (SkipFastPathForSize ||
+          (CJSkipFastPathInColdBlocks &&
+           isa<UnreachableInst>(CI->getParent()->getTerminator()))) {
+        CompactBarriers.insert(CI);
+      } else {
+        RemainingFastPath.push_back(CI);
+      }
+    }
+    if (CJNonLoopBarrierThreshold > 0 &&
+        RemainingFastPath.size() >= CJNonLoopBarrierThreshold) {
+      DominatorTree DT(F);
+      LoopInfo LI(DT);
+      SmallVector<CallInst *, 16> NonLoopBarriers;
+      for (CallInst *CI : RemainingFastPath) {
+        if (!LI.getLoopFor(CI->getParent()))
+          NonLoopBarriers.push_back(CI);
+      }
+      if (NonLoopBarriers.size() >= CJNonLoopBarrierThreshold) {
+        for (CallInst *CI : NonLoopBarriers)
+          CompactBarriers.insert(CI);
+      }
+    }
+  }
+  const bool HasActiveFastPath =
+      UseTaggedPointer && !SkipFastPathForSize &&
+      llvm::any_of(RemainingFastPath, [&](const CallInst *CI) {
+        return !CompactBarriers.contains(CI);
+      });
+
   // Store-good paint needs the load peel at every opt level, -O0 included
   // (zAddress.inline.hpp:609).
   // Classify the incoming IR before lowering any producer. In particular a
   // managed reference read becomes an inttoptr when its color is stripped;
   // that implementation detail is not a fabricated pointer in the input.
+  // Elided barriers return before consulting HeapSlots or Domains, so skip
+  // both analyses (and any domain-reuse loop cloning) when no non-elided fast
+  // paths remain active.
   SmallPtrSet<CallInst *, 16> HeapSlots;
-  if (UseTaggedPointer)
+  if (HasActiveFastPath)
     for (CallInst *CI : Barriers) {
+      if (CompactBarriers.contains(CI))
+        continue;
       unsigned ID = CI->getIntrinsicID();
       if (ID != Intrinsic::cj_gcread_ref && ID != Intrinsic::cj_gcread_weakref &&
           ID != Intrinsic::cj_gcwrite_ref)
@@ -3552,12 +3771,12 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
     }
 
   SlotDomainCache Domains;
-  if (UseTaggedPointer && CJBarrierDomainReuse)
-    analyzeSlotDomainLeaders(F, Barriers, HeapSlots, Domains);
+  if (HasActiveFastPath && CJBarrierDomainReuse)
+    analyzeSlotDomainLeaders(F, Barriers, CompactBarriers, HeapSlots, Domains);
   BarrierEpochTracker EpochTracker;
   bool ReadsGCState =
-      lowerFastPathBarriers(F, Barriers, HeapSlots, Domains, EpochTracker,
-                            UseTaggedPointer);
+      lowerFastPathBarriers(F, Barriers, HeapSlots, CompactBarriers, Domains,
+                            EpochTracker, UseTaggedPointer);
   doLowering(F);
   if (ReadsGCState) {
     optimizeGCEpoch(F, EpochTracker);

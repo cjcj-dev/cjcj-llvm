@@ -33,13 +33,8 @@ define i8 addrspace(1)* @read_fixed(i8 addrspace(1)* %base, i8 addrspace(1)* add
 ; IR: [[BADPTR:%.*]] = bitcast i8* [[BADADDR]] to i32*
 ; IR: %cj.storebadmask = load i32, i32* [[BADPTR]]
 ; IR: %cj.store.bad = and i32 %cj.store.prev.low, %cj.storebadmask
-; IR: storeMedium:
-; IR: [[BUFADDR:%.*]] = getelementptr i8, i8* %cj.gcdata, i64 40
-; IR: [[BUFPTR:%.*]] = bitcast i8* [[BUFADDR]] to i8**
-; IR: %cj.store.buffer = load i8*, i8** [[BUFPTR]]
-; IR: load i64, i64* @g_cjStoreBarrierBufferCurrentOffset
 ; IR: storeSlow:
-; IR: call void @CJ_MCC_StoreBarrierOnHeapField(
+; IR: call void @__cj_store_barrier_medium_slow(
 ; IR: [[RELOAD:%.*]] = call i8* asm {{.*}}(i64 96,
 ; IR: storeFinish:
 ; IR: [[GC:%.*]] = phi i8* {{.*}}[[RELOAD]]
@@ -50,13 +45,13 @@ define i8 addrspace(1)* @read_fixed(i8 addrspace(1)* %base, i8 addrspace(1)* add
 ; X86-LABEL: store_fixed:
 ; X86: movq 96(%r15)
 ; X86: test{{[lq]}} {{.*}}32(
-; X86: movq 40(
 ; X86: orq 24(
+; X86: __cj_store_barrier_medium_slow
 ; A64-LABEL: store_fixed:
 ; A64: ldr {{x[0-9]+}}, [x28, #96]
 ; A64: ldr {{[wx][0-9]+}}, [{{x[0-9]+}}, #32]
-; A64: ldr {{x[0-9]+}}, [{{x[0-9]+}}, #40]
 ; A64: ldr {{x[0-9]+}}, [{{x[0-9]+}}, #24]
+; A64: __cj_store_barrier_medium_slow
 define void @store_fixed(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %value, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1)
   ret void

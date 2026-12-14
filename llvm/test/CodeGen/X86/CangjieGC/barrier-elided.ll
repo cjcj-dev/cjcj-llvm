@@ -51,8 +51,7 @@ define void @ordinary_store(i8 addrspace(1)* %value, i8 addrspace(1)* %base,
 ; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata{{[0-9]*}}, i64 32
 ; CHECK: %cj.storebadmask = load i32
-; CHECK: load i64, i64* @g_cjStoreBarrierBufferCurrentOffset
-; CHECK: call void @CJ_MCC_StoreBarrierOnHeapField(
+; CHECK: call void @__cj_store_barrier_medium_slow(i64
 ; CHECK: call i8* asm "movq ${1:c}(%r15), $0", "=r,i,*m"(i64 96,
 ; CHECK: getelementptr i8, i8* %cj.gcdata.current, i64 24
 ; CHECK: %cj.storegoodmask = load i64

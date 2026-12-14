@@ -35,7 +35,7 @@ define i8 addrspace(1)* @read_malformed(i8 addrspace(1)* %base, i8 addrspace(1)*
 ; CHECK-NOT: @g_cjHeapRangeStart
 ; CHECK-NOT: @g_cjHeapRangeEnd
 ; CHECK: cj.storebadmask
-; CHECK: @CJ_MCC_StoreBarrierOnHeapField(
+; CHECK: @__cj_store_barrier_medium_slow(
 ; CHECK: store atomic i64
 define void @write_heap(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %base, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1), !cj.heap.slot !0
@@ -46,7 +46,7 @@ define void @write_heap(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %
 ; CHECK: @g_cjHeapRangeStart
 ; CHECK: @g_cjHeapRangeEnd
 ; CHECK: cj.storebadmask
-; CHECK: @CJ_MCC_StoreBarrierOnHeapField(
+; CHECK: @__cj_store_barrier_medium_slow(
 ; CHECK: store atomic i64
 define void @write_unknown(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %base, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1)
@@ -57,7 +57,7 @@ define void @write_unknown(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)
 ; CHECK: @g_cjHeapRangeStart
 ; CHECK: @g_cjHeapRangeEnd
 ; CHECK: cj.storebadmask
-; CHECK: @CJ_MCC_StoreBarrierOnHeapField(
+; CHECK: @__cj_store_barrier_medium_slow(
 ; CHECK: store atomic i64
 define void @write_malformed(i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot) gc "cangjie" {
   call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %base, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %slot, i32 1), !cj.heap.slot !1
@@ -154,7 +154,7 @@ done:
 ; CHECK: @g_cjHeapRangeStart
 ; CHECK: storeAccessor:
 ; CHECK: @CJ_MCC_Write
-; CHECK: @CJ_MCC_StoreBarrierOnHeapField(
+; CHECK: @__cj_store_barrier_medium_slow(
 define void @write_mixed(i1 %c, i8 addrspace(1)* %value, i8 addrspace(1)* addrspace(1)* %heap, i8 addrspace(1)** %p) gc "cangjie" {
   %stack = addrspacecast i8 addrspace(1)** %p to i8 addrspace(1)* addrspace(1)*
   %slot = select i1 %c, i8 addrspace(1)* addrspace(1)* %heap, i8 addrspace(1)* addrspace(1)* %stack

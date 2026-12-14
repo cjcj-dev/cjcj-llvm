@@ -1,5 +1,5 @@
-; RUN: llc --cangjie-pipeline -mtriple=x86_64 -o - < %s | FileCheck %s --check-prefix=ASM
-; RUN: llc --cangjie-pipeline -mtriple=x86_64 -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s
+; RUN: llc --cangjie-pipeline -cj-outline-store-barrier-medium=false -mtriple=x86_64 -o - < %s | FileCheck %s --check-prefix=ASM
+; RUN: llc --cangjie-pipeline -cj-outline-store-barrier-medium=false -mtriple=x86_64 -print-after=cj-barrier-lowering -o /dev/null < %s 2>&1 | FileCheck %s
 ; ZGC zBarrierSetAssembler_x86.cpp:457-504,615-628: non-nmethod heap store.
 ; The slot-domain branch precedes the heap fast/medium/slow decomposition.
 

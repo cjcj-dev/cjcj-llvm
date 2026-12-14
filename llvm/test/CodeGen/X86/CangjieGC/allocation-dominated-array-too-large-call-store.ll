@@ -9,7 +9,7 @@ target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 ; checks must not hide whether the required slow-path call is emitted.
 ; CJBarrierLowering.cpp:isAllocation; paired runtime K6 array segment bound.
 ; CHECK-LABEL: define i8 addrspace(1)* @probe(
-; CHECK: call {{.*}}@CJ_MCC_StoreBarrierOnHeapField(
+; CHECK: call {{.*}}@__cj_store_barrier_medium_slow(
 ; CHECK: ret i8 addrspace(1)*
 define i8 addrspace(1)* @probe(i8* %type, i8 addrspace(1)* %value, i64 %index, i64 %length, i1 %again) gc "cangjie" {
 entry:
