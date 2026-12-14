@@ -140,7 +140,6 @@ MODULE_PASS("cj-type-info-context", CJTypeInfoContext())
 MODULE_PASS("cj-runtime-lowering", CJRuntimeLowering())
 MODULE_PASS("cj-wasm-roots", CJWasmRootsPass())
 MODULE_PASS("cj-exception-tail-outline", CJExceptionTailOutline())
-MODULE_PASS("cj-specific-opt", CJSpecificOpt())
 MODULE_PASS("cj-barrier-split", CJBarrierSplit())
 MODULE_PASS("obf-data", DataObfuscator())
 MODULE_PASS("obf-layout", LayoutObfuscator())
@@ -154,6 +153,12 @@ MODULE_PASS_WITH_PARAMS("cj-rewrite-statepoint",
                         "CJRewriteStatepoint",
                         [](unsigned Level) { return CJRewriteStatepoint(Level); },
                         parseCJRewriteStatepointLevel, "O0;O2")
+MODULE_PASS_WITH_PARAMS("cj-specific-opt",
+                        "CJSpecificOpt",
+                        [](std::pair<unsigned, bool> Opts) {
+                          return CJSpecificOpt(Opts.first, Opts.second);
+                        },
+                        parseCJSpecificOptOptions, "O0;O2;Os")
 MODULE_PASS_WITH_PARAMS("loop-extract",
                         "LoopExtractorPass",
                         [](bool Single) {

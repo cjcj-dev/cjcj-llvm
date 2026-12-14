@@ -704,6 +704,17 @@ Expected<unsigned> parseCJRewriteStatepointLevel(StringRef Params) {
                                  inconvertibleErrorCode());
 }
 
+Expected<std::pair<unsigned, bool>> parseCJSpecificOptOptions(StringRef Params) {
+  if (Params.empty() || Params == "O0")
+    return std::make_pair(0u, false);
+  if (Params == "O2")
+    return std::make_pair(2u, false);
+  if (Params == "Os")
+    return std::make_pair(2u, true);
+  return make_error<StringError>("expected O0, O2, or Os for cj-specific-opt",
+                                 inconvertibleErrorCode());
+}
+
 Expected<bool> parseLoopExtractorPassOptions(StringRef Params) {
   return parseSinglePassOption(Params, "single", "LoopExtractor");
 }

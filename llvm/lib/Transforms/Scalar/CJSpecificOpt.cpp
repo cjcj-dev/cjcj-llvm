@@ -607,9 +607,9 @@ static bool fuseResidualMTableOuterTIPairs(Function &F) {
 
 static bool hasStatepointOrRelocate(Function &F) {
   for (Instruction &I : instructions(F)) {
-    if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
-      if (II->getIntrinsicID() == Intrinsic::experimental_gc_statepoint ||
-          II->getIntrinsicID() == Intrinsic::experimental_gc_relocate)
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
+      if (CB->getIntrinsicID() == Intrinsic::experimental_gc_statepoint ||
+          CB->getIntrinsicID() == Intrinsic::experimental_gc_relocate)
         return true;
     }
   }
@@ -748,8 +748,13 @@ static bool inlineIsSubTypeFastPath(Function &F) {
   for (CallInst *CI : Candidates) {
     Value *TI = CI->getArgOperand(0);
     Value *SuperTI = CI->getArgOperand(1);
-    const bool SuperNonNull = isKnownNonZero(SuperTI, DL);
-    if (TI == SuperTI && SuperNonNull) {
+    const bool SameOperand = (TI == SuperTI);
+    // Only treat SuperTI as non-null when it cannot be undef or poison:
+    // freeze(poison) may evaluate to null even if isKnownNonZero(SuperTI) holds
+    // (e.g., nonnull without noundef, load !nonnull, or gep inbounds).
+    const bool SuperNonNull =
+        isGuaranteedNotToBeUndefOrPoison(SuperTI) && isKnownNonZero(SuperTI, DL);
+    if (SameOperand && SuperNonNull) {
       CI->replaceAllUsesWith(ConstantInt::getTrue(C));
       CI->eraseFromParent();
       continue;
@@ -757,21 +762,42 @@ static bool inlineIsSubTypeFastPath(Function &F) {
 
     IRBuilder<> B(CI);
     B.SetCurrentDebugLocation(CI->getDebugLoc());
-    if (!isGuaranteedNotToBeUndefOrPoison(TI)) {
-      TI = B.CreateFreeze(TI, "subtype.ti");
-      CI->setArgOperand(0, TI);
-    }
-    if (!isGuaranteedNotToBeUndefOrPoison(SuperTI)) {
-      SuperTI = B.CreateFreeze(SuperTI, "subtype.super");
-      CI->setArgOperand(1, SuperTI);
+    if (SameOperand) {
+      if (!isGuaranteedNotToBeUndefOrPoison(TI)) {
+        TI = B.CreateFreeze(TI, "subtype.ti");
+        CI->setArgOperand(0, TI);
+        CI->setArgOperand(1, TI);
+        CI->removeParamAttr(0, Attribute::NonNull);
+        CI->removeParamAttr(1, Attribute::NonNull);
+      }
+      SuperTI = TI;
+    } else {
+      if (!isGuaranteedNotToBeUndefOrPoison(TI)) {
+        TI = B.CreateFreeze(TI, "subtype.ti");
+        CI->setArgOperand(0, TI);
+        CI->removeParamAttr(0, Attribute::NonNull);
+      }
+      if (!isGuaranteedNotToBeUndefOrPoison(SuperTI)) {
+        SuperTI = B.CreateFreeze(SuperTI, "subtype.super");
+        CI->setArgOperand(1, SuperTI);
+        CI->removeParamAttr(1, Attribute::NonNull);
+      }
     }
 
-    Value *NeedSlow = B.CreateICmpNE(TI, SuperTI, "subtype.ne");
-    if (!SuperNonNull) {
-      Value *SuperNull = B.CreateICmpEQ(
+    Value *NeedSlow = nullptr;
+    if (SameOperand) {
+      NeedSlow = B.CreateICmpEQ(
           SuperTI, ConstantPointerNull::get(cast<PointerType>(SuperTI->getType())),
           "subtype.super.null");
-      NeedSlow = B.CreateOr(NeedSlow, SuperNull, "subtype.need.slow");
+    } else {
+      NeedSlow = B.CreateICmpNE(TI, SuperTI, "subtype.ne");
+      if (!SuperNonNull) {
+        Value *SuperNull = B.CreateICmpEQ(
+            SuperTI,
+            ConstantPointerNull::get(cast<PointerType>(SuperTI->getType())),
+            "subtype.super.null");
+        NeedSlow = B.CreateOr(NeedSlow, SuperNull, "subtype.need.slow");
+      }
     }
 
     BasicBlock *OrigBB = CI->getParent();
