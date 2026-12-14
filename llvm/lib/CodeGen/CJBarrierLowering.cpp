@@ -1846,7 +1846,7 @@ static Value *getRelocatedLoopOwner(PHINode *Phi, Loop &L, BasicBlock *Pre) {
   Seen.insert(Phi);
   while (!Worklist.empty()) {
     Value *Cur = Worklist.pop_back_val();
-    if (Cur == Phi || Cur == Initial)
+    if (Cur == Phi)
       continue;
     if (!Seen.insert(Cur).second)
       continue;
@@ -1892,6 +1892,16 @@ static bool isVersionableReferenceLoop(
     for (Instruction &I : *BB) {
       if (++Size > 192)
         return false;
+      // formLCSSA skips token-typed values (LCSSA.cpp:382-383); cloning a loop
+      // with a live-out token (e.g. a safepoint statepoint used by an exit
+      // gc.relocate) would violate SSA dominance.
+      if (I.getType()->isTokenTy()) {
+        for (const User *U : I.users()) {
+          auto *UI = dyn_cast<Instruction>(U);
+          if (!UI || !L.contains(UI))
+            return false;
+        }
+      }
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (Reads.contains(dyn_cast<CallInst>(CB)) ||
             isa<DbgInfoIntrinsic>(CB) || isa<GCRelocateInst>(CB))
@@ -1917,9 +1927,10 @@ static bool isVersionableReferenceLoop(
 
 // Emit a loop-invariant strict-interior reservation check in Pre for a
 // relocated loop-header owner PHI whose payload GEP adds a small non-negative
-// constant offset (< 64 bytes). Freezing the preheader owner and comparing
-// 64-byte intervals guarantees both the owner and its payload lie strictly
-// inside reservation zero on entry; ZGC relocation preserves heap membership.
+// constant offset (< 64 bytes). Freezing the preheader owner and requiring
+// (Start >> 6) < (Addr >> 6) and (Addr >> 6) + 1 < (End >> 6) never overflows
+// and strictly guarantees both BaseOwner and BaseOwner + ConstOff lie inside
+// reservation zero on entry; ZGC relocation preserves heap membership.
 static Value *emitRelocatedOwnerInteriorHit(BasicBlock *Pre, PHINode *OwnerPhi,
                                             Value *InitialOwner) {
   IRBuilder<> B(Pre->getTerminator());
@@ -1934,7 +1945,8 @@ static Value *emitRelocatedOwnerInteriorHit(BasicBlock *Pre, PHINode *OwnerPhi,
                               Shift);
   Value *End = B.CreateLShr(loadFirstHeapBound(B, M, "g_cjHeapRangeEnd"),
                             Shift);
-  return B.CreateAnd(B.CreateICmpUGT(Addr, Start), B.CreateICmpULT(Addr, End),
+  Value *Next = B.CreateAdd(Addr, B.getInt64(1));
+  return B.CreateAnd(B.CreateICmpUGT(Addr, Start), B.CreateICmpULT(Next, End),
                      "cj.loop.interior");
 }
 

@@ -18,7 +18,8 @@ target triple = "x86_64-unknown-linux-gnu"
 ; IR: [[END:%.*]] = load i64, ptr @g_cjHeapRangeEnd
 ; IR: [[ESHIFT:%.*]] = lshr i64 [[END]], 6
 ; IR-DAG: icmp ugt i64 [[SHIFTED]], [[SSHIFT]]
-; IR-DAG: icmp ult i64 [[SHIFTED]], [[ESHIFT]]
+; IR-DAG: [[NEXT:%.*]] = add i64 [[SHIFTED]], 1
+; IR-DAG: icmp ult i64 [[NEXT]], [[ESHIFT]]
 ; IR: %cj.loop.interior = and i1
 ; IR: outer:
 ; IR: %outer.owner = phi ptr addrspace(1) [ [[FROZEN]], %outer.pre ], [ %outer.reloc, %outer.latch ]
@@ -138,6 +139,34 @@ loop:
 
 exit:
   ret void
+}
+
+; Negative control 3: a live-out token from an in-loop safepoint statepoint
+; cannot be rewritten by formLCSSA (LCSSA skips token types), so cloning the
+; loop would violate SSA dominance. Must NOT version the loop.
+; IR-LABEL: define ptr addrspace(1) @negative_liveout_token(
+; IR-NOT: scan.heap
+; IR: loop:
+; IR: @__cj_heap_range_scan_slow
+define ptr addrspace(1) @negative_liveout_token(ptr addrspace(1) %arr, i64 %n) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %owner = phi ptr addrspace(1) [ %arr, %entry ], [ %reloc, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %payload = getelementptr ptr, ptr addrspace(1) %owner, i64 1
+  %slot = getelementptr inbounds ptr, ptr addrspace(1) %payload, i64 %i
+  %v = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %owner, ptr addrspace(1) %slot)
+  %tok = call cangjiegccc token (...) @llvm.cj.gc.statepoint(i64 3, i32 0, ptr elementtype(void ()) @CJ_MCC_HandleSafepoint, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %owner, ptr addrspace(1) %v) ]
+  %reloc = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token %tok, i32 0, i32 0)
+  %next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %exit.v = call coldcc ptr addrspace(1) @llvm.cj.gc.relocate.p1(token %tok, i32 1, i32 1)
+  ret ptr addrspace(1) %exit.v
 }
 
 declare void @CJ_MCC_HandleSafepoint() #0
