@@ -2267,6 +2267,35 @@ static void analyzeSlotDomainLeaders(
   SmallVector<VersionPlan, 4> Plans;
   SmallPtrSet<const CallInst *, 16> VersionedReads;
   DenseMap<PHINode *, Value *> RelocatedOwnerHits;
+  auto HoistRelocatedOwnerHit = [&](Loop *StartL, BasicBlock *StartPre,
+                                    PHINode *StartPhi,
+                                    Value *StartInit) -> Value * {
+    // Walk up enclosing loops while the owner PHI remains a purely-relocated
+    // same-object chain so the interior check is hoisted once outside all
+    // enclosing loops (e.g. shared across strip-mined & sibling inner loops).
+    PHINode *RootPhi = StartPhi;
+    Value *RootInit = StartInit;
+    BasicBlock *RootPre = StartPre;
+    Loop *CurL = StartL;
+    while (Loop *ParentL = CurL->getParentLoop()) {
+      BasicBlock *ParentPre = ParentL->getLoopPreheader();
+      auto *OuterPhi = dyn_cast<PHINode>(RootInit);
+      if (!ParentPre || !isa<BranchInst>(ParentPre->getTerminator()) ||
+          !OuterPhi || OuterPhi->getParent() != ParentL->getHeader())
+        break;
+      Value *OuterInit = getRelocatedLoopOwner(OuterPhi, *ParentL, ParentPre);
+      if (!OuterInit)
+        break;
+      RootPhi = OuterPhi;
+      RootInit = OuterInit;
+      RootPre = ParentPre;
+      CurL = ParentL;
+    }
+    Value *&CachedHit = RelocatedOwnerHits[RootPhi];
+    if (!CachedHit)
+      CachedHit = emitRelocatedOwnerInteriorHit(RootPre, RootPhi, RootInit);
+    return CachedHit;
+  };
   for (auto &Entry : VersionCandidates) {
     Loop *L = Entry.first;
     VersionGroup &Group = Entry.second;
@@ -2279,17 +2308,41 @@ static void analyzeSlotDomainLeaders(
     BasicBlock *Pre = L->getLoopPreheader();
     Value *Hit = nullptr;
     if (Group.Mode == VersionGroup::InvariantPayload) {
+      // If the invariant payload derives from a relocated owner PHI in an
+      // enclosing loop (such as a strip-mined chunk header), prefer hoisting
+      // the reservation check out of all enclosing relocated-owner loops over
+      // an inner-preheader InteriorHit.
+      if (auto *Payload = dyn_cast<GetElementPtrInst>(Group.BaseKey)) {
+        Loop *ParentL = L->getParentLoop();
+        BasicBlock *ParentPre =
+            ParentL ? ParentL->getLoopPreheader() : nullptr;
+        auto *OwnerPhi = dyn_cast<PHINode>(Payload->getPointerOperand());
+        APInt ConstOff(DL.getIndexTypeSizeInBits(Payload->getType()), 0);
+        if (ParentL && ParentPre &&
+            isa<BranchInst>(ParentPre->getTerminator()) && OwnerPhi &&
+            OwnerPhi->getParent() == ParentL->getHeader() &&
+            Payload->hasAllConstantIndices() &&
+            Payload->accumulateConstantOffset(DL, ConstOff) &&
+            !ConstOff.isNegative() && ConstOff.ult(64)) {
+          if (Value *ParentInit =
+                  getRelocatedLoopOwner(OwnerPhi, *ParentL, ParentPre))
+            Hit = HoistRelocatedOwnerHit(ParentL, ParentPre, OwnerPhi,
+                                         ParentInit);
+        }
+      }
       // Reuse a preheader InteriorHit already created for the first read if any.
-      for (CallInst *CI : Group.Reads) {
-        Value *Existing = Domains.InteriorHits.lookup(CI);
-        if (Existing && L->isLoopInvariant(Existing)) {
-          Hit = Existing;
-          auto *FirstGEP = cast<GetElementPtrInst>(getPointerArg(CI));
-          Value *FrozenBase = FirstGEP->getPointerOperand();
-          for (CallInst *Other : Group.Reads)
-            cast<GetElementPtrInst>(getPointerArg(Other))
-                ->setOperand(0, FrozenBase);
-          break;
+      if (!Hit) {
+        for (CallInst *CI : Group.Reads) {
+          Value *Existing = Domains.InteriorHits.lookup(CI);
+          if (Existing && L->isLoopInvariant(Existing)) {
+            Hit = Existing;
+            auto *FirstGEP = cast<GetElementPtrInst>(getPointerArg(CI));
+            Value *FrozenBase = FirstGEP->getPointerOperand();
+            for (CallInst *Other : Group.Reads)
+              cast<GetElementPtrInst>(getPointerArg(Other))
+                  ->setOperand(0, FrozenBase);
+            break;
+          }
         }
       }
       if (!Hit) {
@@ -2308,31 +2361,8 @@ static void analyzeSlotDomainLeaders(
           cast<GetElementPtrInst>(getPointerArg(CI))->setOperand(0, Base);
       }
     } else {
-      // Walk up enclosing loops while the owner PHI remains a purely-relocated
-      // same-object chain so the interior check is hoisted once outside all
-      // enclosing loops (e.g. shared across sibling inner loops).
-      PHINode *RootPhi = cast<PHINode>(Group.BaseKey);
-      Value *RootInit = Group.InitialOwner;
-      BasicBlock *RootPre = Pre;
-      Loop *CurL = L;
-      while (Loop *ParentL = CurL->getParentLoop()) {
-        BasicBlock *ParentPre = ParentL->getLoopPreheader();
-        auto *OuterPhi = dyn_cast<PHINode>(RootInit);
-        if (!ParentPre || !isa<BranchInst>(ParentPre->getTerminator()) ||
-            !OuterPhi || OuterPhi->getParent() != ParentL->getHeader())
-          break;
-        Value *OuterInit = getRelocatedLoopOwner(OuterPhi, *ParentL, ParentPre);
-        if (!OuterInit)
-          break;
-        RootPhi = OuterPhi;
-        RootInit = OuterInit;
-        RootPre = ParentPre;
-        CurL = ParentL;
-      }
-      Value *&CachedHit = RelocatedOwnerHits[RootPhi];
-      if (!CachedHit)
-        CachedHit = emitRelocatedOwnerInteriorHit(RootPre, RootPhi, RootInit);
-      Hit = CachedHit;
+      Hit = HoistRelocatedOwnerHit(L, Pre, cast<PHINode>(Group.BaseKey),
+                                   Group.InitialOwner);
     }
     for (CallInst *CI : Group.Reads) {
       VersionedReads.insert(CI);

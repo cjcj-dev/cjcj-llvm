@@ -1,0 +1,303 @@
+; RUN: opt --cangjie-pipeline -passes=place-safepoints -verify-each -S %s | FileCheck %s
+; RUN: opt --cangjie-pipeline -passes=place-safepoints -cj-strip-mine-chunk-bits=0 -verify-each -S %s | FileCheck %s --check-prefix=OFF
+; RUN: opt --cangjie-pipeline -passes=place-safepoints,cj-rewrite-statepoint -verify-each -S %s | FileCheck %s --check-prefix=GC
+; RUN: opt --cangjie-pipeline -passes=place-safepoints,cj-rewrite-statepoint -S %s | llc --cangjie-pipeline -mtriple=x86_64-unknown-linux-gnu -O2 -print-after=cj-barrier-lowering -o /dev/null 2>&1 | FileCheck %s --check-prefix=BARRIER
+
+; 1. Single-block loop with multiple PHIs, memory writes, non-zero Init,
+;    SLT latch, and gc-leaf intrinsic (nbody inner loop shape).
+; CHECK-LABEL: @nbody_inner(
+; CHECK: %strip.init = freeze i64 %start
+; CHECK: %strip.limit = freeze i64 %n
+; CHECK: strip.chunk:
+; CHECK: %strip.start = phi i64 [ %strip.init, %entry ], [ %next, %strip.poll.backedge ]
+; CHECK: %acc.strip = phi double [ %init_sum, %entry ], [ %acc2, %strip.poll.backedge ]
+; CHECK: %strip.first = add i64 %strip.start, 1
+; CHECK: %strip.dist = sub i64 %strip.limit, %strip.first
+; CHECK: icmp slt i64 %strip.first, %strip.limit
+; CHECK: call i64 @llvm.umin.i64(i64 %strip.dist, i64 1023)
+; CHECK: %strip.stop = add i64 %strip.first, %strip.step
+; CHECK: loop:
+; CHECK: %i = phi i64 [ %strip.start, %strip.chunk ], [ %next, %loop ]
+; CHECK: %acc = phi double [ %acc.strip, %strip.chunk ], [ %acc2, %loop ]
+; CHECK-NOT: @CJ_MCC_HandleSafepoint
+; CHECK: %strip.done = icmp eq i64 %next, %strip.stop
+; CHECK: br i1 %strip.done, label %strip.poll, label %loop
+; CHECK: strip.poll:
+; CHECK-NEXT: %cond = icmp slt i64 %next, %strip.limit
+; CHECK-NEXT: br i1 %cond, label %strip.poll.backedge, label %exit
+; CHECK: strip.poll.backedge:
+; CHECK-NEXT: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+; CHECK-NEXT: br label %strip.chunk
+;
+; OFF-LABEL: @nbody_inner(
+; OFF-NOT: strip.chunk
+; OFF: loop:
+; OFF: @CJ_MCC_HandleSafepoint
+;
+; GC-LABEL: @nbody_inner(
+; GC: strip.chunk:
+; GC: phi ptr addrspace(1)
+; GC: loop:
+; GC-NOT: @llvm.cj.gc.statepoint
+; GC: strip.poll.backedge:
+; GC: @llvm.cj.gc.statepoint
+; GC: @llvm.cj.gc.relocate
+;
+; BARRIER-LABEL: define double @nbody_inner(
+; BARRIER: strip.chunk:
+; BARRIER: cj.gcdata.loop.init
+; BARRIER: cj.loadbadmask.loop.init
+; BARRIER: loop:
+; BARRIER: %cj.loadbadmask.loop = phi i64
+; BARRIER-NOT: @CJ_MCC_HandleSafepoint
+; BARRIER-NOT: @llvm.cj.gc.statepoint
+; BARRIER: strip.poll.backedge:
+; BARRIER: @llvm.cj.gc.statepoint
+define double @nbody_inner(ptr addrspace(1) %arr, ptr addrspace(1) %dst, i64 %start, i64 %n, double %init_sum) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %start, %entry ], [ %next, %loop ]
+  %acc = phi double [ %init_sum, %entry ], [ %acc2, %loop ]
+  %slot = getelementptr inbounds ptr addrspace(1), ptr addrspace(1) %arr, i64 %i
+  %obj = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %arr, ptr addrspace(1) %slot)
+  %val = load double, ptr addrspace(1) %obj, align 8
+  %sq = call fast double @llvm.sqrt.f64(double %val)
+  %acc2 = fadd fast double %acc, %sq
+  %out = getelementptr inbounds double, ptr addrspace(1) %dst, i64 %i
+  store double %acc2, ptr addrspace(1) %out, align 8
+  %next = add i64 %i, 1
+  %cond = icmp slt i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret double %acc2
+}
+
+; 2. 32-bit IV with SLE predicate (overflow-safe even at Limit == INT_MAX:
+;    clamps RawDist to ChunkSize-2 = 1022 and adds 1, no nsw/nuw).
+; CHECK-LABEL: @sle_i32_intmax_safe(
+; CHECK: strip.chunk:
+; CHECK: %strip.start = phi i32 [ %strip.init, %entry ], [ %next, %strip.poll.backedge ]
+; CHECK: %strip.first = add i32 %strip.start, 1
+; CHECK: %strip.dist = sub i32 %strip.limit, %strip.first
+; CHECK: icmp sle i32 %strip.first, %strip.limit
+; CHECK: call i32 @llvm.umin.i32(i32 %strip.dist, i32 1022)
+; CHECK: add i32 {{.*}}, 1
+; CHECK: %strip.stop = add i32 %strip.first, %strip.step
+; CHECK: strip.poll:
+; CHECK-NEXT: %cond = icmp sle i32 %next, %strip.limit
+; CHECK-NEXT: br i1 %cond, label %strip.poll.backedge, label %exit
+; CHECK: strip.poll.backedge:
+; CHECK-NEXT: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+define i32 @sle_i32_intmax_safe(ptr %p, i32 %start, i32 %limit) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ %start, %entry ], [ %next, %loop ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %loop ]
+  %idx = zext i32 %i to i64
+  %gep = getelementptr i32, ptr %p, i64 %idx
+  %v = load i32, ptr %gep, align 4
+  %sum2 = add i32 %sum, %v
+  %next = add i32 %i, 1
+  %cond = icmp sle i32 %next, %limit
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret i32 %sum2
+}
+
+; 3. Unsigned ULT and ULE predicates (safe at Limit == 0 and UINT_MAX).
+; CHECK-LABEL: @ult_zero_safe(
+; CHECK: strip.chunk:
+; CHECK: %strip.first = add i64 %strip.start, 1
+; CHECK: %strip.dist = sub i64 %strip.limit, %strip.first
+; CHECK: icmp ult i64 %strip.first, %strip.limit
+; CHECK: call i64 @llvm.umin.i64(i64 %strip.dist, i64 1023)
+; CHECK: strip.poll:
+; CHECK-NEXT: %cond = icmp ult i64 %next, %strip.limit
+; CHECK-NEXT: br i1 %cond, label %strip.poll.backedge, label %exit
+define i64 @ult_zero_safe(i64 %start, i64 %limit) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %start, %entry ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %cond = icmp ult i64 %next, %limit
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret i64 %next
+}
+
+; CHECK-LABEL: @ule_uintmax_safe(
+; CHECK: strip.chunk:
+; CHECK: %strip.first = add i64 %strip.start, 1
+; CHECK: %strip.dist = sub i64 %strip.limit, %strip.first
+; CHECK: icmp ule i64 %strip.first, %strip.limit
+; CHECK: call i64 @llvm.umin.i64(i64 %strip.dist, i64 1022)
+; CHECK: strip.poll:
+; CHECK-NEXT: %cond = icmp ule i64 %next, %strip.limit
+; CHECK-NEXT: br i1 %cond, label %strip.poll.backedge, label %exit
+define i64 @ule_uintmax_safe(i64 %start, i64 %limit) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %start, %entry ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %cond = icmp ule i64 %next, %limit
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret i64 %next
+}
+
+; 4. Descending counted loop (step -1, SGT).
+; CHECK-LABEL: @descending_sgt(
+; CHECK: strip.chunk:
+; CHECK: %strip.first = sub i64 %strip.start, 1
+; CHECK: %strip.dist = sub i64 %strip.first, %strip.limit
+; CHECK: icmp sgt i64 %strip.first, %strip.limit
+; CHECK: call i64 @llvm.umin.i64(i64 %strip.dist, i64 1023)
+; CHECK: %strip.stop = sub i64 %strip.first, %strip.step
+; CHECK: strip.poll:
+; CHECK-NEXT: %cond = icmp sgt i64 %next, %strip.limit
+; CHECK-NEXT: br i1 %cond, label %strip.poll.backedge, label %exit
+; CHECK: strip.poll.backedge:
+; CHECK-NEXT: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+define i64 @descending_sgt(ptr %p, i64 %start, i64 %limit) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %start, %entry ], [ %next, %loop ]
+  %sum = phi i64 [ 0, %entry ], [ %sum2, %loop ]
+  %gep = getelementptr i64, ptr %p, i64 %i
+  %v = load i64, ptr %gep, align 8
+  %sum2 = add i64 %sum, %v
+  %next = add i64 %i, -1
+  %cond = icmp sgt i64 %next, %limit
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret i64 %sum2
+}
+
+; 5. Guarded SLT loop: when entry is guarded by (start < n), strip.chunk
+;    omits the redundant InRange select and clamps RawDist directly.
+; CHECK-LABEL: @guarded_slt_no_select(
+; CHECK: strip.chunk:
+; CHECK: %strip.first = add i64 %strip.start, 1
+; CHECK: %strip.dist = sub i64 %strip.limit, %strip.first
+; CHECK: %strip.step = call i64 @llvm.umin.i64(i64 %strip.dist, i64 1023)
+; CHECK-NOT: select i1
+; CHECK: %strip.stop = add i64 %strip.first, %strip.step
+define i64 @guarded_slt_no_select(i64 %start, i64 %n) gc "cangjie" {
+entry:
+  %guard = icmp slt i64 %start, %n
+  br i1 %guard, label %preheader, label %exit
+
+preheader:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %start, %preheader ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %cond = icmp slt i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  %res = phi i64 [ 0, %entry ], [ %next, %loop ]
+  ret i64 %res
+}
+
+; 6. CRITICAL TTSP SOUNDNESS: Enclosing parent loop MUST keep its own
+;    safepoint poll because the strip-mined inner loop only polls on
+;    strip.poll.backedge (which does NOT execute when inner trip count <= 1024).
+; CHECK-LABEL: @nested_outer_keeps_poll(
+; CHECK: strip.chunk:
+; CHECK: inner:
+; CHECK-NOT: @CJ_MCC_HandleSafepoint
+; CHECK: strip.poll:
+; CHECK-NEXT: %inner.cond = icmp slt i64 %j.next, %strip.limit
+; CHECK-NEXT: br i1 %inner.cond, label %strip.poll.backedge, label %outer.latch
+; CHECK: strip.poll.backedge:
+; CHECK-NEXT: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+; CHECK-NEXT: br label %strip.chunk
+; CHECK: outer.latch:
+; CHECK: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+; CHECK: br i1 %outer.cond, label %outer, label %exit
+define i64 @nested_outer_keeps_poll(ptr %p, i64 %n, i64 %m) gc "cangjie" {
+entry:
+  br label %outer
+
+outer:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %outer.latch ]
+  %outer.sum = phi i64 [ 0, %entry ], [ %inner.sum2, %outer.latch ]
+  br label %inner
+
+inner:
+  %j = phi i64 [ 0, %outer ], [ %j.next, %inner ]
+  %inner.sum = phi i64 [ %outer.sum, %outer ], [ %inner.sum2, %inner ]
+  %gep = getelementptr i64, ptr %p, i64 %j
+  %v = load i64, ptr %gep, align 8
+  %inner.sum2 = add i64 %inner.sum, %v
+  %j.next = add i64 %j, 1
+  %inner.cond = icmp slt i64 %j.next, %m
+  br i1 %inner.cond, label %inner, label %outer.latch
+
+outer.latch:
+  %i.next = add i64 %i, 1
+  %outer.cond = icmp slt i64 %i.next, %n
+  br i1 %outer.cond, label %outer, label %exit
+
+exit:
+  ret i64 %inner.sum2
+}
+
+; 6. Negative controls: non-gc-leaf call or optsize must NOT strip-mine.
+; CHECK-LABEL: @reject_non_leaf_call(
+; CHECK-NOT: strip.chunk
+; CHECK: loop:
+; CHECK: call void @external_may_safepoint()
+define void @reject_non_leaf_call(i64 %n) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  call void @external_may_safepoint()
+  %next = add i64 %i, 1
+  %cond = icmp slt i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret void
+}
+
+; CHECK-LABEL: @reject_optsize(
+; CHECK-NOT: strip.chunk
+; CHECK: loop:
+; CHECK: @CJ_MCC_HandleSafepoint
+define i64 @reject_optsize(i64 %n) optsize gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %cond = icmp slt i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret i64 %next
+}
+
+declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
+declare double @llvm.sqrt.f64(double)
+declare void @external_may_safepoint()

@@ -5,37 +5,40 @@
 ; RUN: sed 's/icmp eq i64/icmp ne i64/' %s | opt --cangjie-pipeline -passes=place-safepoints -S | FileCheck %s --check-prefix=KEEP
 ; RUN: opt --cangjie-pipeline -passes=place-safepoints,cj-rewrite-statepoint -verify-each -S %s | FileCheck %s --check-prefix=GC
 
-; A zero limit denotes a full wrap. The inclusive last index is then -1,
+; A zero limit denotes a full wrap. RawDist = Limit - (Start + 1) = -1,
 ; so the first chunk still stops at 1024. A match exits at the original IV.
+; Short scans (<= 1024) exit directly from strip.poll with zero polls.
 ; CHECK-LABEL: @find(
-; CHECK: %scan.limit = freeze i64 %n
-; CHECK: scan.chunk:
-; CHECK: %scan.start = phi i64 [ 0, %entry ], [ %inc, %scan.poll ]
-; CHECK: [[LAST:%.*]] = sub i64 %scan.limit, 1
-; CHECK: [[END:%.*]] = or i64 %scan.start, 1023
-; CHECK: [[MIN:%.*]] = call i64 @llvm.umin.i64(i64 [[LAST]], i64 [[END]])
-; CHECK: %scan.stop = add i64 [[MIN]], 1
+; CHECK: %strip.limit = freeze i64 %n
+; CHECK: strip.chunk:
+; CHECK: %strip.start = phi i64 [ 0, %entry ], [ %inc, %strip.poll.backedge ]
+; CHECK: %strip.first = add i64 %strip.start, 1
+; CHECK: %strip.dist = sub i64 %strip.limit, %strip.first
+; CHECK: %strip.step = call i64 @llvm.umin.i64(i64 %strip.dist, i64 1023)
+; CHECK: %strip.stop = add i64 %strip.first, %strip.step
 ; CHECK: loop:
-; CHECK: %i = phi i64 [ %scan.start, %scan.chunk ], [ %inc, %latch ]
+; CHECK: %i = phi i64 [ %strip.start, %strip.chunk ], [ %inc, %latch ]
 ; CHECK: br i1 %found, label %exit, label %latch
 ; CHECK-NOT: @CJ_MCC_HandleSafepoint
-; CHECK: icmp eq i64 %inc, %scan.stop
-; CHECK: scan.poll:
-; CHECK: icmp eq i64 %inc, %scan.limit
-; CHECK: @CJ_MCC_HandleSafepoint
-; CHECK: br i1 %done, label %exit, label %scan.chunk
-; CHECK: %result = phi i64 [ %i, %loop ], [ %inc, %scan.poll ]
+; CHECK: %strip.done = icmp eq i64 %inc, %strip.stop
+; CHECK: strip.poll:
+; CHECK-NEXT: %done = icmp eq i64 %inc, %strip.limit
+; CHECK-NEXT: br i1 %done, label %exit, label %strip.poll.backedge
+; CHECK: strip.poll.backedge:
+; CHECK-NEXT: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+; CHECK-NEXT: br label %strip.chunk
+; CHECK: %result = phi i64 [ %i, %loop ], [ %inc, %strip.poll ]
 ; KEEP-LABEL: @find(
-; KEEP-NOT: scan.chunk
+; KEEP-NOT: strip.chunk
 ; KEEP: latch:
 ; KEEP: @CJ_MCC_HandleSafepoint
 ; GC-LABEL: @find(
-; GC: scan.chunk:
+; GC: strip.chunk:
 ; GC: [[ARRAY:%.*]] = phi ptr addrspace(1)
 ; GC: loop:
 ; GC: getelementptr inbounds ptr, ptr addrspace(1) [[ARRAY]]
 ; GC-NOT: @llvm.cj.gc.statepoint
-; GC: scan.poll:
+; GC: strip.poll.backedge:
 ; GC: @llvm.cj.gc.statepoint
 ; GC: @llvm.cj.gc.relocate
 define i64 @find(ptr addrspace(1) %array, i64 %n) gc "cangjie" {

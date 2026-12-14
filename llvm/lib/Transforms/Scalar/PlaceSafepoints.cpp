@@ -64,6 +64,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/Support/CommandLine.h"
@@ -110,6 +111,24 @@ static cl::opt<bool> InvokeGC(
     llvm::cl::desc("Insert InvokeGC before safepoint to execute CJ GC"),
     cl::Hidden, cl::init(false));
 
+static cl::opt<unsigned> CJStripMineChunkBits(
+    "cj-strip-mine-chunk-bits", cl::Hidden, cl::init(10),
+    cl::desc("Log2 chunk size for Cangjie counted-loop strip-mining "
+             "(0 disables strip-mining)"));
+
+struct CountedLoopStripInfo {
+  BasicBlock *Pre = nullptr;
+  BasicBlock *Header = nullptr;
+  BasicBlock *Latch = nullptr;
+  PHINode *IV = nullptr;
+  Instruction *Next = nullptr;
+  ICmpInst *Cmp = nullptr;
+  unsigned LimitOpIdx = 1;
+  bool IsAscending = true;
+  bool EntryGuarded = false;
+  ICmpInst::Predicate ContinuePred = ICmpInst::BAD_ICMP_PREDICATE;
+};
+
 namespace llvm {
 extern cl::opt<bool> CJPipeline;
 extern cl::opt<bool> DisableGCSupport;
@@ -125,7 +144,7 @@ struct PlaceBackedgeSafepointsImpl : public FunctionPass {
   /// The output of the pass - gives a list of each backedge (described by
   /// pointing at the branch) which need a poll inserted.
   std::vector<Instruction *> PollLocations;
-  SmallVector<PHINode *, 4> ReferenceScans;
+  SmallVector<CountedLoopStripInfo, 4> StripMinedLoops;
 
   /// True unless we're running spp-no-calls in which case we need to disable
   /// the call-dependent placement opts.
@@ -586,91 +605,305 @@ static void scanInlinedCode(Instruction *Start, Instruction *End,
   }
 }
 
-static constexpr unsigned ScanChunkBits = 10;
-
-// A poll in a small reference scan forces the array base to be relocated
-// and the barrier masks to be fetched on every iteration. Keep the scan
-// between polls small enough for the counted-loop budget.
-static PHINode *getReferenceScanIndex(Loop *L) {
+// Generalized counted-loop strip-mining (aligned with HotSpot/ZGC
+// LoopStripMiningIter): split an innermost call-free counted loop into an
+// unpolled inner chunk of at most 2^CJStripMineChunkBits iterations and an
+// outer backedge-only safepoint poll. Short dynamic loops (<= 2^ChunkBits)
+// execute zero safepoint polls, and CJBarrierLowering automatically hoists
+// ThreadGCData* / LoadBadMask into strip.chunk.
+static Optional<CountedLoopStripInfo>
+getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
+                            ScalarEvolution *SE) {
   BasicBlock *Pre = L->getLoopPreheader();
+  BasicBlock *Header = L->getHeader();
   BasicBlock *Latch = L->getLoopLatch();
-  if (!Pre || !Latch || !isa<BranchInst>(Pre->getTerminator()) ||
-      !L->isInnermost() || L->getNumBlocks() < 2 || L->getNumBlocks() > 6)
-    return nullptr;
-  PHINode *IV = L->getCanonicalInductionVariable();
-  ICmpInst *Cmp = L->getLatchCmpInst();
-  if (!IV || !IV->getType()->isIntegerTy(64) ||
-      !hasSingleElement(L->getHeader()->phis()) || !Cmp ||
-      !Cmp->isEquality() || !Cmp->hasOneUse() ||
-      Cmp->getParent() != Latch ||
-      Cmp->getOperand(0) != IV->getIncomingValueForBlock(Latch) ||
-      !L->isLoopInvariant(Cmp->getOperand(1)))
-    return nullptr;
-  auto *Br = cast<BranchInst>(Latch->getTerminator());
-  unsigned Backedge = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0;
-  if (Br->getSuccessor(Backedge) != L->getHeader() || !L->isLoopExiting(Latch))
-    return nullptr;
+  if (!Pre || !Header || !Latch || !L->isInnermost())
+    return None;
 
-  bool Found = false;
-  unsigned Size = 0;
+  Function *F = Header->getParent();
+  if (F->hasOptSize() || F->hasMinSize())
+    return None;
+
+  auto *PreBr = dyn_cast<BranchInst>(Pre->getTerminator());
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!PreBr || PreBr->isConditional() || !Br || !Br->isConditional() ||
+      !L->isLoopExiting(Latch))
+    return None;
+
+  unsigned BackedgeIdx = 0;
+  BasicBlock *Exit = nullptr;
+  if (Br->getSuccessor(0) == Header) {
+    BackedgeIdx = 0;
+    Exit = Br->getSuccessor(1);
+  } else if (Br->getSuccessor(1) == Header) {
+    BackedgeIdx = 1;
+    Exit = Br->getSuccessor(0);
+  } else {
+    return None;
+  }
+  if (L->contains(Exit))
+    return None;
+
+  if (Header->hasNPredecessorsOrMore(3))
+    return None;
+  for (PHINode &PN : Header->phis()) {
+    if (PN.getNumIncomingValues() != 2 || PN.getBasicBlockIndex(Pre) < 0 ||
+        PN.getBasicBlockIndex(Latch) < 0)
+      return None;
+  }
+
+  if (L->getNumBlocks() > 24)
+    return None;
+
+  unsigned NumInsts = 0;
   for (BasicBlock *BB : L->blocks()) {
-    if (BB->isEHPad() || !isa<BranchInst>(BB->getTerminator()))
-      return nullptr;
+    if (BB->isEHPad())
+      return None;
+    Instruction *Term = BB->getTerminator();
+    if (!isa<BranchInst>(Term) && !isa<SwitchInst>(Term))
+      return None;
     for (Instruction &I : *BB) {
-      if (++Size > 32 || I.mayWriteToMemory())
-        return nullptr;
-      if (!isa<CallBase>(I) || isa<DbgInfoIntrinsic>(I))
+      if (isa<DbgInfoIntrinsic>(I))
         continue;
-      auto *Read = dyn_cast<IntrinsicInst>(&I);
-      if (Found || !Read || Read->getIntrinsicID() != Intrinsic::cj_gcread_ref ||
-          BB != L->getHeader())
-        return nullptr;
-      auto *Slot = dyn_cast<GetElementPtrInst>(
-          Read->getArgOperand(cangjie::GCReadRef::FieldPtr));
-      if (!Slot || !Slot->isInBounds() ||
-          !L->isLoopInvariant(Slot->getPointerOperand()) ||
-          Slot->getOperand(Slot->getNumOperands() - 1) != IV)
-        return nullptr;
-      Found = true;
+      if (++NumInsts > 192)
+        return None;
+      if (auto *Call = dyn_cast<CallBase>(&I)) {
+        if (auto *CI = dyn_cast<CallInst>(Call))
+          if (CI->isInlineAsm())
+            return None;
+        if (!callsGCLeafFunction(Call, TLI))
+          return None;
+      }
     }
   }
-  return Found ? IV : nullptr;
+
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || !Cmp->hasOneUse() || Cmp->getParent() != Latch)
+    return None;
+
+  using namespace PatternMatch;
+  auto MatchNextIV = [&](Value *Cand, PHINode *&OutIV,
+                         bool &OutAscending) -> Instruction * {
+    auto *NextInst = dyn_cast<Instruction>(Cand);
+    if (!NextInst || !L->contains(NextInst->getParent()))
+      return nullptr;
+    Value *IVVal = nullptr;
+    const APInt *StepVal = nullptr;
+    bool Asc = true;
+    if (match(NextInst, m_c_Add(m_Value(IVVal), m_APInt(StepVal)))) {
+      if (StepVal->isOne())
+        Asc = true;
+      else if (StepVal->isAllOnes())
+        Asc = false;
+      else
+        return nullptr;
+    } else if (match(NextInst, m_Sub(m_Value(IVVal), m_APInt(StepVal)))) {
+      if (StepVal->isOne())
+        Asc = false;
+      else if (StepVal->isAllOnes())
+        Asc = true;
+      else
+        return nullptr;
+    } else {
+      return nullptr;
+    }
+    auto *IV = dyn_cast<PHINode>(IVVal);
+    if (!IV || IV->getParent() != Header ||
+        (!IV->getType()->isIntegerTy(32) && !IV->getType()->isIntegerTy(64)))
+      return nullptr;
+    if (IV->getIncomingValueForBlock(Latch) != NextInst)
+      return nullptr;
+    OutIV = IV;
+    OutAscending = Asc;
+    return NextInst;
+  };
+
+  PHINode *IV = nullptr;
+  bool IsAscending = true;
+  Instruction *Next = nullptr;
+  unsigned LimitOpIdx = 1;
+  ICmpInst::Predicate Pred = Cmp->getPredicate();
+
+  if (L->isLoopInvariant(Cmp->getOperand(1))) {
+    Next = MatchNextIV(Cmp->getOperand(0), IV, IsAscending);
+    LimitOpIdx = 1;
+  }
+  if (!Next && L->isLoopInvariant(Cmp->getOperand(0))) {
+    Next = MatchNextIV(Cmp->getOperand(1), IV, IsAscending);
+    LimitOpIdx = 0;
+    Pred = ICmpInst::getSwappedPredicate(Pred);
+  }
+  if (!Next)
+    return None;
+
+  ICmpInst::Predicate ContinuePred =
+      BackedgeIdx == 1 ? ICmpInst::getInversePredicate(Pred) : Pred;
+
+  bool ValidPred = false;
+  if (ContinuePred == ICmpInst::ICMP_NE) {
+    ValidPred = true;
+  } else if (IsAscending) {
+    ValidPred = (ContinuePred == ICmpInst::ICMP_SLT ||
+                 ContinuePred == ICmpInst::ICMP_SLE ||
+                 ContinuePred == ICmpInst::ICMP_ULT ||
+                 ContinuePred == ICmpInst::ICMP_ULE);
+  } else {
+    ValidPred = (ContinuePred == ICmpInst::ICMP_SGT ||
+                 ContinuePred == ICmpInst::ICMP_SGE ||
+                 ContinuePred == ICmpInst::ICMP_UGT ||
+                 ContinuePred == ICmpInst::ICMP_UGE);
+  }
+  if (!ValidPred)
+    return None;
+
+  CountedLoopStripInfo Info;
+  Info.Pre = Pre;
+  Info.Header = Header;
+  Info.Latch = Latch;
+  Info.IV = IV;
+  Info.Next = Next;
+  Info.Cmp = Cmp;
+  Info.LimitOpIdx = LimitOpIdx;
+  Info.IsAscending = IsAscending;
+  Info.ContinuePred = ContinuePred;
+  if (SE && (ContinuePred == ICmpInst::ICMP_SLT ||
+             ContinuePred == ICmpInst::ICMP_ULT ||
+             ContinuePred == ICmpInst::ICMP_SGT ||
+             ContinuePred == ICmpInst::ICMP_UGT)) {
+    Value *Init = IV->getIncomingValueForBlock(Pre);
+    Value *Limit = Cmp->getOperand(LimitOpIdx);
+    Info.EntryGuarded = SE->isLoopEntryGuardedByCond(
+        L, ContinuePred, SE->getSCEV(Init), SE->getSCEV(Limit));
+  }
+  return Info;
 }
 
-static void stripMineReferenceScan(PHINode *IV) {
-  BasicBlock *Header = IV->getParent();
-  unsigned Entry = isa<ConstantInt>(IV->getIncomingValue(0)) ? 0 : 1;
-  BasicBlock *Pre = IV->getIncomingBlock(Entry);
-  BasicBlock *Latch = IV->getIncomingBlock(1 - Entry);
-  Value *Next = IV->getIncomingValue(1 - Entry);
+static Instruction *stripMineCountedLoop(const CountedLoopStripInfo &Info) {
+  BasicBlock *Pre = Info.Pre;
+  BasicBlock *Header = Info.Header;
+  BasicBlock *Latch = Info.Latch;
   auto *Br = cast<BranchInst>(Latch->getTerminator());
-  auto *Cmp = cast<ICmpInst>(Br->getCondition());
+  DebugLoc DL = Br->getDebugLoc();
+
+  struct SavedPhi {
+    PHINode *PN;
+    Value *PreVal;
+    Value *LatchVal;
+  };
+  SmallVector<SavedPhi, 8> SavedPhis;
+  for (PHINode &PN : Header->phis()) {
+    SavedPhis.push_back({&PN, PN.getIncomingValueForBlock(Pre),
+                         PN.getIncomingValueForBlock(Latch)});
+  }
 
   IRBuilder<> B(Pre->getTerminator());
-  Value *Limit = B.CreateFreeze(Cmp->getOperand(1), "scan.limit");
-  Cmp->setOperand(1, Limit);
-  BasicBlock *Chunk = Pre->splitBasicBlock(Pre->getTerminator(), "scan.chunk");
-  BasicBlock *Poll = Latch->splitBasicBlock(Br, "scan.poll");
-  Cmp->moveBefore(Br);
-  Br->replaceSuccessorWith(Header, Chunk);
-  B.SetInsertPoint(Chunk->getTerminator());
-  PHINode *Start = B.CreatePHI(IV->getType(), 2, "scan.start");
-  Start->addIncoming(B.getInt64(0), Pre);
-  Start->addIncoming(Next, Poll);
-  IV->setIncomingValue(Entry, Start);
-  IV->setIncomingBlock(1 - Entry, Latch);
+  B.SetCurrentDebugLocation(DL);
+  for (SavedPhi &SP : SavedPhis) {
+    if (SP.PN == Info.IV && !isa<ConstantInt>(SP.PreVal))
+      SP.PreVal = B.CreateFreeze(SP.PreVal, "strip.init");
+  }
+  Value *Limit = Info.Cmp->getOperand(Info.LimitOpIdx);
+  Value *FrozenLimit = B.CreateFreeze(Limit, "strip.limit");
+  Info.Cmp->setOperand(Info.LimitOpIdx, FrozenLimit);
 
-  // Zero is a full wrap for an equality latch. Compare inclusive last
-  // indices so even that case polls every 1024 iterations. Each new chunk
-  // starts at a multiple of 1024, including the first.
-  Value *Last = B.CreateSub(Limit, B.getInt64(1));
-  Value *ChunkLast = B.CreateOr(Start, B.getInt64((1u << ScanChunkBits) - 1));
-  Value *End = B.CreateBinaryIntrinsic(Intrinsic::umin, Last, ChunkLast);
-  Value *Stop = B.CreateAdd(End, B.getInt64(1), "scan.stop");
+  BasicBlock *Chunk = Pre->splitBasicBlock(Pre->getTerminator(), "strip.chunk");
+  BasicBlock *Poll = Latch->splitBasicBlock(Br, "strip.poll");
+  Info.Cmp->moveBefore(Br);
+
+  BasicBlock *PollBackedge = BasicBlock::Create(
+      Header->getContext(), "strip.poll.backedge", Header->getParent(),
+      Poll->getNextNode());
+  BranchInst *BackedgeBr = BranchInst::Create(Chunk, PollBackedge);
+  BackedgeBr->setDebugLoc(DL);
+  unsigned PollBackedgeIdx = Br->getSuccessor(0) == Header ? 0 : 1;
+  Br->replaceSuccessorWith(Header, PollBackedge);
+  MDBuilder MDB(Header->getContext());
+  // Mark strip.poll -> strip.poll.backedge cold so register allocation and
+  // block placement keep spills/reloads inside strip.poll.backedge rather than
+  // hoisting them into strip.chunk on the fast path of short loops.
+  Br->setMetadata(LLVMContext::MD_prof,
+                  MDB.createBranchWeights(PollBackedgeIdx == 0 ? 1 : 1000,
+                                          PollBackedgeIdx == 0 ? 1000 : 1));
+
+  B.SetInsertPoint(Chunk->getTerminator());
+  B.SetCurrentDebugLocation(DL);
+  PHINode *Start = nullptr;
+  for (SavedPhi &SP : SavedPhis) {
+    Twine Name = SP.PN == Info.IV ? Twine("strip.start")
+                                  : Twine(SP.PN->getName(), ".strip");
+    PHINode *OuterPN = B.CreatePHI(SP.PN->getType(), 2, Name);
+    OuterPN->addIncoming(SP.PreVal, Pre);
+    OuterPN->addIncoming(SP.LatchVal, PollBackedge);
+    if (SP.PN == Info.IV)
+      Start = OuterPN;
+
+    // splitBasicBlock updated Header PHI incoming blocks from (Pre, Latch) to
+    // (Chunk, Poll). Rewire them to (Chunk -> OuterPN, Latch -> LatchVal).
+    SP.PN->setIncomingValueForBlock(Chunk, OuterPN);
+    SP.PN->setIncomingBlock(SP.PN->getBasicBlockIndex(Poll), Latch);
+  }
+  assert(Start && "IV must be among Header PHIs");
+
+  // Overflow-safe modular chunk bound Stop (zero nsw/nuw assumptions):
+  // Let FirstNext = Start +/- 1 (mod 2^W) be Next on iteration 1 of the chunk.
+  // Compute Step in [0, ChunkSize - 1] such that the inner loop runs
+  // m = Step + 1 iterations (1 <= m <= min(ChunkSize, k*)) where k* is the
+  // exact exit iteration of the original loop (or infinity for non-terminating
+  // bounds such as SLE with INT_MAX / ULE with UINT_MAX).
+  Type *IVTy = Info.IV->getType();
+  uint64_t ChunkSize = 1ULL << CJStripMineChunkBits;
+  Constant *One = ConstantInt::get(IVTy, 1);
+  Constant *Zero = ConstantInt::get(IVTy, 0);
+
+  Value *FirstNext = Info.IsAscending
+                         ? B.CreateAdd(Start, One, "strip.first")
+                         : B.CreateSub(Start, One, "strip.first");
+  Value *RawDist = Info.IsAscending
+                       ? B.CreateSub(FrozenLimit, FirstNext, "strip.dist")
+                       : B.CreateSub(FirstNext, FrozenLimit, "strip.dist");
+  Value *Step = nullptr;
+  if (Info.ContinuePred == ICmpInst::ICMP_NE || Info.EntryGuarded) {
+    // For ICMP_NE, or for strict inequalities where entry is guarded by
+    // ContinuePred(Init, Limit) (and strip.poll guarantees ContinuePred(Next,
+    // Limit) on every chunk backedge), Start satisfies ContinuePred(Start,
+    // Limit) so FirstNext never passes Limit and RawDist is exact without a
+    // runtime InRange select.
+    Step = B.CreateBinaryIntrinsic(Intrinsic::umin, RawDist,
+                                   ConstantInt::get(IVTy, ChunkSize - 1),
+                                   nullptr, "strip.step");
+  } else if (Info.ContinuePred == ICmpInst::ICMP_SLT ||
+             Info.ContinuePred == ICmpInst::ICMP_ULT ||
+             Info.ContinuePred == ICmpInst::ICMP_SGT ||
+             Info.ContinuePred == ICmpInst::ICMP_UGT) {
+    Value *InRange = B.CreateICmp(Info.ContinuePred, FirstNext, FrozenLimit);
+    Value *Clamped = B.CreateBinaryIntrinsic(
+        Intrinsic::umin, RawDist, ConstantInt::get(IVTy, ChunkSize - 1));
+    Step = B.CreateSelect(InRange, Clamped, Zero, "strip.step");
+  } else {
+    // Non-strict inequalities (SLE, ULE, SGE, UGE): clamp RawDist to
+    // ChunkSize - 2 and add 1 so even Limit == INT_MAX / UINT_MAX / INT_MIN /
+    // 0 never wraps and still polls every ChunkSize iterations.
+    Value *InRange = B.CreateICmp(Info.ContinuePred, FirstNext, FrozenLimit);
+    Value *Clamped = B.CreateBinaryIntrinsic(
+        Intrinsic::umin, RawDist, ConstantInt::get(IVTy, ChunkSize - 2));
+    Value *StepIn = B.CreateAdd(Clamped, One);
+    Step = B.CreateSelect(InRange, StepIn, Zero, "strip.step");
+  }
+  Value *Stop = Info.IsAscending ? B.CreateAdd(FirstNext, Step, "strip.stop")
+                                 : B.CreateSub(FirstNext, Step, "strip.stop");
+
   Instruction *Jump = Latch->getTerminator();
   B.SetInsertPoint(Jump);
-  B.CreateCondBr(B.CreateICmpEQ(Next, Stop), Poll, Header);
+  B.SetCurrentDebugLocation(DL);
+  // Keep inner-latch backedge weight modest (matching typical loop heuristic)
+  // so cold slow paths inside the inner loop (e.g. ZGC barrier slow paths)
+  // do not appear hot enough for GreedyRA to hoist their spills into the
+  // preheader.
+  Value *ChunkDone = B.CreateICmpEQ(Info.Next, Stop, "strip.done");
+  B.CreateCondBr(ChunkDone, Poll, Header, MDB.createBranchWeights(1, 15));
   Jump->eraseFromParent();
+
+  return BackedgeBr;
 }
 
 bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
@@ -726,9 +959,19 @@ bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
     }
 
     if (CJPipeline && !SplitBackedge && !AllBackedges && !InvokeGC &&
-        TripWidth >= ScanChunkBits && isCangjieFunc(Header->getParent()))
-      if (PHINode *Index = getReferenceScanIndex(L))
-        ReferenceScans.push_back(Index);
+        CJStripMineChunkBits > 0 && CJStripMineChunkBits <= 30 &&
+        TripWidth >= CJStripMineChunkBits &&
+        isCangjieFunc(Header->getParent())) {
+      if (Optional<CountedLoopStripInfo> Info =
+              getStripMineableCountedLoop(L, *TLI, SE)) {
+        // Keep strip-mined loops out of PollLocations during loop analysis:
+        // their poll lives only on strip.poll.backedge (not on exit), so an
+        // enclosing parent loop must retain its own safepoint poll for
+        // bounded TTSP.
+        StripMinedLoops.push_back(*Info);
+        continue;
+      }
+    }
 
     // Safepoint insertion would involve creating a new basic block (as the
     // target of the current backedge) which does the safepoint (of all live
@@ -928,16 +1171,18 @@ static bool placeSafepoint(Function &F, const TargetLibraryInfo &TLI,
     FPM.add(PBS);
     FPM.run(F);
 
-    // Finish all loop and dominance queries before changing the CFG. The
-    // original latch terminator remains the polling location.
-    for (PHINode *Index : PBS->ReferenceScans)
-      stripMineReferenceScan(Index);
+    auto &PollLocations = PBS->PollLocations;
+
+    // Finish all loop and dominance queries before changing the CFG. Each
+    // strip-mined loop places its poll exclusively on strip.poll.backedge.
+    for (const CountedLoopStripInfo &Info : PBS->StripMinedLoops) {
+      PollLocations.push_back(stripMineCountedLoop(Info));
+      Modified = true;
+    }
 
     // We preserve dominance information when inserting the poll, otherwise
     // we'd have to recalculate this on every insert
     DT.recalculate(F);
-
-    auto &PollLocations = PBS->PollLocations;
 
     auto OrderByBBName = [](Instruction *a, Instruction *b) {
       return a->getParent()->getName() < b->getParent()->getName();
