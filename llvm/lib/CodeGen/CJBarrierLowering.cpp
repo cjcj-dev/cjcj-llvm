@@ -2377,9 +2377,13 @@ static void analyzeSlotDomainLeaders(
       }
     }
     for (Instruction *DeadHit : ReplacedInteriorHits) {
-      bool StillReferenced = llvm::any_of(
-          Domains.InteriorHits,
-          [&](const auto &KV) { return KV.second == DeadHit; });
+      bool StillReferenced =
+          llvm::any_of(Domains.InteriorHits,
+                       [&](const auto &KV) { return KV.second == DeadHit; }) ||
+          llvm::any_of(Domains.LoopDomains,
+                       [&](const auto &KV) { return KV.second == DeadHit; }) ||
+          llvm::any_of(Plans,
+                       [&](const VersionPlan &P) { return P.Hit == DeadHit; });
       if (!StillReferenced)
         RecursivelyDeleteTriviallyDeadInstructions(DeadHit);
     }
