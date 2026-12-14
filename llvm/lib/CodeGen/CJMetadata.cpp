@@ -638,24 +638,34 @@ void CJMetadataInfo::emitMethodInfoTable() {
     OS.emitLabel(Context.getOrCreateSymbol(".Lcjinit_end"));
   }
 
-  OS.switchSection(TD[MethodInfoTableIdx].TableSection);
-  if (TT.isOSBinFormatMachO())
-    // 8: align size, 8 bytes
-    OS.emitValueToAlignment(8);
+  const bool PerFuncELF =
+      TT.isOSBinFormatELF() && AP.TM.getFunctionSections();
+  auto EmitNonComdatMethod = [&](const auto &Method) {
+    const MCSymbol *FuncSym = std::get<0>(Method);
+    if (PerFuncELF) {
+      MCSection *MethodSec = Context.getELFSection(
+          ".cjmetadata.methodinfo." + FuncSym->getName(), ELF::SHT_PROGBITS,
+          ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      OS.switchSection(MethodSec);
+      OS.emitValueToAlignment(4);
+    }
+    // 0: FuncName symbol, 1 : FuncBegin symbol
+    emitDatas(FuncSym, std::get<1>(Method),
+              // 2: FuncEnd symbol, 3: funcNumber
+              std::get<2>(Method), std::get<3>(Method));
+  };
+  if (!PerFuncELF) {
+    OS.switchSection(TD[MethodInfoTableIdx].TableSection);
+    if (TT.isOSBinFormatMachO())
+      // 8: align size, 8 bytes
+      OS.emitValueToAlignment(8);
+  }
   // Emit Method info section.
-  for (const auto &Method : MethodTable) {
-    // 0: FuncName symbol, 1 : FuncBegin symbol
-    emitDatas(std::get<0>(Method), std::get<1>(Method),
-              // 2: FuncEnd symbol, 3: funcNumber
-              std::get<2>(Method), std::get<3>(Method));
-  }
+  for (const auto &Method : MethodTable)
+    EmitNonComdatMethod(Method);
   // Emit cj-init Method info section.
-  for (const auto &Method : InitMethodTable) {
-    // 0: FuncName symbol, 1 : FuncBegin symbol
-    emitDatas(std::get<0>(Method), std::get<1>(Method),
-              // 2: FuncEnd symbol, 3: funcNumber
-              std::get<2>(Method), std::get<3>(Method));
-  }
+  for (const auto &Method : InitMethodTable)
+    EmitNonComdatMethod(Method);
   // Emit Comdat Method info section.
   for (const auto &Method : ComdatMethodTable) {
     const Function *F = std::get<4>(Method);
@@ -678,6 +688,8 @@ void CJMetadataInfo::emitMethodInfoTable() {
       report_fatal_error("unsupport object format!");
     }
     OS.switchSection(CJComdatMethodInfoSection);
+    if (PerFuncELF)
+      OS.emitValueToAlignment(4);
     emitDatas(std::get<0>(Method), std::get<1>(Method), std::get<2>(Method),
               std::get<3>(Method));
   }
@@ -878,7 +890,8 @@ void CJMetadataInfo::emitSDKVersion() {
 }
 
 void CJMetadataInfo::emitStackMaps() {
-  OS.switchSection(TD[StackMapTableIdx].TableSection);
+  if (!(TT.isOSBinFormatELF() && AP.TM.getFunctionSections()))
+    OS.switchSection(TD[StackMapTableIdx].TableSection);
   SM.emitCangjieStackMaps(OS);
 }
 
@@ -943,12 +956,26 @@ void CJMetadataInfo::emitStringPoolTable() {
   if (String2Symbol.empty())
     return;
 
-  // method name items
-  OS.switchSection(TD[StringPoolTableIdx].TableSection);
-  // 8: align size, 8 bytes
-  OS.emitValueToAlignment(8);
+  const bool PerFuncELF =
+      TT.isOSBinFormatELF() && AP.TM.getFunctionSections();
+  if (!PerFuncELF) {
+    // method name items
+    OS.switchSection(TD[StringPoolTableIdx].TableSection);
+    // 8: align size, 8 bytes
+    OS.emitValueToAlignment(8);
+  }
   for (auto Itr = String2Symbol.begin(), ItrEnd = String2Symbol.end();
        Itr != ItrEnd; ++Itr) {
+    if (PerFuncELF) {
+      StringRef SymName = Itr->second->getName();
+      StringRef Idx = SymName.startswith(StrPool)
+                          ? SymName.drop_front(StrPool.size())
+                          : SymName;
+      MCSection *StrSec = Context.getELFSection(
+          ".cjmetadata.stringpool." + Idx, ELF::SHT_PROGBITS,
+          ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      OS.switchSection(StrSec);
+    }
     OS.emitLabel(Itr->second);
     // append '\0' then emit stringRef
     OS.emitBytes(StringRef(Itr->first.c_str(), Itr->first.length() + 1));

@@ -10,6 +10,7 @@
 #include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/GCMetadata.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -22,6 +23,7 @@
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/Comdat.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Instructions.h"
@@ -31,7 +33,9 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCStreamer.h"
+#include "llvm/Target/TargetMachine.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -1274,9 +1278,28 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
   MCContext &OutContext = OS.getContext();
   unsigned CSIdxStart = 0;
   unsigned CSIdxEnd = 0;
-  const Triple TT(AP.MMI->getModule()->getTargetTriple());
+  const Module *M = AP.MMI->getModule();
+  const Triple TT(M->getTargetTriple());
   bool IsWindows = TT.isOSWindows();
+  bool PerFuncELF = TT.isOSBinFormatELF() && AP.TM.getFunctionSections();
   for (auto const &FR : FnInfos) {
+    if (PerFuncELF) {
+      const Function *F = M->getFunction(FR.first->getName());
+      MCSection *StackMapSec = nullptr;
+      if (F && F->hasComdat()) {
+        StringRef Group = F->getComdat()->getName();
+        bool IsComdat = F->getComdat()->getSelectionKind() == Comdat::Any;
+        StackMapSec = OutContext.getELFSection(
+            ".cjmetadata.stackmap." + FR.first->getName(), ELF::SHT_PROGBITS,
+            ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GROUP, 0, Group,
+            IsComdat);
+      } else {
+        StackMapSec = OutContext.getELFSection(
+            ".cjmetadata.stackmap." + FR.first->getName(), ELF::SHT_PROGBITS,
+            ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      }
+      OS.switchSection(StackMapSec);
+    }
     MCSymbol *StackmapFunction =
         OutContext.getOrCreateSymbol(".Lstack_map." + FR.first->getName());
     OS.emitLabel(StackmapFunction);
