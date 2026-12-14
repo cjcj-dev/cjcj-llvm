@@ -18,10 +18,14 @@
 #include "llvm/Transforms/Scalar/CJRuntimeLowering.h"
 
 #include "llvm/ADT/Optional.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -296,50 +300,197 @@ struct LowerGetFieldOffset {
   }
 };
 
-struct EscapeScope {
-  Function &F;
-  DenseSet<Value *> Data;
-
-  explicit EscapeScope(Function &F) : F(F) {
-    for (Instruction &I : instructions(F)) {
-      if (CallBase *CI = dyn_cast<CallBase>(&I)) {
-        visitCallBase(CI);
-      } else if (StoreInst *SI = dyn_cast<StoreInst>(&I)) {
-        visitStoreInst(SI);
-      } else if (ReturnInst *RI = dyn_cast<ReturnInst>(&I)) {
-        visitReturnInst(RI);
-      }
+static bool canBlockReach(const BasicBlock *From, const BasicBlock *Target) {
+  if (From == Target)
+    return true;
+  SmallVector<const BasicBlock *, 16> Worklist;
+  SmallPtrSet<const BasicBlock *, 32> Visited;
+  Visited.insert(From);
+  for (const BasicBlock *Succ : successors(From)) {
+    if (Succ == Target)
+      return true;
+    if (Visited.insert(Succ).second)
+      Worklist.push_back(Succ);
+  }
+  while (!Worklist.empty()) {
+    const BasicBlock *BB = Worklist.pop_back_val();
+    for (const BasicBlock *Succ : successors(BB)) {
+      if (Succ == Target)
+        return true;
+      if (Visited.insert(Succ).second)
+        Worklist.push_back(Succ);
     }
   }
+  return false;
+}
 
-  bool isEscaped(Value *V) { return Data.contains(V); }
+static bool isNonEscapingIntrinsicUse(const IntrinsicInst *II, const Use &U) {
+  Intrinsic::ID ID = II->getIntrinsicID();
+  // llvm.assume carries non-capturing pointer annotations in operand bundles.
+  if (ID == Intrinsic::assume)
+    return true;
+  if (!II->isArgOperand(&U))
+    return false;
+  unsigned ArgNo = II->getArgOperandNo(&U);
+  switch (ID) {
+  default:
+    // Fail closed: any intrinsic operand not explicitly proven non-escaping is
+    // treated as escaped (including cj_gcwrite_ref arg 0, cj_gcwrite_static_ref
+    // arg 0, cj_atomic_*, cj_throw_exception, cj_create_export_handle,
+    // cj_array_copy_*, cj_blackhole, etc.).
+    return false;
+  case Intrinsic::dbg_declare:
+  case Intrinsic::dbg_value:
+  case Intrinsic::dbg_addr:
+  case Intrinsic::dbg_label:
+  case Intrinsic::lifetime_start:
+  case Intrinsic::lifetime_end:
+    return true;
+  case Intrinsic::invariant_start:
+    return ArgNo == 1;
+  case Intrinsic::invariant_end:
+    return ArgNo == 2;
+  case Intrinsic::memset:
+  case Intrinsic::cj_memset:
+    return ArgNo == 0;
+  case Intrinsic::memcpy:
+  case Intrinsic::memmove:
+  case Intrinsic::cj_copy_no_ref_struct:
+    return ArgNo == 0 || ArgNo == 1;
+  case Intrinsic::cj_gcread_ref:
+  case Intrinsic::cj_gcread_weakref:
+    return ArgNo == cangjie::GCReadRef::BaseObj ||
+           ArgNo == cangjie::GCReadRef::FieldPtr;
+  case Intrinsic::cj_gcread_static_ref:
+    return ArgNo == cangjie::GCReadStaticRef::Ptr;
+  case Intrinsic::cj_gcread_struct:
+    return ArgNo == cangjie::GCReadStruct::Dst ||
+           ArgNo == cangjie::GCReadStruct::BaseObj ||
+           ArgNo == cangjie::GCReadStruct::Src;
+  case Intrinsic::cj_gcread_static_struct:
+    return ArgNo == cangjie::GCReadStaticStruct::Dst ||
+           ArgNo == cangjie::GCReadStaticStruct::Src;
+  case Intrinsic::cj_gcread_generic:
+    return ArgNo == cangjie::GCReadGeneric::DstPtr ||
+           ArgNo == cangjie::GCReadGeneric::BaseObj ||
+           ArgNo == cangjie::GCReadGeneric::SrcPtr;
+  case Intrinsic::cj_gcread_generic_payload:
+    return ArgNo == 0 || ArgNo == 1;
+  case Intrinsic::cj_gcwrite_ref:
+    // Arg 0 (Val) stores the pointer itself into an object field -> escaped.
+    return ArgNo == cangjie::GCWriteRef::BaseObj ||
+           ArgNo == cangjie::GCWriteRef::FieldPtr;
+  case Intrinsic::cj_gcwrite_static_ref:
+    // Arg 0 (Val) stores the pointer itself into a static root -> escaped.
+    return ArgNo == cangjie::GCWriteStaticRef::Ptr;
+  case Intrinsic::cj_gcwrite_struct:
+    return ArgNo == cangjie::GCWriteStruct::BaseObj ||
+           ArgNo == cangjie::GCWriteStruct::Dst ||
+           ArgNo == cangjie::GCWriteStruct::Src;
+  case Intrinsic::cj_gcwrite_static_struct:
+    return ArgNo == cangjie::GCWriteStaticStruct::Dst ||
+           ArgNo == cangjie::GCWriteStaticStruct::Src;
+  case Intrinsic::cj_gcwrite_generic:
+    return ArgNo == cangjie::GCWriteGeneric::BaseObj ||
+           ArgNo == cangjie::GCWriteGeneric::DstPtr ||
+           ArgNo == cangjie::GCWriteGeneric::SrcPtr;
+  case Intrinsic::cj_gcwrite_generic_payload:
+    return ArgNo == 0 || ArgNo == 1;
+  case Intrinsic::cj_assign_generic:
+    return ArgNo == cangjie::AssignGeneric::DstPtr ||
+           ArgNo == cangjie::AssignGeneric::SrcPtr;
+  case Intrinsic::cj_get_obj_klass:
+  case Intrinsic::cj_is_tupletype_of:
+    return ArgNo == 0;
+  }
+}
 
-  void visitCallBase(CallBase *CI) {
-    if (isa<IntrinsicInst>(CI))
-      return;
+// Fail-closed def-use escape analysis for llvm.cj.alloca.generic.
+// Any pointer (or aggregate carrying it) that can escape into heap/global
+// memory, a non-sret call, a return/throw, an unrecognized intrinsic, or a
+// loop-carried PHI aliasing the hoisted entry alloca is conservatively marked
+// escaped so the allocation remains on the GC heap.
+static bool isAllocaGenericEscaped(CallBase *Root) {
+  const BasicBlock *RootBB = Root->getParent();
+  SmallVector<Value *, 16> Worklist;
+  SmallPtrSet<Value *, 32> Visited;
+  Worklist.push_back(Root);
+  Visited.insert(Root);
 
-    for (unsigned Idx = 0; Idx < CI->arg_size(); Idx++) {
-      if (CI->paramHasAttr(Idx, Attribute::StructRet))
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    for (Use &U : V->uses()) {
+      auto *Usr = dyn_cast<Instruction>(U.getUser());
+      if (!Usr)
+        return true;
+
+      if (isa<BitCastInst>(Usr) || isa<AddrSpaceCastInst>(Usr) ||
+          isa<FreezeInst>(Usr) || isa<InsertValueInst>(Usr) ||
+          isa<ExtractValueInst>(Usr)) {
+        if (Visited.insert(Usr).second)
+          Worklist.push_back(Usr);
+        continue;
+      }
+
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(Usr)) {
+        if (U.getOperandNo() != GetElementPtrInst::getPointerOperandIndex())
+          return true;
+        if (Visited.insert(GEP).second)
+          Worklist.push_back(GEP);
+        continue;
+      }
+
+      if (auto *PN = dyn_cast<PHINode>(Usr)) {
+        // replaceWithAlloca hoists a single AllocaInst to the entry block; a
+        // PHI whose block can reach the allocation site can carry a prior
+        // iteration's box across re-initialization of the same stack slot.
+        if (canBlockReach(PN->getParent(), RootBB))
+          return true;
+        if (Visited.insert(PN).second)
+          Worklist.push_back(PN);
+        continue;
+      }
+
+      if (auto *SI = dyn_cast<SelectInst>(Usr)) {
+        if (U.getOperandNo() == 0)
+          return true;
+        if (Visited.insert(SI).second)
+          Worklist.push_back(SI);
+        continue;
+      }
+
+      if (isa<LoadInst>(Usr) || isa<ICmpInst>(Usr))
         continue;
 
-      Value *Arg = CI->getArgOperand(Idx);
-      if (isGCPtr(Arg))
-        Data.insert(Arg->stripPointerCasts());
+      if (auto *SI = dyn_cast<StoreInst>(Usr)) {
+        // Storing *into* the alloca (pointer operand) is non-escaping; storing
+        // the alloca pointer *as a value* into any slot escapes it.
+        if (U.getOperandNo() != StoreInst::getPointerOperandIndex())
+          return true;
+        continue;
+      }
+
+      if (auto *II = dyn_cast<IntrinsicInst>(Usr)) {
+        if (!isNonEscapingIntrinsicUse(II, U))
+          return true;
+        continue;
+      }
+
+      if (auto *CB = dyn_cast<CallBase>(Usr)) {
+        if (isa<CallBrInst>(CB) || !CB->isArgOperand(&U))
+          return true;
+        if (!CB->paramHasAttr(CB->getArgOperandNo(&U), Attribute::StructRet))
+          return true;
+        continue;
+      }
+
+      // Fail closed on all other users (ReturnInst, ResumeInst, PtrToIntInst,
+      // AtomicRMWInst, AtomicCmpXchgInst, etc.).
+      return true;
     }
   }
-
-  void visitStoreInst(StoreInst *SI) {
-    Value *V = SI->getValueOperand();
-    if (isGCPtr(V))
-      Data.insert(V->stripPointerCasts());
-  }
-
-  void visitReturnInst(ReturnInst *RI) {
-    Value *V = RI->getReturnValue();
-    if (V != nullptr && isGCPtr(V))
-      Data.insert(V->stripPointerCasts());
-  }
-};
+  return false;
+}
 
 /// lowering Cangjie intrinsic functions.
 class CJIntrinsicLowering {
@@ -465,8 +616,8 @@ public:
   }
 
   // llvm.cj.alloca.generic(TypeInfo* ti, i64 size)
-  void replaceAllocaGeneric(CallBase *CI, EscapeScope &ES) {
-    if (replaceWithAlloca(CI, ES)) {
+  void replaceAllocaGeneric(CallBase *CI) {
+    if (replaceWithAlloca(CI)) {
       return;
     }
     replaceWithRuntimeFunc(CI, false, true);
@@ -475,7 +626,7 @@ public:
   }
 
   // llvm.cj.alloca.generic(TypeInfo* ti, i64 size)
-  void replaceAllocaLocalGeneric(CallBase *CI, EscapeScope &ES) {
+  void replaceAllocaLocalGeneric(CallBase *CI) {
     replaceWithRuntimeFunc(CI, false, true);
     CI->addRetAttr(Attribute::NoAlias);
     setMetadata(CI, "new_gen");
@@ -1114,8 +1265,8 @@ private:
 
   // If the size is constant and typeinfo is known in alloca.generic, and
   // this alloca.generic is not escaped, we replace it with a alloca inst.
-  bool replaceWithAlloca(CallBase *CI, EscapeScope &ES) {
-    if (ES.isEscaped(CI))
+  bool replaceWithAlloca(CallBase *CI) {
+    if (isAllocaGenericEscaped(CI))
       return false;
 
     auto *SizeOp = dyn_cast<ConstantInt>(CI->getArgOperand(1));
@@ -1400,7 +1551,6 @@ static bool lowerNativeCopyEarly(CallBase *Call) {
 
 static bool runtimeLoweringFunc(Function &F, CJIntrinsicLowering &Lowering) {
   bool Changed = false;
-  EscapeScope ES(F);
 
   for (auto I = inst_begin(F); I != inst_end(F);) {
     Instruction *Inst = &*I++;
@@ -1525,7 +1675,7 @@ static bool runtimeLoweringFunc(Function &F, CJIntrinsicLowering &Lowering) {
     }
     case Intrinsic::cj_alloca_generic:
       Lowering.setHeapMallocSizeAlign(CI);
-      Lowering.replaceAllocaGeneric(CI, ES);
+      Lowering.replaceAllocaGeneric(CI);
       Changed = true;
       break;
     case Intrinsic::cj_malloc_array:
@@ -1545,7 +1695,7 @@ static bool runtimeLoweringFunc(Function &F, CJIntrinsicLowering &Lowering) {
     }
     case Intrinsic::cj_alloca_local_generic:
       Lowering.setHeapMallocSizeAlign(CI);
-      Lowering.replaceAllocaLocalGeneric(CI, ES);
+      Lowering.replaceAllocaLocalGeneric(CI);
       Changed = true;
       break;
     case Intrinsic::cj_malloc_local_array:
