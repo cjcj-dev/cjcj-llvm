@@ -882,6 +882,32 @@ static Value *stripBitCastsAndSameObjRelocs(Value *V) {
   return V;
 }
 
+static bool isFreshAllocCall(const CallBase *CB) {
+  Intrinsic::ID ID = CB->getIntrinsicID();
+  switch (ID) {
+  case Intrinsic::cj_malloc_object:
+  case Intrinsic::cj_malloc_array:
+  case Intrinsic::cj_malloc_array_generic:
+  case Intrinsic::cj_malloc_local_object:
+  case Intrinsic::cj_malloc_local_array:
+  case Intrinsic::cj_malloc_local_array_generic:
+    return true;
+  default:
+    break;
+  }
+  const Function *Callee = CB->getCalledFunction();
+  if (!Callee)
+    return false;
+  StringRef Name = Callee->getName();
+  return Callee->hasFnAttribute("cj-heapmalloc") ||
+         isNewMallocCall(const_cast<CallBase *>(CB)) ||
+         Name == "CJ_MCC_NewWeakRefObject" ||
+         Name == "CJ_MCC_NewAndInitEnumTupleObject" ||
+         Name == "CJ_MCC_NewArrayGeneric" || Name == "CJ_MCC_NewLocalObject" ||
+         Name == "CJ_MCC_NewLocalArray" ||
+         Name == "CJ_MCC_NewLocalArrayGeneric";
+}
+
 static bool isNonClobberingHelperCall(const CallBase *CB) {
   const Function *Callee = CB->getCalledFunction();
   if (!Callee)
@@ -893,13 +919,9 @@ static bool isNonClobberingHelperCall(const CallBase *CB) {
   if (Name == "CJ_MCC_HandleSafepoint" || Name == "CJ_MCC_StackCheck" ||
       Callee->hasFnAttribute("gc-safepoint"))
     return true;
-  // Pure heap allocators only allocate/zero new objects and never write user
-  // globals.
-  if (Callee->hasFnAttribute("cj-heapmalloc") ||
-      isNewMallocCall(const_cast<CallBase *>(CB)) ||
-      Name == "CJ_MCC_NewWeakRefObject" ||
-      Name == "CJ_MCC_NewAndInitEnumTupleObject" ||
-      Name == "CJ_MCC_NewArrayGeneric")
+  // Pure object/array allocators only allocate/zero fresh objects and never
+  // write user globals.
+  if (isFreshAllocCall(CB))
     return true;
   if (Name == "CJ_MCC_IsSubType" || Name == "CJ_MCC_IsTupleTypeOf" ||
       Name == "CJ_MCC_IsInstanceOf")
@@ -915,14 +937,8 @@ static bool isValueKnownNonNull(Value *V) {
   if (auto *CB = dyn_cast<CallBase>(V)) {
     if (CB->hasRetAttr(Attribute::NonNull))
       return true;
-    if (const Function *Callee = CB->getCalledFunction()) {
-      StringRef Name = Callee->getName();
-      if (isNewMallocCall(const_cast<CallBase *>(CB)) ||
-          Name == "CJ_MCC_NewWeakRefObject" ||
-          Name == "CJ_MCC_NewAndInitEnumTupleObject" ||
-          Name == "CJ_MCC_NewArrayGeneric")
-        return true;
-    }
+    if (isFreshAllocCall(CB))
+      return true;
   }
   return false;
 }
@@ -938,6 +954,92 @@ static bool rangesDisjoint(int64_t AOff, uint64_t ASize, int64_t BOff,
   return UA + ASize <= UB || UB + BSize <= UA;
 }
 
+// Compute constant byte offset from a GlobalVariable through inbounds GEPs,
+// bitcasts, and same-width addrspacecasts. Returns false if non-constant or
+// not rooted at a GlobalVariable.
+static bool resolveGlobalOffsetAnyAS(const Value *Ptr, const DataLayout &DL,
+                                     const GlobalVariable *&OutGV,
+                                     int64_t &OutOff) {
+  if (!Ptr || !Ptr->getType()->isPointerTy())
+    return false;
+  unsigned BitWidth = DL.getIndexTypeSizeInBits(Ptr->getType());
+  APInt TotalOff(BitWidth, 0);
+  const Value *Cur = Ptr;
+  for (unsigned Depth = 0; Depth < 32; ++Depth) {
+    if (const auto *GV = dyn_cast<GlobalVariable>(Cur)) {
+      if (TotalOff.isNegative() || !TotalOff.isSignedIntN(64))
+        return false;
+      OutGV = GV;
+      OutOff = TotalOff.getSExtValue();
+      return true;
+    }
+    if (const auto *GEP = dyn_cast<GEPOperator>(Cur)) {
+      if (!GEP->isInBounds())
+        return false;
+      unsigned GEPBits = DL.getIndexTypeSizeInBits(GEP->getType());
+      if (GEPBits != BitWidth)
+        return false;
+      APInt Step(BitWidth, 0);
+      if (!GEP->accumulateConstantOffset(DL, Step))
+        return false;
+      TotalOff += Step;
+      Cur = GEP->getPointerOperand();
+      continue;
+    }
+    if (const auto *Op = dyn_cast<Operator>(Cur)) {
+      if (Op->getOpcode() == Instruction::BitCast) {
+        Cur = Op->getOperand(0);
+        continue;
+      }
+      if (Op->getOpcode() == Instruction::AddrSpaceCast) {
+        const Value *Src = Op->getOperand(0);
+        if (!Src->getType()->isPointerTy() ||
+            DL.getIndexTypeSizeInBits(Src->getType()) != BitWidth)
+          return false;
+        Cur = Src;
+        continue;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+// Prove that a memory write to Dst (in AS0 or AS1) cannot alias GlobalSlotKey.
+// Note: in Cangjie, inlined `struct mut` methods on global structs cast AS0 @g
+// to AS1 via addrspacecast, so AS1 alone NEVER proves disjointness from AS0
+// GlobalVariables. Only proven-disjoint bases (alloca, distinct GlobalVariable,
+// fresh allocation, or disjoint constant byte range in the same GlobalVariable)
+// return true; everything else fails closed (returns false).
+static bool isPtrDisjointFromStaticSlot(const Value *Dst,
+                                        const GlobalSlotKey &Key,
+                                        const DataLayout &DL,
+                                        Optional<uint64_t> WriteSize = None) {
+  if (!Dst || !Dst->getType()->isPointerTy())
+    return false;
+  const Value *Base = getUnderlyingObject(Dst);
+  if (isa<AllocaInst>(Base))
+    return true;
+  if (const auto *OtherGV = dyn_cast<GlobalVariable>(Base)) {
+    if (OtherGV != Key.first)
+      return true;
+    if (WriteSize.hasValue()) {
+      const GlobalVariable *OffGV = nullptr;
+      int64_t Off = 0;
+      if (resolveGlobalOffsetAnyAS(Dst, DL, OffGV, Off) && OffGV == Key.first) {
+        uint64_t RefSize = DL.getPointerSize(1);
+        if (rangesDisjoint(Off, *WriteSize, Key.second, RefSize))
+          return true;
+      }
+    }
+    return false;
+  }
+  if (const auto *CB = dyn_cast<CallBase>(Base))
+    if (isFreshAllocCall(CB))
+      return true;
+  return false;
+}
+
 // Fail-closed clobber check for an AS0 GlobalVariable reference slot.
 // Synchronization, volatile, atomic, and potentially aliasing writes clobber.
 static bool mayClobberStaticSlot(const Instruction &I, const GlobalSlotKey &Key,
@@ -949,25 +1051,10 @@ static bool mayClobberStaticSlot(const Instruction &I, const GlobalSlotKey &Key,
   if (const auto *SI = dyn_cast<StoreInst>(&I)) {
     if (SI->isVolatile() || !SI->isUnordered())
       return true;
-    const Value *Ptr = SI->getPointerOperand();
-    if (Ptr->getType()->getPointerAddressSpace() == 1)
-      return false;
-    const Value *Base = getUnderlyingObject(Ptr);
-    if (isa<AllocaInst>(Base))
-      return false;
-    if (const auto *OtherGV = dyn_cast<GlobalVariable>(Base)) {
-      if (OtherGV != Key.first)
-        return false;
-      GlobalSlotKey StoreKey;
-      if (resolveStaticSlot(Ptr, DL, StoreKey) && StoreKey.first == Key.first) {
-        uint64_t StoreSize =
-            DL.getTypeStoreSize(SI->getValueOperand()->getType()).getFixedSize();
-        uint64_t RefSize = DL.getPointerSize(1);
-        if (rangesDisjoint(StoreKey.second, StoreSize, Key.second, RefSize))
-          return false;
-      }
-    }
-    return true;
+    uint64_t StoreSize =
+        DL.getTypeStoreSize(SI->getValueOperand()->getType()).getFixedSize();
+    return !isPtrDisjointFromStaticSlot(SI->getPointerOperand(), Key, DL,
+                                        StoreSize);
   }
   if (!I.mayWriteToMemory())
     return false;
@@ -984,8 +1071,6 @@ static bool mayClobberStaticSlot(const Instruction &I, const GlobalSlotKey &Key,
     case Intrinsic::cj_gcread_ref:
     case Intrinsic::cj_gcread_weakref:
     case Intrinsic::cj_gcread_static_ref:
-    case Intrinsic::cj_gcwrite_ref:
-    case Intrinsic::cj_gcwrite_struct:
     case Intrinsic::lifetime_start:
     case Intrinsic::lifetime_end:
     case Intrinsic::dbg_declare:
@@ -997,10 +1082,26 @@ static bool mayClobberStaticSlot(const Instruction &I, const GlobalSlotKey &Key,
     case Intrinsic::invariant_start:
     case Intrinsic::invariant_end:
       return false;
+    case Intrinsic::cj_gcwrite_ref: {
+      // Arg 2 is FieldPtr; may point to an addrspacecast'd global struct field.
+      return !isPtrDisjointFromStaticSlot(CB->getArgOperand(2), Key, DL,
+                                          DL.getPointerSize(1));
+    }
+    case Intrinsic::cj_gcwrite_struct: {
+      // Arg 1 is DstPtr, Arg 3 is Size.
+      Optional<uint64_t> Size;
+      if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(3)))
+        Size = CI->getZExtValue();
+      return !isPtrDisjointFromStaticSlot(CB->getArgOperand(1), Key, DL, Size);
+    }
     case Intrinsic::cj_gcread_struct:
     case Intrinsic::cj_gcread_static_struct: {
-      const Value *DstBase = getUnderlyingObject(CB->getArgOperand(0));
-      return !isa<AllocaInst>(DstBase);
+      Optional<uint64_t> Size;
+      unsigned SizeIdx = (ID == Intrinsic::cj_gcread_struct) ? 3 : 2;
+      if (CB->arg_size() > SizeIdx)
+        if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(SizeIdx)))
+          Size = CI->getZExtValue();
+      return !isPtrDisjointFromStaticSlot(CB->getArgOperand(0), Key, DL, Size);
     }
     case Intrinsic::cj_gcwrite_static_ref: {
       GlobalSlotKey WriteKey;
@@ -1012,20 +1113,22 @@ static bool mayClobberStaticSlot(const Instruction &I, const GlobalSlotKey &Key,
       return !rangesDisjoint(WriteKey.second, RefSize, Key.second, RefSize);
     }
     case Intrinsic::cj_gcwrite_static_struct: {
-      const Value *DstBase = getUnderlyingObject(CB->getArgOperand(0));
-      if (const auto *OtherGV = dyn_cast<GlobalVariable>(DstBase))
-        return OtherGV == Key.first;
-      return true;
+      Optional<uint64_t> Size;
+      if (CB->arg_size() > 2)
+        if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(2)))
+          Size = CI->getZExtValue();
+      return !isPtrDisjointFromStaticSlot(CB->getArgOperand(0), Key, DL, Size);
     }
     case Intrinsic::memcpy:
     case Intrinsic::memmove:
     case Intrinsic::memset: {
-      if (cast<MemIntrinsic>(CB)->isVolatile())
+      const auto *MI = cast<MemIntrinsic>(CB);
+      if (MI->isVolatile())
         return true;
-      Value *Dst = CB->getArgOperand(0);
-      if (Dst->getType()->getPointerAddressSpace() == 1)
-        return false;
-      return !isa<AllocaInst>(getUnderlyingObject(Dst));
+      Optional<uint64_t> Size;
+      if (const auto *CI = dyn_cast<ConstantInt>(MI->getLength()))
+        Size = CI->getZExtValue();
+      return !isPtrDisjointFromStaticSlot(CB->getArgOperand(0), Key, DL, Size);
     }
     case Intrinsic::cj_atomic_load:
     case Intrinsic::cj_atomic_store:
@@ -1033,6 +1136,8 @@ static bool mayClobberStaticSlot(const Instruction &I, const GlobalSlotKey &Key,
     case Intrinsic::cj_atomic_compare_swap:
       return true;
     default:
+      if (isFreshAllocCall(CB))
+        return false;
       return !(CB->doesNotAccessMemory() || CB->onlyReadsMemory());
     }
   }
@@ -1042,6 +1147,16 @@ static bool mayClobberStaticSlot(const Instruction &I, const GlobalSlotKey &Key,
   if (CB->doesNotAccessMemory() || CB->onlyReadsMemory())
     return false;
   return true;
+}
+
+static bool dominatesPhiEdge(const Instruction *DefI, BasicBlock *Pred,
+                             BasicBlock *Succ, const DominatorTree &DT) {
+  if (DefI->getParent() == Pred) {
+    if (const auto *II = dyn_cast<InvokeInst>(DefI))
+      return II->getNormalDest() == Succ;
+    return true;
+  }
+  return DT.properlyDominates(DefI->getParent(), Pred);
 }
 
 struct StaticSlotState {
@@ -1126,15 +1241,32 @@ static bool extractNullICmp(const ICmpInst *IC, Value *&PtrOp, bool &IsEq) {
 // gcwrite.static.ref on AS0 GlobalVariable slots. Handles dominating read/write
 // forwarding, diamond/merge PHI forwarding (e.g. inlined lazy singletons), and
 // null-check folding across non-clobbering paths while staying fail-closed
-// across clobbering calls, writes, atomics, volatiles, and fences.
+// across clobbering calls, writes (including addrspacecast'd AS1 global
+// writes), atomics, volatiles, and fences.
 static bool optimizeStaticRefReads(Function &F) {
   if (!EnableStaticRefCSE || F.isDeclaration() || F.empty())
     return false;
 
   const DataLayout &DL = F.getParent()->getDataLayout();
 
-  // 1. Identify candidate GlobalSlotKeys with redundant read potential.
-  DenseMap<GlobalSlotKey, std::pair<unsigned, unsigned>> Counts;
+  // 1. Identify candidate GlobalSlotKeys with deterministic ordering.
+  struct SlotCounts {
+    unsigned Reads = 0;
+    unsigned Writes = 0;
+    unsigned DiscoveryIdx = 0;
+  };
+  DenseMap<GlobalSlotKey, SlotCounts> Counts;
+  SmallVector<GlobalSlotKey, 16> DiscoveredKeys;
+  auto TouchKey = [&](const GlobalSlotKey &Key) -> SlotCounts & {
+    auto It = Counts.find(Key);
+    if (It == Counts.end()) {
+      SlotCounts SC;
+      SC.DiscoveryIdx = DiscoveredKeys.size();
+      DiscoveredKeys.push_back(Key);
+      It = Counts.insert({Key, SC}).first;
+    }
+    return It->second;
+  };
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
       auto *II = dyn_cast<IntrinsicInst>(&I);
@@ -1143,36 +1275,48 @@ static bool optimizeStaticRefReads(Function &F) {
       GlobalSlotKey Key;
       if (II->getIntrinsicID() == Intrinsic::cj_gcread_static_ref) {
         if (resolveStaticSlot(II->getArgOperand(0), DL, Key))
-          Counts[Key].first++;
+          TouchKey(Key).Reads++;
       } else if (II->getIntrinsicID() == Intrinsic::cj_gcwrite_static_ref) {
         if (resolveStaticSlot(II->getArgOperand(1), DL, Key))
-          Counts[Key].second++;
+          TouchKey(Key).Writes++;
       }
     }
   }
 
-  SmallVector<std::pair<unsigned, GlobalSlotKey>, 8> Candidates;
-  for (const auto &KV : Counts) {
-    if (KV.second.first >= 2 ||
-        (KV.second.first >= 1 && KV.second.second >= 1))
-      Candidates.push_back({KV.second.first, KV.first});
+  struct CandidateSlot {
+    unsigned Reads = 0;
+    unsigned DiscoveryIdx = 0;
+    GlobalSlotKey Key;
+  };
+  SmallVector<CandidateSlot, 8> Candidates;
+  for (const GlobalSlotKey &Key : DiscoveredKeys) {
+    const SlotCounts &SC = Counts[Key];
+    if (SC.Reads >= 2 || (SC.Reads >= 1 && SC.Writes >= 1))
+      Candidates.push_back({SC.Reads, SC.DiscoveryIdx, Key});
   }
   if (Candidates.empty())
     return false;
 
   constexpr unsigned MaxTrackedSlots = 16;
-  if (Candidates.size() > MaxTrackedSlots) {
-    llvm::sort(Candidates, [](const auto &A, const auto &B) {
-      return A.first > B.first;
-    });
+  llvm::sort(Candidates, [](const CandidateSlot &A, const CandidateSlot &B) {
+    if (A.Reads != B.Reads)
+      return A.Reads > B.Reads;
+    StringRef NameA = A.Key.first->getName();
+    StringRef NameB = B.Key.first->getName();
+    if (NameA != NameB)
+      return NameA < NameB;
+    if (A.Key.second != B.Key.second)
+      return A.Key.second < B.Key.second;
+    return A.DiscoveryIdx < B.DiscoveryIdx;
+  });
+  if (Candidates.size() > MaxTrackedSlots)
     Candidates.resize(MaxTrackedSlots);
-  }
 
   SmallVector<GlobalSlotKey, 16> Slots;
   DenseMap<GlobalSlotKey, unsigned> SlotIndex;
-  for (const auto &C : Candidates) {
-    SlotIndex[C.second] = Slots.size();
-    Slots.push_back(C.second);
+  for (const CandidateSlot &C : Candidates) {
+    SlotIndex[C.Key] = Slots.size();
+    Slots.push_back(C.Key);
   }
   const unsigned NumSlots = Slots.size();
 
@@ -1190,6 +1334,12 @@ static bool optimizeStaticRefReads(Function &F) {
     StaticSlotState State;
   };
   DenseMap<CallInst *, ForwardInfo> Forwarded;
+  // Track blocks whose conditional branch consulted Forwarded[ReadCI] so that
+  // if Forwarded[ReadCI] degrades (e.g. NonNull true->false or erased) even
+  // when an intervening clobber keeps OutEdge == Bottom, those branch blocks
+  // are forcibly re-evaluated.
+  DenseMap<CallInst *, SmallVector<BasicBlock *, 2>> ReadBranchUsers;
+  SmallPtrSet<BasicBlock *, 16> ForceRevisit;
 
   // Assign RPO order numbers so the worklist processes dominators before
   // merges.
@@ -1217,8 +1367,6 @@ static bool optimizeStaticRefReads(Function &F) {
     if (++Steps > MaxSteps)
       return false;
 
-    // Pop block with smallest RPO index (linear scan is tiny for small
-    // worklists; keeps convergence to 1-2 passes).
     auto BestIt = Worklist.begin();
     unsigned BestOrd = RPOOrder.lookup(*BestIt);
     for (auto It = std::next(Worklist.begin()); It != Worklist.end(); ++It) {
@@ -1258,9 +1406,22 @@ static bool optimizeStaticRefReads(Function &F) {
 
     auto &PrevIn = InStates[BB];
     bool FirstVisit = PrevIn.empty();
-    if (!FirstVisit && PrevIn == Cur)
+    bool Forced = ForceRevisit.erase(BB);
+    if (!FirstVisit && !Forced && PrevIn == Cur)
       continue;
     PrevIn = Cur;
+
+    auto NotifyReadBranchUsers = [&](CallInst *ReadCI) {
+      auto UIt = ReadBranchUsers.find(ReadCI);
+      if (UIt == ReadBranchUsers.end())
+        return;
+      for (BasicBlock *DepBB : UIt->second) {
+        if (ExecutableBlocks.contains(DepBB)) {
+          ForceRevisit.insert(DepBB);
+          Enqueue(DepBB);
+        }
+      }
+    };
 
     // Transfer function over BB instructions.
     for (Instruction &I : *BB) {
@@ -1272,11 +1433,20 @@ static bool optimizeStaticRefReads(Function &F) {
             auto It = SlotIndex.find(Key);
             if (It != SlotIndex.end()) {
               unsigned S = It->second;
+              auto OldFwdIt = Forwarded.find(II);
+              bool HadOld = (OldFwdIt != Forwarded.end());
+              StaticSlotState OldSt =
+                  HadOld ? OldFwdIt->second.State : StaticSlotState::top();
               if (Cur[S].Kind == StaticSlotState::Val ||
                   Cur[S].Kind == StaticSlotState::Merge) {
                 Forwarded[II] = {S, Cur[S]};
+                if (!HadOld || OldSt != Cur[S])
+                  NotifyReadBranchUsers(II);
               } else {
-                Forwarded.erase(II);
+                if (HadOld) {
+                  Forwarded.erase(II);
+                  NotifyReadBranchUsers(II);
+                }
                 Cur[S] = StaticSlotState::value(II, isValueKnownNonNull(II));
               }
               continue;
@@ -1346,6 +1516,13 @@ static bool optimizeStaticRefReads(Function &F) {
         SmallVector<unsigned, 2> RefineSlots;
 
         if (auto *ReadCI = dyn_cast<CallInst>(CanonPtr)) {
+          auto *ReadII = dyn_cast<IntrinsicInst>(ReadCI);
+          if (ReadII &&
+              ReadII->getIntrinsicID() == Intrinsic::cj_gcread_static_ref) {
+            auto &Users = ReadBranchUsers[ReadCI];
+            if (!llvm::is_contained(Users, BB))
+              Users.push_back(BB);
+          }
           auto FIt = Forwarded.find(ReadCI);
           if (FIt != Forwarded.end()) {
             if (FIt->second.State.NonNull) {
@@ -1397,11 +1574,18 @@ static bool optimizeStaticRefReads(Function &F) {
       PropagateEdge(Succ, Cur);
   }
 
-  // Filter forwarded reads to those in executable blocks.
+  // Collect forwarded reads in deterministic IR order.
   SmallVector<std::pair<CallInst *, ForwardInfo>, 16> LiveForwarded;
-  for (const auto &KV : Forwarded) {
-    if (ExecutableBlocks.contains(KV.first->getParent()))
-      LiveForwarded.push_back(KV);
+  for (BasicBlock &BB : F) {
+    if (!ExecutableBlocks.contains(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      if (auto *CI = dyn_cast<CallInst>(&I)) {
+        auto FIt = Forwarded.find(CI);
+        if (FIt != Forwarded.end())
+          LiveForwarded.push_back({CI, FIt->second});
+      }
+    }
   }
   if (LiveForwarded.empty())
     return false;
@@ -1410,8 +1594,8 @@ static bool optimizeStaticRefReads(Function &F) {
   bool CFGChanged = false;
 
   // 3. Step 1 & 2: Fold known-non-null ICmps and single-executable-edge
-  // conditional branches BEFORE materializing PHIs so the CFG matches the
-  // executable subgraph.
+  // conditional branches in deterministic IR order BEFORE materializing PHIs so
+  // the CFG matches the executable subgraph.
   for (const auto &EntryFwd : LiveForwarded) {
     if (!EntryFwd.second.State.NonNull)
       continue;
@@ -1432,14 +1616,16 @@ static bool optimizeStaticRefReads(Function &F) {
     }
   }
 
-  for (BasicBlock *BB : ExecutableBlocks) {
-    auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+  for (BasicBlock &BB : F) {
+    if (!ExecutableBlocks.contains(&BB))
+      continue;
+    auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
     if (!BI || !BI->isConditional())
       continue;
     BasicBlock *T = BI->getSuccessor(0);
     BasicBlock *Fa = BI->getSuccessor(1);
-    bool ExecT = ExecutableEdges.contains({BB, T});
-    bool ExecF = ExecutableEdges.contains({BB, Fa});
+    bool ExecT = ExecutableEdges.contains({&BB, T});
+    bool ExecF = ExecutableEdges.contains({&BB, Fa});
     BasicBlock *LiveSucc = nullptr;
     BasicBlock *DeadSucc = nullptr;
     if (auto *CC = dyn_cast<ConstantInt>(BI->getCondition())) {
@@ -1455,7 +1641,7 @@ static bool optimizeStaticRefReads(Function &F) {
       continue;
     }
     Value *OldCond = BI->getCondition();
-    DeadSucc->removePredecessor(BB);
+    DeadSucc->removePredecessor(&BB);
     BranchInst::Create(LiveSucc, BI);
     BI->eraseFromParent();
     if (auto *OldCondI = dyn_cast<Instruction>(OldCond))
@@ -1475,7 +1661,7 @@ static bool optimizeStaticRefReads(Function &F) {
     SurvivingBlocks.insert(&BB);
   DominatorTree DT(F);
 
-  // Keep only forwarded reads whose parent block survived.
+  // Partition surviving forwarded reads in deterministic IR order.
   SmallVector<std::pair<CallInst *, ForwardInfo>, 16> ValReads;
   SmallVector<std::pair<CallInst *, ForwardInfo>, 16> MergeReads;
   for (const auto &Item : LiveForwarded) {
@@ -1487,11 +1673,27 @@ static bool optimizeStaticRefReads(Function &F) {
       MergeReads.push_back(Item);
   }
 
+  // Track replacements and defer erasing replaced reads until AFTER both Step
+  // 4a and Step 4b complete so chained writes (gcread @G1 -> gcwrite @G2 ->
+  // gcread @G2) never reference a freed Instruction*.
+  DenseMap<Value *, Value *> ReplacedWith;
+  SmallVector<CallInst *, 16> ReadsToErase;
+  auto ResolveReplacement = [&](Value *V) -> Value * {
+    SmallPtrSet<Value *, 8> Seen;
+    while (V) {
+      auto It = ReplacedWith.find(V);
+      if (It == ReplacedWith.end() || !Seen.insert(V).second)
+        break;
+      V = It->second;
+    }
+    return V;
+  };
+
   // 5. Step 4a: Replace all Val-forwarded reads FIRST so existing merge PHIs
   // already reference the canonical incoming values before Merge lookup.
   for (const auto &Item : ValReads) {
     CallInst *ReadCI = Item.first;
-    Value *Repl = Item.second.State.ValPtr;
+    Value *Repl = ResolveReplacement(Item.second.State.ValPtr);
     if (!Repl || Repl == ReadCI || Repl->getType() != ReadCI->getType())
       continue;
     if (auto *ReplI = dyn_cast<Instruction>(Repl)) {
@@ -1500,118 +1702,161 @@ static bool optimizeStaticRefReads(Function &F) {
         continue;
     }
     ReadCI->replaceAllUsesWith(Repl);
-    ReadCI->eraseFromParent();
+    ReplacedWith[ReadCI] = Repl;
+    ReadsToErase.push_back(ReadCI);
     Changed = true;
   }
 
-  // 6. Step 4b: Lazily materialize Merge PHIs (reusing identical existing PHIs)
-  // and replace Merge-forwarded reads.
+  // 6. Step 4b: Transactionally materialize Merge PHIs with full rollback on
+  // any failure and strict incoming-edge dominance verification.
   SmallVector<DenseMap<BasicBlock *, Value *>, 4> Materialized(NumSlots);
   SmallVector<PHINode *, 8> NewlyCreatedPhis;
 
-  std::function<Value *(const StaticSlotState &, unsigned, Type *)>
-      materialize = [&](const StaticSlotState &S, unsigned SlotIdx,
-                        Type *ExpectedTy) -> Value * {
-    if (S.Kind == StaticSlotState::Val) {
-      if (!S.ValPtr || S.ValPtr->getType() != ExpectedTy)
-        return nullptr;
-      if (auto *I = dyn_cast<Instruction>(S.ValPtr))
-        if (!SurvivingBlocks.contains(I->getParent()))
+  for (const auto &Item : MergeReads) {
+    CallInst *ReadCI = Item.first;
+    unsigned SlotIdx = Item.second.SlotIdx;
+    Type *ExpectedTy = ReadCI->getType();
+
+    DenseMap<BasicBlock *, Value *> Pending;
+    SmallVector<BasicBlock *, 8> PendingOrder;
+    SmallVector<PHINode *, 8> PendingPhis;
+
+    std::function<Value *(const StaticSlotState &, BasicBlock *, BasicBlock *)>
+        materializeTxn = [&](const StaticSlotState &S, BasicBlock *EdgePred,
+                             BasicBlock *EdgeSucc) -> Value * {
+      if (S.Kind == StaticSlotState::Val) {
+        Value *V = ResolveReplacement(S.ValPtr);
+        if (!V || V->getType() != ExpectedTy)
           return nullptr;
-      return S.ValPtr;
-    }
-    if (S.Kind != StaticSlotState::Merge)
-      return nullptr;
-    BasicBlock *MBB = S.MergeBB;
-    if (!MBB || !SurvivingBlocks.contains(MBB))
-      return nullptr;
-    if (auto It = Materialized[SlotIdx].find(MBB);
-        It != Materialized[SlotIdx].end())
-      return It->second;
-
-    SmallVector<BasicBlock *, 4> Preds(predecessors(MBB));
-    if (Preds.empty())
-      return nullptr;
-
-    // Create placeholder PHI first so self-cyclic loop merges terminate.
-    PHINode *NewPhi =
-        PHINode::Create(ExpectedTy, Preds.size(), "cj.static.phi", &MBB->front());
-    Materialized[SlotIdx][MBB] = NewPhi;
-
-    bool Failed = false;
-    for (BasicBlock *Pred : Preds) {
-      auto EIt = OutEdgeStates.find({Pred, MBB});
-      if (EIt == OutEdgeStates.end()) {
-        Failed = true;
-        break;
+        if (auto *VI = dyn_cast<Instruction>(V)) {
+          if (!SurvivingBlocks.contains(VI->getParent()))
+            return nullptr;
+          if (EdgePred && !dominatesPhiEdge(VI, EdgePred, EdgeSucc, DT))
+            return nullptr;
+        }
+        return V;
       }
-      Value *InV = materialize(EIt->second[SlotIdx], SlotIdx, ExpectedTy);
-      if (!InV) {
-        Failed = true;
-        break;
+      if (S.Kind != StaticSlotState::Merge)
+        return nullptr;
+      BasicBlock *MBB = S.MergeBB;
+      if (!MBB || !SurvivingBlocks.contains(MBB))
+        return nullptr;
+      if (EdgePred && !DT.dominates(MBB, EdgePred))
+        return nullptr;
+      if (auto It = Materialized[SlotIdx].find(MBB);
+          It != Materialized[SlotIdx].end())
+        return It->second;
+      if (auto It = Pending.find(MBB); It != Pending.end())
+        return It->second;
+
+      SmallVector<BasicBlock *, 4> Preds(predecessors(MBB));
+      if (Preds.empty())
+        return nullptr;
+
+      PHINode *NewPhi = PHINode::Create(ExpectedTy, Preds.size(),
+                                        "cj.static.phi", &MBB->front());
+      Pending[MBB] = NewPhi;
+      PendingOrder.push_back(MBB);
+      PendingPhis.push_back(NewPhi);
+
+      for (BasicBlock *Pred : Preds) {
+        auto EIt = OutEdgeStates.find({Pred, MBB});
+        if (EIt == OutEdgeStates.end())
+          return nullptr;
+        Value *InV = materializeTxn(EIt->second[SlotIdx], Pred, MBB);
+        if (!InV)
+          return nullptr;
+        NewPhi->addIncoming(InV, Pred);
       }
-      NewPhi->addIncoming(InV, Pred);
+      return NewPhi;
+    };
+
+    auto RollbackTxn = [&]() {
+      for (PHINode *PN : PendingPhis)
+        PN->replaceAllUsesWith(PoisonValue::get(ExpectedTy));
+      for (PHINode *PN : PendingPhis)
+        PN->eraseFromParent();
+    };
+
+    Value *Mat = materializeTxn(Item.second.State, nullptr, nullptr);
+    bool Valid = Mat && Mat != ReadCI && Mat->getType() == ExpectedTy;
+    if (Valid) {
+      if (auto *MatI = dyn_cast<Instruction>(Mat)) {
+        if (!SurvivingBlocks.contains(MatI->getParent()) ||
+            !DT.dominates(MatI, ReadCI))
+          Valid = false;
+      }
+    }
+    if (!Valid) {
+      RollbackTxn();
+      continue;
     }
 
-    if (Failed) {
-      Materialized[SlotIdx][MBB] = nullptr;
-      NewPhi->replaceAllUsesWith(PoisonValue::get(ExpectedTy));
-      NewPhi->eraseFromParent();
-      return nullptr;
-    }
+    // Simplify trivial PHIs and reuse identical existing PHIs within this
+    // committed transaction.
+    DenseMap<Value *, Value *> TxnRemap;
+    auto ResolveTxn = [&](Value *V) -> Value * {
+      SmallPtrSet<Value *, 8> Seen;
+      while (V) {
+        auto It = TxnRemap.find(V);
+        if (It == TxnRemap.end() || !Seen.insert(V).second)
+          break;
+        V = It->second;
+      }
+      return V;
+    };
 
-    // Simplify trivial single-value PHI (e.g. [V, preheader], [NewPhi, latch]).
-    if (Value *Unique = NewPhi->hasConstantValue()) {
-      NewPhi->replaceAllUsesWith(Unique);
-      NewPhi->eraseFromParent();
-      Materialized[SlotIdx][MBB] = Unique;
-      return Unique;
-    }
-
-    // Reuse an existing identical PHI in MBB if one already carries the exact
-    // same incoming values.
-    for (PHINode &Existing : MBB->phis()) {
-      if (&Existing == NewPhi || Existing.getType() != ExpectedTy ||
-          Existing.getNumIncomingValues() != NewPhi->getNumIncomingValues())
+    SmallPtrSet<PHINode *, 8> ErasedPending;
+    for (PHINode *PN : reverse(PendingPhis)) {
+      if (Value *Unique = PN->hasConstantValue()) {
+        PN->replaceAllUsesWith(Unique);
+        TxnRemap[PN] = Unique;
+        ErasedPending.insert(PN);
+        PN->eraseFromParent();
         continue;
-      bool Same = true;
-      for (unsigned I = 0, E = NewPhi->getNumIncomingValues(); I < E; ++I) {
-        BasicBlock *P = NewPhi->getIncomingBlock(I);
-        if (Existing.getIncomingValueForBlock(P) != NewPhi->getIncomingValue(I)) {
-          Same = false;
+      }
+      BasicBlock *MBB = PN->getParent();
+      for (PHINode &Existing : MBB->phis()) {
+        if (&Existing == PN || Existing.getType() != ExpectedTy ||
+            Existing.getNumIncomingValues() != PN->getNumIncomingValues())
+          continue;
+        bool Same = true;
+        for (unsigned I = 0, E = PN->getNumIncomingValues(); I < E; ++I) {
+          BasicBlock *P = PN->getIncomingBlock(I);
+          if (Existing.getIncomingValueForBlock(P) != PN->getIncomingValue(I)) {
+            Same = false;
+            break;
+          }
+        }
+        if (Same) {
+          PN->replaceAllUsesWith(&Existing);
+          TxnRemap[PN] = &Existing;
+          ErasedPending.insert(PN);
+          PN->eraseFromParent();
           break;
         }
       }
-      if (Same) {
-        NewPhi->replaceAllUsesWith(&Existing);
-        NewPhi->eraseFromParent();
-        Materialized[SlotIdx][MBB] = &Existing;
-        return &Existing;
-      }
     }
 
-    NewlyCreatedPhis.push_back(NewPhi);
-    return NewPhi;
-  };
+    Mat = ResolveTxn(Mat);
+    for (BasicBlock *MBB : PendingOrder)
+      Materialized[SlotIdx][MBB] = ResolveTxn(Pending[MBB]);
+    for (PHINode *PN : PendingPhis)
+      if (!ErasedPending.contains(PN))
+        NewlyCreatedPhis.push_back(PN);
 
-  for (const auto &Item : MergeReads) {
-    CallInst *ReadCI = Item.first;
-    Value *Mat =
-        materialize(Item.second.State, Item.second.SlotIdx, ReadCI->getType());
-    if (!Mat || Mat == ReadCI || Mat->getType() != ReadCI->getType())
-      continue;
-    if (auto *MatI = dyn_cast<Instruction>(Mat)) {
-      if (!SurvivingBlocks.contains(MatI->getParent()) ||
-          !DT.dominates(MatI, ReadCI))
-        continue;
-    }
     ReadCI->replaceAllUsesWith(Mat);
-    ReadCI->eraseFromParent();
+    ReplacedWith[ReadCI] = Mat;
+    ReadsToErase.push_back(ReadCI);
     Changed = true;
   }
 
-  // Erase any newly created PHIs that went unused (e.g. if dominance check
-  // skipped a user).
+  // 7. Step 4c: Now that all Val and Merge rewrites are complete, erase all
+  // replaced reads and any unused newly created PHIs.
+  for (CallInst *ReadCI : ReadsToErase) {
+    assert(ReadCI->use_empty() && "Replaced static read still has uses");
+    ReadCI->eraseFromParent();
+  }
   for (PHINode *PN : reverse(NewlyCreatedPhis)) {
     if (PN->getParent() && PN->use_empty())
       PN->eraseFromParent();
