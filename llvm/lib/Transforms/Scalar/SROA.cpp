@@ -4967,13 +4967,15 @@ static bool exceedsMaxCJGCPtrOffsets(Type *Ty, uint64_t &Count) {
     return false;
   }
   if (auto *AT = dyn_cast<ArrayType>(Ty)) {
+    uint64_t NumElems = AT->getNumElements();
+    if (NumElems == 0)
+      return false;
     Type *ElemTy = AT->getElementType();
     if (!containsGCPtrType(ElemTy))
       return false;
     uint64_t ElemCount = 0;
     if (exceedsMaxCJGCPtrOffsets(ElemTy, ElemCount))
       return true;
-    uint64_t NumElems = AT->getNumElements();
     if (ElemCount != 0 &&
         (NumElems > MaxCJGCPtrOffsets ||
          ElemCount > (MaxCJGCPtrOffsets - Count) / NumElems))
@@ -4982,13 +4984,15 @@ static bool exceedsMaxCJGCPtrOffsets(Type *Ty, uint64_t &Count) {
     return Count > MaxCJGCPtrOffsets;
   }
   if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
+    uint64_t NumElems = VT->getNumElements();
+    if (NumElems == 0)
+      return false;
     Type *ElemTy = VT->getElementType();
     if (!containsGCPtrType(ElemTy))
       return false;
     uint64_t ElemCount = 0;
     if (exceedsMaxCJGCPtrOffsets(ElemTy, ElemCount))
       return true;
-    uint64_t NumElems = VT->getNumElements();
     if (ElemCount != 0 &&
         (NumElems > MaxCJGCPtrOffsets ||
          ElemCount > (MaxCJGCPtrOffsets - Count) / NumElems))

@@ -1,0 +1,122 @@
+# REQUIRES: x86-registered-target
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -mattr=+avx2,+avx512f --cangjie-pipeline \
+# RUN:   -run-pass=cangjie-stack-pointer-inserter -verify-machineinstrs -o - %s \
+# RUN:   | FileCheck %s --check-prefix=MIR
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -mattr=+avx2,+avx512f --cangjie-pipeline \
+# RUN:   -start-before=cangjie-stack-pointer-inserter -o - %s \
+# RUN:   | FileCheck %s --check-prefix=ASM
+#
+# Verify CJStackPointerInserter X86 SIMD store soundness (P1-1):
+# 1. AVX-512 masked store (VMOVDQU64Zmrk, mayStore=1 mayLoad=0, 7 explicit
+#    operands with MMO) must NOT unconditionally erase overlapping tracked
+#    stack-pointer slots and must conservatively drop Precise (FuncFlags = 1).
+# 2. AVX2 masked store (VPMASKMOVQmr) must likewise preserve overlapping
+#    tracked stack-pointer slots and drop Precise (FuncFlags = 1).
+# 3. MMO-less narrowing vector store (VMOVLPDmr without MMO) must NOT infer
+#    width from the 16-byte XMM register class (which would erase an adjacent
+#    live tracked stack pointer at +8) and must conservatively drop Precise
+#    (FuncFlags = 1).
+
+--- |
+  target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+  target triple = "x86_64-unknown-linux-gnu"
+
+  declare void @CJ_MCC_NewObjectFast() #0
+
+  define i64 @masked_vmovdqu64z_preserves_slot_and_drops_precise(i64* %p, <8 x i64> %val) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @masked_vpmaskmovq_preserves_slot_and_drops_precise(i64* %p, <2 x i64> %mask, <2 x i64> %val) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @mmoless_vmovlpd_preserves_adjacent_slot_and_drops_precise(i64* %p, <2 x double> %val) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  attributes #0 = { "cj-runtime" }
+  !llvm.module.flags = !{!0}
+  !0 = !{i32 1, !"Cangjie_PACKAGE_ID", !"simd_store_soundness_test"}
+...
+---
+name:            masked_vmovdqu64z_preserves_slot_and_drops_precise
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$zmm0', virtual-reg: '' }
+  - { reg: '$k1', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 64, alignment: 64 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $zmm0, $k1
+
+    ; Tracked SP at +0 and +8. VMOVDQU64Zmrk (mayStore=1, mayLoad=0, 7 explicit
+    ; operands, s512 MMO) may have zero-masked lanes, so neither slot may be
+    ; erased and Precise must drop.
+    ; MIR-LABEL: name: masked_vmovdqu64z_preserves_slot_and_drops_precise
+    ; MIR: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 2, 1, 64, %stack.0, 0, 1, 64, %stack.0, 8, csr_64
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, $rdi :: (store (s64) into %stack.0)
+    MOV64mr %stack.0, 1, $noreg, 8, $noreg, killed renamable $rdi :: (store (s64) into %stack.0 + 8)
+    VMOVDQU64Zmrk %stack.0, 1, $noreg, 0, $noreg, killed renamable $k1, killed renamable $zmm0 :: (store (s512) into %stack.0)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    renamable $rax = MOV64rm %stack.0, 1, $noreg, 0, $noreg :: (load (s64) from %stack.0)
+    renamable $rcx = MOV64rm %stack.0, 1, $noreg, 8, $noreg :: (load (s64) from %stack.0 + 8)
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rcx, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            masked_vpmaskmovq_preserves_slot_and_drops_precise
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$xmm0', virtual-reg: '' }
+  - { reg: '$xmm1', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 16, alignment: 16 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $xmm0, $xmm1
+
+    ; MIR-LABEL: name: masked_vpmaskmovq_preserves_slot_and_drops_precise
+    ; MIR: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 2, 1, 16, %stack.0, 0, 1, 16, %stack.0, 8, csr_64
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, $rdi :: (store (s64) into %stack.0)
+    MOV64mr %stack.0, 1, $noreg, 8, $noreg, killed renamable $rdi :: (store (s64) into %stack.0 + 8)
+    VPMASKMOVQmr %stack.0, 1, $noreg, 0, $noreg, killed renamable $xmm0, killed renamable $xmm1 :: (store (s128) into %stack.0)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    renamable $rax = MOV64rm %stack.0, 1, $noreg, 0, $noreg :: (load (s64) from %stack.0)
+    renamable $rcx = MOV64rm %stack.0, 1, $noreg, 8, $noreg :: (load (s64) from %stack.0 + 8)
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rcx, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            mmoless_vmovlpd_preserves_adjacent_slot_and_drops_precise
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$xmm0', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 16, alignment: 16 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $xmm0
+
+    ; MIR-LABEL: name: mmoless_vmovlpd_preserves_adjacent_slot_and_drops_precise
+    ; MIR: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.0, 8, csr_64
+    MOV64mr %stack.0, 1, $noreg, 8, $noreg, killed renamable $rdi :: (store (s64) into %stack.0 + 8)
+    VMOVLPDmr %stack.0, 1, $noreg, 0, $noreg, killed renamable $xmm0
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    renamable $rax = MOV64rm %stack.0, 1, $noreg, 8, $noreg :: (load (s64) from %stack.0 + 8)
+    RET 0, $rax
+...
+
+# ASM: .org .Lmethod_desc.{{.*}}masked_vmovdqu64z_preserves_slot_and_drops_precise+28, 0
+# ASM-NEXT: .long 1{{$}}
+# ASM: .org .Lmethod_desc.{{.*}}masked_vpmaskmovq_preserves_slot_and_drops_precise+28, 0
+# ASM-NEXT: .long 1{{$}}
+# ASM: .org .Lmethod_desc.{{.*}}mmoless_vmovlpd_preserves_adjacent_slot_and_drops_precise+28, 0
+# ASM-NEXT: .long 1{{$}}

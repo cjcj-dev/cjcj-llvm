@@ -383,9 +383,20 @@ public:
       unsigned BaseIdx = 0;
       if (!findConstantX86FIAddr(MI, BaseIdx, FI, Offset))
         return false;
+      const bool IsStore = MI.mayStore() && !MI.mayLoad();
+      const bool IsLoad = MI.mayLoad() && !MI.mayStore();
+      // Reject masked / lane-extract / RMW stores: an unconditional X86 store
+      // to a constant FI address has exactly 6 explicit operands (5 address
+      // operands + 1 source operand). Masked stores (e.g. VPMASKMOVQmr,
+      // VMOVDQU64Zmrk) have >= 7 explicit operands and may leave zero-masked
+      // lanes untouched, so we must never unconditionally erase slots for them.
+      if (MI.mayStore() && (!IsStore || BaseIdx != 0 ||
+                            MI.getNumExplicitOperands() != 6))
+        return false;
       if (MI.hasOneMemOperand()) {
         const MachineMemOperand *MMO = *MI.memoperands_begin();
-        if (MMO->getMemoryType().isValid() && MMO->getSize() > 0) {
+        if (MMO->getMemoryType().isValid() &&
+            !MMO->getMemoryType().isScalable() && MMO->getSize() > 0) {
           Width = static_cast<unsigned>(MMO->getSize());
           return true;
         }
@@ -401,11 +412,12 @@ public:
             TRI->getMinimalPhysRegClass(MI.getOperand(OpIdx).getReg());
         return MinRC ? TRI->getRegSizeInBits(*MinRC) / 8 : 0;
       };
-      if (MI.mayStore() && !MI.mayLoad() && BaseIdx == 0) {
-        Width = InferRegOpWidth(5);
-        if (Width > 0)
-          return true;
-        if (MI.getNumExplicitOperands() >= 6 && MI.getOperand(5).isImm()) {
+      if (IsStore) {
+        // Never infer store byte width from the source register's spill size
+        // when no valid MMO is present: narrowing stores (e.g. VMOVLPDmr,
+        // MOVHPDmr) write fewer bytes than their VR128/VR256 source register
+        // and would otherwise erase adjacent live tracked slots.
+        if (MI.getOperand(5).isImm()) {
           StringRef Op = TII->getName(MI.getOpcode());
           Width = StringSwitch<unsigned>(Op)
                       .Case("MOV8mi", 1)
@@ -415,7 +427,9 @@ public:
                       .Default(0);
           return Width > 0;
         }
-      } else if (MI.mayLoad() && !MI.mayStore() && BaseIdx >= 1) {
+        return false;
+      }
+      if (IsLoad && BaseIdx >= 1) {
         Width = InferRegOpWidth(0);
         return Width > 0;
       }
@@ -438,20 +452,22 @@ public:
     if (Target.isX86()) {
       unsigned BaseIdx = 0;
       int64_t Offset = 0;
+      // Only unconditional 6-operand non-pointer stores (excluding masked and
+      // lane-extract stores) with a known exact byte width (immediate store or
+      // single valid non-scalable MMO) preserve precision.
       if (findConstantX86FIAddr(MI, BaseIdx, FI, Offset) && BaseIdx == 0 &&
-          MI.getNumExplicitOperands() >= 6) {
-        bool AllNonPtr = true;
-        for (unsigned I = 5, E = MI.getNumExplicitOperands(); I < E; ++I) {
-          const MachineOperand &MO = MI.getOperand(I);
-          if (MO.isImm())
-            continue;
-          if (!MO.isReg() || (MO.getReg() && PointerRC->contains(MO.getReg()))) {
-            AllNonPtr = false;
-            break;
-          }
-        }
-        if (AllNonPtr)
+          MI.getNumExplicitOperands() == 6) {
+        const MachineOperand &SrcMO = MI.getOperand(5);
+        if (SrcMO.isImm())
           return true;
+        if (SrcMO.isReg() &&
+            (!SrcMO.getReg() || !PointerRC->contains(SrcMO.getReg())) &&
+            MI.hasOneMemOperand()) {
+          const MachineMemOperand *MMO = *MI.memoperands_begin();
+          if (MMO->getMemoryType().isValid() &&
+              !MMO->getMemoryType().isScalable() && MMO->getSize() > 0)
+            return true;
+        }
       }
     } else if (Target.isAArch64()) {
       SmallVector<const MachineOperand *, 1> Bases;

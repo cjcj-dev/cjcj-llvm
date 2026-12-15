@@ -17,6 +17,7 @@
 %Elem = type { i64, ptr addrspace(1) }
 %HugeRefArr = type { [2048 x ptr addrspace(1)] }
 %HugePrimArr = type { [2048 x i64] }
+%ZeroLenRefArr = type { [0 x ptr addrspace(1)], i64 }
 
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @use_pair(ptr addrspace(1), i64)
@@ -130,6 +131,20 @@ define i64 @huge_prim_array_still_scalarizes(i64 %x) gc "cangjie" {
 entry:
   %a = alloca %HugePrimArr, align 8
   %p = getelementptr inbounds %HugePrimArr, ptr %a, i64 0, i32 0, i64 100
+  store i64 %x, ptr %p, align 8
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+; Zero-length GC-pointer array [0 x ptr addrspace(1)] must not divide by zero
+; in exceedsMaxCJGCPtrOffsets and must scalarize cleanly.
+; CHECK-LABEL: @zero_len_ref_array_struct(
+; CHECK-NOT: alloca
+; CHECK: ret i64 %x
+define i64 @zero_len_ref_array_struct(i64 %x) gc "cangjie" {
+entry:
+  %a = alloca %ZeroLenRefArr, align 8
+  %p = getelementptr inbounds %ZeroLenRefArr, ptr %a, i64 0, i32 1
   store i64 %x, ptr %p, align 8
   %v = load i64, ptr %p, align 8
   ret i64 %v
