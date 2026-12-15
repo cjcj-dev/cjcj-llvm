@@ -622,7 +622,7 @@ Optional<CheckedSum> matchCheckedSum(Loop &L, ScalarEvolution &SE,
 
 bool foldCheckedSum(Loop &L, const CheckedSum &Sum, LoopInfo &LI,
                     ScalarEvolution &SE, DominatorTree &DT,
-                    AssumptionCache &AC) {
+                    AssumptionCache &AC, bool &Changed) {
   if (!latchExit(L))
     return false;
 
@@ -647,6 +647,7 @@ bool foldCheckedSum(Loop &L, const CheckedSum &Sum, LoopInfo &LI,
   });
   if (!peelLoop(&L, 1, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true))
     return false;
+  Changed = true;
 
   auto *Exit = latchExit(L);
   if (!Exit || Exit->phis().empty())
@@ -857,8 +858,12 @@ PreservedAnalyses CJFrontendLoopOptPass::run(Function &F,
 
     if (LoopCheckedSum) {
       auto Sum = matchCheckedSum(*L, SE, DT);
-      if (Sum && foldCheckedSum(*L, *Sum, LI, SE, DT, AC))
-        return PreservedAnalyses::none();
+      if (Sum) {
+        bool PeeledOrFolded = false;
+        if (foldCheckedSum(*L, *Sum, LI, SE, DT, AC, PeeledOrFolded) ||
+            PeeledOrFolded)
+          return PreservedAnalyses::none();
+      }
     }
     if (LoopArrayView && shouldPeelArrayViewLoop(*L, DT, SE)) {
       if (peelLoop(L, 1, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true))
