@@ -1214,9 +1214,8 @@ static bool runOnFunction(Function &F, unsigned OptLevel, bool OptForSize) {
 // load). The original "*.ti" global keeps ExternalLinkage and stays
 // exported; only intra-module references stop participating in preemption.
 //
-// Escape hatch: on ELF, --cj-local-alias=false falls back to the legacy
-// generateAliasForStaticGI path (StaticGenericTI array operands only),
-// i.e. exactly the behavior before this feature.
+// On ELF, --cj-local-alias=false limits this processing to StaticGenericTI
+// array operands via generateAliasForStaticGI.
 static cl::opt<bool>
     EnableCJLocalAlias("cj-local-alias", cl::init(true), cl::Hidden,
                        cl::desc("Rewrite intra-module ti/tt references via "
@@ -1231,41 +1230,10 @@ static bool isTIMetadataGlobal(const GlobalVariable &gv) {
          gv.isCJStaticGenericTI() || gv.isCJReflectGeneticTI();
 }
 
-// A global is worth aliasing iff references to it would otherwise become
-// preemptible dynamic relocations in a -shared link: it must be defined in
-// this module, exported with default visibility, and not already dso_local.
-// Non-COMDAT Weak/LinkOnceODR definitions (static generic instances) are
-// included: an alias keeps the local definition alive, which is harmless in a
-// single-package dylib link. This drops the runtime interposition dedup of
-// identical weak ti across DSOs (first-loaded-wins); type identity stays
-// UUID-based, so this is semantically safe.
-static bool isAliasableTIMetadata(const GlobalVariable &gv) {
-  if (gv.isDeclarationForLinker() || !gv.hasInitializer())
-    return false;
-  if (gv.isDSOLocal())
-    return false;
-  // When an ELF or COFF linker discards a COMDAT group, relocations to a
-  // local alias in that group cannot resolve to the prevailing definition.
-  if (gv.hasComdat())
-    return false;
-  // Hidden/protected symbols are already non-preemptible; aliasing them
-  // would be harmless but pointless.
-  if (!gv.hasDefaultVisibility())
-    return false;
-  const auto linkage = gv.getLinkage();
-  const bool linkageOk = linkage == GlobalValue::ExternalLinkage ||
-                         linkage == GlobalValue::WeakODRLinkage ||
-                         linkage == GlobalValue::LinkOnceODRLinkage;
-  if (!linkageOk)
-    return false;
-  return isTIMetadataGlobal(gv);
-}
-
-// Historical implementation retained for non-ELF (Mach-O) platforms, where
-// the CJLocalAlias-style rewriting is neither needed nor applicable (see the
-// ELF-only note below). Consolidating both paths onto
-// generateLocalAliasForTIMetadata is left to a follow-up change.
+// Process StaticGenericTI array operands on Mach-O and on ELF when
+// module-wide aliasing is disabled.
 static bool generateAliasForStaticGI(Module &M) {
+  const bool IsELF = Triple(M.getTargetTriple()).isOSBinFormatELF();
   bool Changed = false;
   for (GlobalVariable &GV : M.globals()) {
 
@@ -1278,20 +1246,29 @@ static bool generateAliasForStaticGI(Module &M) {
       for (unsigned Idx = 0; Idx < C->getNumOperands(); Idx++) {
         GlobalVariable *TI = cast<GlobalVariable>(C->getOperand(Idx));
 
-        // Skip ExternalLinkage symbols to preserve the original declaration in
-        // ThinLTO where non-prevailing linkonce_odr symbols are downgraded by
-        // the 'ElimAvailExtern' pass. Skip COMDAT globals to avoid local
-        // relocations to discarded sections.
-        if (TI->hasExternalLinkage() || TI->hasComdat()) {
+        // Keep COMDAT references on the prevailing symbol. On ELF, protected
+        // visibility allows the table's relative offsets to resolve locally.
+        if (TI->hasComdat()) {
+          if (IsELF && TI->hasDefaultVisibility() &&
+              !TI->isDeclarationForLinker() && TI->hasInitializer()) {
+            TI->setVisibility(GlobalValue::ProtectedVisibility);
+            Changed = true;
+          }
           NewOperands.push_back(TI);
           continue;
         }
 
-        // For FullLTO static-library symbols, convert
-        // AvailableExternallyLinkage to InternalLinkage so alias generation
-        // can proceed.
-        if (TI->hasAvailableExternallyLinkage()) {
+        // Keep FullLTO static-library definitions before checking whether the
+        // aliasee is emitted.
+        if (TI->hasAvailableExternallyLinkage() && TI->hasInitializer())
           TI->setLinkage(GlobalValue::InternalLinkage);
+
+        // This includes extern_weak declarations and non-prevailing ThinLTO
+        // definitions removed by ElimAvailExtern.
+        if (TI->hasExternalLinkage() || TI->isDeclarationForLinker() ||
+            !TI->hasInitializer()) {
+          NewOperands.push_back(TI);
+          continue;
         }
 
         std::string AliasName = "alias_" + TI->getName().str();
@@ -1329,8 +1306,25 @@ static bool generateLocalAliasForTIMetadata(Module &M) {
       changed = true;
       continue;
     }
-    if (!isAliasableTIMetadata(gv))
+    if (gv.isDeclarationForLinker() || !gv.hasInitializer() ||
+        !gv.hasDefaultVisibility() ||
+        !(gv.hasExternalLinkage() || gv.hasWeakODRLinkage() ||
+          gv.hasLinkOnceODRLinkage()))
       continue;
+
+    // ELF resolves a protected reference locally while keeping the symbol
+    // exported. The linker can then bind the metadata table's relative offsets
+    // to the prevailing definition even if it discards a duplicate group.
+    if (gv.hasComdat()) {
+      gv.setVisibility(GlobalValue::ProtectedVisibility);
+      changed = true;
+      continue;
+    }
+    if (gv.isDSOLocal())
+      continue;
+
+    // A local alias can keep a non-COMDAT ODR definition alive even when
+    // another DSO exports it. Cangjie type identity is UUID-based.
     // Every remaining user is rewritten below (the alias is bit-identical
     // to its aliasee), except GlobalAlias users: the new alias would
     // otherwise be repointed to itself, and an old alias from a previous
@@ -1466,9 +1460,8 @@ static bool processCangjieIR(Module &M, unsigned OptLevel, bool OptForSize) {
     // wasm32 links statically with no symbol interposition, so TypeInfo
     // references already bind locally; WasmObjectWriter also cannot emit a
     // private alias to a data symbol. (FullLTO is not supported on wasm.)
-    // Legacy path: on non-ELF platforms this is the only implementation;
-    // on ELF it serves as the --cj-local-alias=false escape hatch (exactly
-    // the pre-feature behavior).
+    // Limit aliasing to StaticGenericTI array operands on these targets and
+    // when --cj-local-alias=false on ELF.
     Changed |= generateAliasForStaticGI(M);
   }
 
