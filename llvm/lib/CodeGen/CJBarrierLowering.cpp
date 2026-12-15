@@ -982,26 +982,38 @@ static bool hasHeapSlotMetadata(Instruction *I, Value *Slot) {
          !hasProvenNonHeapDestination(Slot);
 }
 
+static bool isAlwaysHeapAllocatorName(StringRef Name) {
+  return Name.isCangjieNewObjFunction() || Name == NewObjFastStr ||
+         Name == "CJ_MCC_NewPinnedObject" ||
+         Name == "CJ_MCC_NewWeakRefObject" ||
+         Name == "CJ_MCC_NewAndInitEnumTupleObject" ||
+         Name == "CJ_MCC_NewArray" || Name == "CJ_MCC_NewArray8" ||
+         Name == "CJ_MCC_NewArray16" || Name == "CJ_MCC_NewArray32" ||
+         Name == "CJ_MCC_NewArray64" || Name == "CJ_MCC_NewObjArray" ||
+         Name == "CJ_MCC_NewArrayGeneric";
+}
+
 // ZBarrierSetC2::set_barrier_data (zBarrierSetC2.cpp:341-364) determines
 // the storage domain before emitting the barrier. Cangjie also has stack
 // objects and headerless value storage in AS1: AS1 alone is not a proof.
 // Inspect the final allocation statepoint, after partial escape analysis.
+// Use a cycle-safe greatest-fixed-point subgraph proof (requiring at least one
+// concrete heap leaf so vacuous cycles fail closed).
 // FieldOffsets admits isAllocatedObjectField for the domain test only; the
 // dominance elision admits non-inbounds slots only through
 // isAllocationSlotStore, which also requires the allocation dominator.
-static bool hasHeapAllocationOrigin(Value *Ptr,
-                                    SmallPtrSetImpl<Value *> &Active,
-                                    DenseMap<Value *, bool> &Known,
-                                    bool FieldOffsets) {
-  auto It = Known.find(Ptr);
-  if (It != Known.end())
-    return It->second;
-  if (!Ptr->getType()->isPointerTy() ||
-      Ptr->getType()->getPointerAddressSpace() != 1 ||
-      Active.size() == 64 || !Active.insert(Ptr).second)
-    return false;
+static bool hasHeapAllocationOrigin(Value *Root, bool FieldOffsets) {
+  SmallVector<Value *, 16> Worklist{Root};
+  SmallPtrSet<Value *, 32> Seen;
+  bool SawHeapLeaf = false;
+  while (!Worklist.empty()) {
+    Value *Ptr = Worklist.pop_back_val();
+    if (!Seen.insert(Ptr).second)
+      continue;
+    if (Seen.size() > 64 || !Ptr->getType()->isPointerTy() ||
+        Ptr->getType()->getPointerAddressSpace() != 1)
+      return false;
 
-  bool Proven = [&]() {
     // PEA may store one stack object in another. A heap or global
     // source slot excludes stack-promoted referents.
     if (auto *Read = dyn_cast<IntrinsicInst>(Ptr)) {
@@ -1009,13 +1021,20 @@ static bool hasHeapAllocationOrigin(Value *Ptr,
         return false;
       switch (Read->getIntrinsicID()) {
       case Intrinsic::cj_gcread_static_ref:
-        return isa<GlobalVariable>(
-            Read->getArgOperand(0)->stripInBoundsOffsets());
+        if (!isa<GlobalVariable>(
+                Read->getArgOperand(0)->stripInBoundsOffsets()))
+          return false;
+        SawHeapLeaf = true;
+        continue;
       case Intrinsic::cj_gcread_ref:
       case Intrinsic::cj_gcread_weakref: {
         Value *Slot = Read->getArgOperand(GCReadRef::FieldPtr);
-        return hasHeapSlotMetadata(Read, Slot) ||
-               hasHeapAllocationOrigin(Slot, Active, Known, FieldOffsets);
+        if (hasHeapSlotMetadata(Read, Slot)) {
+          SawHeapLeaf = true;
+          continue;
+        }
+        Worklist.push_back(Slot);
+        continue;
       }
       default:
         break;
@@ -1023,56 +1042,59 @@ static bool hasHeapAllocationOrigin(Value *Ptr,
     }
     // On a slot-address instruction the annotation describes this address.
     if (isa<GetElementPtrInst, BitCastInst>(Ptr) &&
-        hasHeapSlotMetadata(cast<Instruction>(Ptr), Ptr))
-      return true;
+        hasHeapSlotMetadata(cast<Instruction>(Ptr), Ptr)) {
+      SawHeapLeaf = true;
+      continue;
+    }
     if (auto *Result = dyn_cast<GCResultInst>(Ptr)) {
       auto *SP = dyn_cast<GCStatepointInst>(Result->getStatepoint());
       const Function *Callee = SP ? SP->getActualCalledFunction() : nullptr;
-      if (!Callee)
+      if (!Callee || !isAlwaysHeapAllocatorName(Callee->getName()))
         return false;
-      StringRef Name = Callee->getName();
-      return Name.isCangjieNewObjFunction() || Name == NewObjFastStr ||
-             Name == "CJ_MCC_NewPinnedObject" ||
-             Name == "CJ_MCC_NewArray" || Name == "CJ_MCC_NewArray8" ||
-             Name == "CJ_MCC_NewArray16" || Name == "CJ_MCC_NewArray32" ||
-             Name == "CJ_MCC_NewArray64" || Name == "CJ_MCC_NewObjArray";
+      SawHeapLeaf = true;
+      continue;
     }
-    if (auto *Relocate = dyn_cast<GCRelocateInst>(Ptr))
-      return hasHeapAllocationOrigin(Relocate->getDerivedPtr(), Active, Known,
-                                     FieldOffsets);
+    if (auto *Relocate = dyn_cast<GCRelocateInst>(Ptr)) {
+      Worklist.push_back(Relocate->getDerivedPtr());
+      continue;
+    }
     if (auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
-      if (GEP->isInBounds())
-        return hasHeapAllocationOrigin(GEP->getPointerOperand(), Active, Known,
-                                       FieldOffsets);
-      return FieldOffsets && isAllocatedObjectField(GEP);
+      if (GEP->isInBounds()) {
+        Worklist.push_back(GEP->getPointerOperand());
+        continue;
+      }
+      if (FieldOffsets && isAllocatedObjectField(GEP)) {
+        SawHeapLeaf = true;
+        continue;
+      }
+      return false;
     }
-    if (auto *Op = dyn_cast<Operator>(Ptr))
+    if (auto *Op = dyn_cast<Operator>(Ptr)) {
       if (Op->getOpcode() == Instruction::BitCast ||
-          Op->getOpcode() == Instruction::AddrSpaceCast)
-        return hasHeapAllocationOrigin(Op->getOperand(0), Active, Known,
-                                       FieldOffsets);
-    if (auto *Phi = dyn_cast<PHINode>(Ptr)) {
-      for (Value *Incoming : Phi->incoming_values())
-        if (!hasHeapAllocationOrigin(Incoming, Active, Known, FieldOffsets))
-          return false;
-      return Phi->getNumIncomingValues() != 0;
+          Op->getOpcode() == Instruction::AddrSpaceCast ||
+          Op->getOpcode() == Instruction::Freeze) {
+        Worklist.push_back(Op->getOperand(0));
+        continue;
+      }
     }
-    if (auto *Select = dyn_cast<SelectInst>(Ptr))
-      return hasHeapAllocationOrigin(Select->getTrueValue(), Active, Known,
-                                     FieldOffsets) &&
-             hasHeapAllocationOrigin(Select->getFalseValue(), Active, Known,
-                                     FieldOffsets);
+    if (auto *Phi = dyn_cast<PHINode>(Ptr)) {
+      if (Phi->getNumIncomingValues() == 0)
+        return false;
+      append_range(Worklist, Phi->incoming_values());
+      continue;
+    }
+    if (auto *Select = dyn_cast<SelectInst>(Ptr)) {
+      Worklist.push_back(Select->getTrueValue());
+      Worklist.push_back(Select->getFalseValue());
+      continue;
+    }
     return false;
-  }();
-  Active.erase(Ptr);
-  Known[Ptr] = Proven;
-  return Proven;
+  }
+  return SawHeapLeaf;
 }
 
 static bool hasProvenHeapDestination(Value *Dst, bool FieldOffsets = false) {
-  SmallPtrSet<Value *, 16> Active;
-  DenseMap<Value *, bool> Known;
-  bool Proven = hasHeapAllocationOrigin(Dst, Active, Known, FieldOffsets);
+  bool Proven = hasHeapAllocationOrigin(Dst, FieldOffsets);
   if (Proven && isPlainStorage(Dst))
     report_fatal_error("conflicting heap and non-heap destination proofs");
   return Proven;
@@ -1649,20 +1671,172 @@ static uint64_t getKnownSlotExtent(Value *Ptr, const DataLayout &DL) {
   return CanBeNull || CanBeFreed ? 0 : Bytes;
 }
 
+static Value *stripRelocsAndCasts(Value *V) {
+  for (unsigned Depth = 0; Depth != 32; ++Depth) {
+    if (auto *Cast = dyn_cast<BitCastOperator>(V)) {
+      V = Cast->getOperand(0);
+    } else if (auto *Freeze = dyn_cast<FreezeInst>(V)) {
+      V = Freeze->getOperand(0);
+    } else if (auto *Reloc = dyn_cast<GCRelocateInst>(V)) {
+      if (Reloc->getIntrinsicID() != Intrinsic::cj_gc_relocate ||
+          Reloc->getBasePtr() != Reloc->getDerivedPtr())
+        break;
+      V = Reloc->getDerivedPtr();
+    } else {
+      break;
+    }
+  }
+  return V;
+}
+
+static uint64_t getTypeInfoObjectBytes(const Value *TIVal,
+                                       const DataLayout &DL) {
+  const uint64_t HeaderBytes = DL.getPointerSize(1);
+  if (HeaderBytes != 8)
+    return 0;
+  const Value *V = TIVal;
+  const GlobalVariable *GV = nullptr;
+  for (unsigned Depth = 0; Depth != 8; ++Depth) {
+    V = V->stripPointerCasts();
+    if (auto *GA = dyn_cast<GlobalAlias>(V)) {
+      if (GA->isInterposable())
+        return 0;
+      V = GA->getAliasee();
+      continue;
+    }
+    GV = dyn_cast<GlobalVariable>(V);
+    break;
+  }
+  if (!GV)
+    return 0;
+  if (MDNode *Rel = GV->getMetadata("RelatedType")) {
+    if (Rel->getNumOperands() >= 1) {
+      if (auto *Name = dyn_cast_or_null<MDString>(Rel->getOperand(0))) {
+        if (Name->getString().startswith("ObjLayout.")) {
+          if (StructType *ST =
+                  StructType::getTypeByName(GV->getContext(),
+                                            Name->getString())) {
+            if (ST->isSized()) {
+              uint64_t Payload = DL.getTypeAllocSize(ST).getFixedSize();
+              if (Payload <= UINT64_MAX - HeaderBytes)
+                return HeaderBytes + Payload;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (GV->hasDefinitiveInitializer()) {
+    if (auto *Data = dyn_cast<ConstantStruct>(GV->getInitializer())) {
+      if (Data->getNumOperands() > CIT_SIZE) {
+        auto *Kind = dyn_cast<ConstantInt>(Data->getOperand(CIT_TYPE));
+        auto *Size = dyn_cast<ConstantInt>(Data->getOperand(CIT_SIZE));
+        if (Kind && Size && Kind->getSExtValue() == TK_CLASS &&
+            !Size->isNegative() && Size->getValue().isIntN(64)) {
+          uint64_t Payload = Size->getZExtValue();
+          if (Payload <= UINT64_MAX - HeaderBytes)
+            return HeaderBytes + Payload;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static uint64_t getTypeInfoGuardedBytes(Value *Obj, BasicBlock *AtBB,
+                                        const DominatorTree &DT,
+                                        const DataLayout &DL) {
+  if (!AtBB)
+    return 0;
+  Value *CanonObj = stripRelocsAndCasts(Obj);
+  DomTreeNode *Node = DT.getNode(AtBB);
+  for (unsigned Depth = 0; Depth != 12 && Node && Node->getIDom();
+       ++Depth, Node = Node->getIDom()) {
+    BasicBlock *CurBB = Node->getBlock();
+    BasicBlock *Pred = CurBB->getSinglePredecessor();
+    if (!Pred)
+      continue;
+    auto *BI = dyn_cast<BranchInst>(Pred->getTerminator());
+    if (!BI || !BI->isConditional() || BI->getSuccessor(0) == BI->getSuccessor(1))
+      continue;
+    auto *IC = dyn_cast<ICmpInst>(BI->getCondition());
+    if (!IC)
+      continue;
+    bool IsEqEdge = (IC->getPredicate() == ICmpInst::ICMP_EQ &&
+                     BI->getSuccessor(0) == CurBB) ||
+                    (IC->getPredicate() == ICmpInst::ICMP_NE &&
+                     BI->getSuccessor(1) == CurBB);
+    if (!IsEqEdge)
+      continue;
+    for (unsigned Side = 0; Side < 2; ++Side) {
+      auto *LI = dyn_cast<LoadInst>(IC->getOperand(Side));
+      if (!LI || !LI->isSimple())
+        continue;
+      if (stripRelocsAndCasts(LI->getPointerOperand()) != CanonObj)
+        continue;
+      if (uint64_t Bytes =
+              getTypeInfoObjectBytes(IC->getOperand(1 - Side), DL))
+        return Bytes;
+    }
+  }
+  return 0;
+}
+
+static bool isGEPInBoundedObject(GEPOperator *GEP, uint64_t ObjBytes,
+                                 const DataLayout &DL) {
+  const uint64_t SlotBytes = DL.getPointerSize(1);
+  if (ObjBytes < SlotBytes)
+    return false;
+  APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+  if (GEP->accumulateConstantOffset(DL, Offset))
+    return !Offset.isNegative() && Offset.ule(ObjBytes - SlotBytes);
+  // Also recognize single-index GEPs selecting between two in-bounds constants
+  // (e.g. EqualityConstraint::execute selecting field 2 or 3).
+  if (GEP->getNumIndices() == 1) {
+    if (auto *Sel = dyn_cast<SelectInst>(GEP->getOperand(1))) {
+      auto *C1 = dyn_cast<ConstantInt>(Sel->getTrueValue());
+      auto *C2 = dyn_cast<ConstantInt>(Sel->getFalseValue());
+      Type *ElemTy = GEP->getSourceElementType();
+      if (C1 && C2 && ElemTy->isSized()) {
+        uint64_t Stride = DL.getTypeAllocSize(ElemTy).getFixedSize();
+        auto Fits = [&](const ConstantInt *C) {
+          if (C->isNegative() || !C->getValue().isIntN(64))
+            return false;
+          uint64_t Idx = C->getZExtValue();
+          return Stride == 0 ||
+                 (Idx <= (ObjBytes - SlotBytes) / Stride);
+        };
+        return Fits(C1) && Fits(C2);
+      }
+    }
+  }
+  return false;
+}
+
 // An allocation lies wholly inside or wholly outside the published ZGC
 // reservations: a stack, global or native object never shares pages with the
 // heap. Two slots reached from one SSA pointer through bitcasts and inbounds
 // GEPs address the same allocation (the rule hasHeapAllocationOrigin already
 // applies to allocation results), so they share one slot domain. The key is
 // the slot address, never the barrier's owner operand.
-static Value *getSlotDomainKey(Value *Slot, const DataLayout &DL) {
+static Value *getSlotDomainKey(Value *Slot, const DataLayout &DL,
+                               BasicBlock *AtBB = nullptr,
+                               const DominatorTree *DT = nullptr) {
   for (unsigned Depth = 0; Depth != 32; ++Depth) {
     if (auto *GEP = dyn_cast<GEPOperator>(Slot)) {
       if (!GEP->isInBounds()) {
+        bool ProvenInObject = false;
         APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
-        if (!GEP->accumulateConstantOffset(DL, Offset) || Offset.isNegative() ||
-            (!Offset.isZero() &&
-             !Offset.ult(getKnownSlotExtent(GEP->getPointerOperand(), DL))))
+        if (GEP->accumulateConstantOffset(DL, Offset) && !Offset.isNegative() &&
+            (Offset.isZero() ||
+             Offset.ult(getKnownSlotExtent(GEP->getPointerOperand(), DL)))) {
+          ProvenInObject = true;
+        } else if (AtBB && DT) {
+          if (uint64_t ObjBytes = getTypeInfoGuardedBytes(
+                  GEP->getPointerOperand(), AtBB, *DT, DL))
+            ProvenInObject = isGEPInBoundedObject(GEP, ObjBytes, DL);
+        }
+        if (!ProvenInObject)
           break;
       }
       Slot = GEP->getPointerOperand();
@@ -2018,6 +2192,9 @@ static void analyzeSlotDomainLeaders(
   };
   MapVector<Loop *, VersionGroup> VersionCandidates;
   const DataLayout &DL = F.getParent()->getDataLayout();
+  if (!Barriers.empty())
+    DT.emplace(F);
+  SmallPtrSet<CallInst *, 16> CheckedBarriers;
   for (CallInst *CI : Barriers) {
     if (!CI->getParent() || CompactBarriers.contains(CI))
       continue;
@@ -2029,9 +2206,13 @@ static void analyzeSlotDomainLeaders(
     Value *Slot = ID == Intrinsic::cj_gcread_weakref
                       ? CI->getArgOperand(GCReadRef::FieldPtr)
                       : getPointerArg(CI);
-    Value *Key = getSlotDomainKey(Slot, DL);
+    Value *Key = getSlotDomainKey(Slot, DL, CI->getParent(),
+                                  DT ? &*DT : nullptr);
     if (!isa<Instruction>(Key) && !isa<Argument>(Key))
       continue;
+    if (!HeapSlots.count(CI) && Key != Slot &&
+        hasProvenHeapDestination(Key, /*FieldOffsets=*/true))
+      HeapSlots.insert(CI);
     // Only these accesses receive a domain branch from the fast-path lowering.
     const bool Elided = CI->getMetadata(BarrierElidedMD) != nullptr;
     const bool Checked =
@@ -2064,8 +2245,6 @@ static void analyzeSlotDomainLeaders(
     SmallVectorImpl<CallInst *> &Earlier = Seen[LookupKey];
     CallInst *Leader = nullptr;
     if (!Earlier.empty() && !HeapSlots.count(CI)) {
-      if (!DT)
-        DT.emplace(F);
       if (DT->isReachableFromEntry(CI->getParent())) {
         unsigned Budget = 16;
         for (CallInst *Prev : reverse(Earlier)) {
@@ -2082,35 +2261,76 @@ static void analyzeSlotDomainLeaders(
       if (HeapSlots.count(Leader)) {
         HeapSlots.insert(CI);
       } else if (Checked) {
-        // Resolve the root before inserting: the insertion may rehash.
-        auto Root = Domains.LeaderOf.find(Leader);
-        CallInst *RootLeader =
-            Root != Domains.LeaderOf.end() ? Root->second : Leader;
-        Domains.LeaderOf[CI] = RootLeader;
+        if (Value *LD = Domains.LoopDomains.lookup(Leader)) {
+          Domains.LoopDomains[CI] = LD;
+        } else {
+          // Resolve the root before inserting: the insertion may rehash.
+          auto Root = Domains.LeaderOf.find(Leader);
+          CallInst *RootLeader =
+              Root != Domains.LeaderOf.end() ? Root->second : Leader;
+          Domains.LeaderOf[CI] = RootLeader;
 
-        // Reuse the preheader hit directly for strong array reads. This
-        // avoids carrying the leader's merged domain flag around an
-        // unrolled loop. On a miss CJ_MCC_ReadRefField classifies the actual
-        // slot, including other heap reservations. Weak reads and stores
-        // still need the exact domain. Keep the frozen base common to the
-        // test and both inbounds GEPs, even for an undef input.
-        Value *Hit = Domains.InteriorHits.lookup(RootLeader);
-        auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
-        if (Hit && ID == Intrinsic::cj_gcread_ref && GEP &&
-            GEP->isInBounds() && GEP->getPointerOperand() == Key &&
-            DT->dominates(cast<Instruction>(Hit), GEP)) {
-          auto *First = cast<GetElementPtrInst>(
-              RootLeader->getArgOperand(GCReadRef::FieldPtr));
-          auto *Base = dyn_cast<FreezeInst>(First->getPointerOperand());
-          if (Base && Base->getOperand(0) == Key) {
-            GEP->setOperand(0, Base);
-            Domains.LoopDomains[CI] = Hit;
+          // Reuse the preheader hit directly for strong array reads. This
+          // avoids carrying the leader's merged domain flag around an
+          // unrolled loop. On a miss CJ_MCC_ReadRefField classifies the actual
+          // slot, including other heap reservations. Weak reads and stores
+          // still need the exact domain. Keep the frozen base common to the
+          // test and both inbounds GEPs, even for an undef input.
+          Value *Hit = Domains.InteriorHits.lookup(RootLeader);
+          auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
+          if (Hit && ID == Intrinsic::cj_gcread_ref && GEP &&
+              GEP->isInBounds() && GEP->getPointerOperand() == Key &&
+              DT->dominates(cast<Instruction>(Hit), GEP)) {
+            auto *First = cast<GetElementPtrInst>(
+                RootLeader->getArgOperand(GCReadRef::FieldPtr));
+            auto *Base = dyn_cast<FreezeInst>(First->getPointerOperand());
+            if (Base && Base->getOperand(0) == Key) {
+              GEP->setOperand(0, Base);
+              Domains.LoopDomains[CI] = Hit;
+            }
+          }
+        }
+      }
+    } else if (!HeapSlots.count(CI) && Checked &&
+               isa<GEPOperator>(Slot->stripPointerCasts()) &&
+               DT->isReachableFromEntry(CI->getParent())) {
+      // A reference loaded from a heap slot (without !untrusted_ref) cannot
+      // point to a stack-promoted or @local object. Propagate the dominating
+      // producer's run-time heap-domain decision along in-object chains:
+      // true -> fast heap barrier; false -> general runtime accessor fallback
+      // (which handles both stack and heap slots soundly).
+      Value *Origin = stripRelocsAndCasts(Key);
+      if (auto *Prod = dyn_cast<CallInst>(Origin)) {
+        unsigned ProdID = Prod->getIntrinsicID();
+        if ((ProdID == Intrinsic::cj_gcread_ref ||
+             ProdID == Intrinsic::cj_gcread_weakref) &&
+            Prod != CI && !Prod->getMetadata(LLVMContext::MD_untrusted_ref) &&
+            !CompactBarriers.contains(Prod) && DT->dominates(Prod, CI)) {
+          Value *ProdSlot = ProdID == Intrinsic::cj_gcread_weakref
+                                ? Prod->getArgOperand(GCReadRef::FieldPtr)
+                                : getPointerArg(Prod);
+          if (!hasProvenNonHeapDestination(ProdSlot)) {
+            if (HeapSlots.count(Prod) || Prod->getMetadata(BarrierElidedMD)) {
+              HeapSlots.insert(CI);
+            } else if (Value *LD = Domains.LoopDomains.lookup(Prod)) {
+              Domains.LoopDomains[CI] = LD;
+              Leader = Prod;
+            } else if (CheckedBarriers.contains(Prod)) {
+              auto Root = Domains.LeaderOf.find(Prod);
+              CallInst *RootLeader =
+                  Root != Domains.LeaderOf.end() ? Root->second : Prod;
+              Domains.LeaderOf[CI] = RootLeader;
+              Leader = RootLeader;
+            }
           }
         }
       }
     }
-    if (HeapSlots.count(CI) || Checked)
+    if (HeapSlots.count(CI) || Checked) {
       Earlier.push_back(CI);
+      if (Checked && !HeapSlots.count(CI))
+        CheckedBarriers.insert(CI);
+    }
 
     // A single header access may execute on every iteration. Classify its
     // invariant address once. If checking the base in place of the slot,
@@ -2458,6 +2678,22 @@ static void analyzeSlotDomainLeaders(
     }
   }
 
+  // Ensure no LeaderOf follower references a leader that was moved into
+  // VersionedReads (which becomes HeapSlots and records no runtime decision).
+  if (!VersionedReads.empty()) {
+    SmallVector<CallInst *, 8> StaleFollowers;
+    for (const auto &KV : Domains.LeaderOf) {
+      if (VersionedReads.contains(KV.second))
+        StaleFollowers.push_back(KV.first);
+    }
+    for (CallInst *Follower : StaleFollowers) {
+      CallInst *Root = Domains.LeaderOf.lookup(Follower);
+      Domains.LeaderOf.erase(Follower);
+      if (Value *LD = Domains.LoopDomains.lookup(Root))
+        Domains.LoopDomains[Follower] = LD;
+    }
+  }
+
   // Make all live-outs explicit while the dominator tree is current. After
   // cloning, the original reads are heap-only and publish no shared domain
   // decision to any follower outside the loop.
@@ -2484,6 +2720,18 @@ static void analyzeSlotDomainLeaders(
         emitReservedHeapSlot(B, F.getParent(), Addr, "cj.loop.inheap");
     for (CallInst *CI : ActiveHoist)
       Domains.LoopDomains[CI] = Domain;
+  }
+  if (!Hoist.empty()) {
+    SmallVector<CallInst *, 8> HoistedFollowers;
+    for (const auto &KV : Domains.LeaderOf) {
+      if (Domains.LoopDomains.count(KV.second))
+        HoistedFollowers.push_back(KV.first);
+    }
+    for (CallInst *Follower : HoistedFollowers) {
+      Value *LD = Domains.LoopDomains.lookup(Domains.LeaderOf.lookup(Follower));
+      Domains.LeaderOf.erase(Follower);
+      Domains.LoopDomains[Follower] = LD;
+    }
   }
 }
 

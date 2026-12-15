@@ -19,6 +19,9 @@
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJIntrinsics.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -68,6 +71,16 @@ static cl::opt<bool> EnableCJInlineIsSubType(
     "cj-inline-is-subtype", cl::Hidden, cl::init(true),
     cl::desc("Inline the non-null pointer equality fast path before "
              "CJ_MCC_IsSubType calls"));
+
+static cl::opt<bool> EnableCJFoldPow(
+    "cj-fold-pow", cl::Hidden, cl::init(true),
+    cl::desc("Fold bit-exact constant-exponent llvm.pow/powi calls before "
+             "lowering to CJ_CORE_CPow"));
+
+static cl::opt<bool> EnableCJMarkInObjectGEP(
+    "cj-mark-inobject-gep", cl::Hidden, cl::init(true),
+    cl::desc("Preserve in-object GEP inbounds proofs from ObjLayout/ArrayLayout "
+             "TBAA on GC reference barriers before clearing TBAA"));
 
 namespace llvm {
 extern cl::opt<bool> CangjieJIT;
@@ -169,6 +182,81 @@ static void lowerCJMemset(CallInst *CI) {
   CI->setCalledFunction(NewFn);
 }
 
+static Value *tryFoldCJPowConstant(Function &F, CallInst *CI) {
+  if (!EnableCJFoldPow)
+    return nullptr;
+  Value *Base = CI->getArgOperand(0);
+  Value *Expo = CI->getArgOperand(1);
+  Type *Ty = CI->getType();
+  IRBuilder<> B(CI);
+  B.SetCurrentDebugLocation(CI->getDebugLoc());
+  B.setFastMathFlags(CI->getFastMathFlags());
+
+  if (CI->getIntrinsicID() == Intrinsic::powi) {
+    auto *ExpCI = dyn_cast<ConstantInt>(Expo);
+    if (!ExpCI)
+      return nullptr;
+    int64_t E = ExpCI->getSExtValue();
+    // Exact parity with CJ_CORE_FastPowerFloatInt32 (math.c:50-84):
+    // 0 -> 1.0, 1 -> x, -1 -> 1.0/x, 2 -> x*x on all IEEE-754 inputs.
+    if (E == 0)
+      return ConstantFP::get(Ty, 1.0);
+    if (E == 1)
+      return Base;
+    if (E == -1)
+      return B.CreateFDiv(ConstantFP::get(Ty, 1.0), Base, "powi.recip");
+    if (E == 2)
+      return B.CreateFMul(Base, Base, "powi.sq");
+    return nullptr;
+  }
+
+  auto *ExpFP = dyn_cast<ConstantFP>(Expo);
+  if (!ExpFP)
+    return nullptr;
+  const APFloat &Exp = ExpFP->getValueAPF();
+
+  // Exact IEEE-754 + CJ_CORE_CPow/CJ_CORE_CPowf parity (math.c:86-100):
+  // - pow(x, +-0.0) == 1.0 for all x (including NaN, +-Inf, +-0.0)
+  // - pow(x, 1.0)   == x
+  // - pow(x, -1.0)  == 1.0 / x
+  // - pow(x, 2.0)   == x * x
+  // - pow(x, 0.5)   == (x == -Inf) ? +Inf : fabs(sqrt(x))
+  //   (handles -0.0 -> +0.0 via fabs and -Inf -> +Inf via select; finite x < 0
+  //    and NaN both produce NaN from sqrt, matching CJ_CORE_CPow).
+  // Do NOT fold 1.0/3.0 (0x3fd5555555555555) to cbrt(x): it differs by 1-2 ULP
+  // on 45/64 SHA-256 primes and disagrees on negative finite inputs.
+  if (Exp.isZero())
+    return ConstantFP::get(Ty, 1.0);
+  if (Exp.isExactlyValue(1.0))
+    return Base;
+  if (Exp.isExactlyValue(-1.0))
+    return B.CreateFDiv(ConstantFP::get(Ty, 1.0), Base, "pow.recip");
+  if (Exp.isExactlyValue(2.0))
+    return B.CreateFMul(Base, Base, "pow.sq");
+  if (Exp.isExactlyValue(0.5)) {
+    Function *SqrtFn =
+        Intrinsic::getDeclaration(F.getParent(), Intrinsic::sqrt, Ty);
+    CallInst *Sqrt = B.CreateCall(SqrtFn, {Base}, "pow.sqrt");
+    Sqrt->copyFastMathFlags(CI);
+    Value *Res = Sqrt;
+    if (!CI->hasNoSignedZeros()) {
+      Function *FAbsFn =
+          Intrinsic::getDeclaration(F.getParent(), Intrinsic::fabs, Ty);
+      CallInst *Abs = B.CreateCall(FAbsFn, {Res}, "pow.abs");
+      Abs->copyFastMathFlags(CI);
+      Res = Abs;
+    }
+    if (!CI->hasNoInfs() && !isKnownNeverInfinity(Base, /*TLI=*/nullptr)) {
+      Value *NegInf = ConstantFP::getInfinity(Ty, /*Negative=*/true);
+      Value *PosInf = ConstantFP::getInfinity(Ty, /*Negative=*/false);
+      Value *IsNegInf = B.CreateFCmpOEQ(Base, NegInf, "pow.isneginf");
+      Res = B.CreateSelect(IsNegInf, PosInf, Res, "pow.sqrt.res");
+    }
+    return Res;
+  }
+  return nullptr;
+}
+
 static void lowerCJPow(Function &F, CallInst *CI) {
   // get pow funcType
   const auto *FT = CI->getCalledFunction()->getFunctionType();
@@ -189,11 +277,36 @@ static void lowerCJPow(Function &F, CallInst *CI) {
             ParamTypes[1]->isIntegerTy(32)))) && // 32BitWidth
          "Unsupported Pow FuncParamType");
 
+  if (Value *Folded = tryFoldCJPowConstant(F, CI)) {
+    CI->replaceAllUsesWith(Folded);
+    CI->eraseFromParent();
+    return;
+  }
+
   std::string CJPowFuncStr;
+  bool DirectLibm = false;
+  const Triple TT(F.getParent()->getTargetTriple());
+  auto *ExpFP = dyn_cast<ConstantFP>(CI->getArgOperand(1));
+  const bool CanBypassCPowGuard =
+      EnableCJFoldPow && !CangjieJIT && ExpFP &&
+      ExpFP->getValueAPF().isFinite() && TT.isOSLinux() &&
+      TT.getEnvironment() == Triple::GNU &&
+      (ExpFP->getValueAPF().isInteger() ||
+       CannotBeOrderedLessThanZero(CI->getArgOperand(0), /*TLI=*/nullptr));
   if (ParamTypes[1]->isDoubleTy()) {
-    CJPowFuncStr = "CJ_CORE_CPow";
+    if (CanBypassCPowGuard) {
+      CJPowFuncStr = "pow";
+      DirectLibm = true;
+    } else {
+      CJPowFuncStr = "CJ_CORE_CPow";
+    }
   } else if (ParamTypes[1]->isFloatTy()) {
-    CJPowFuncStr = "CJ_CORE_CPowf";
+    if (CanBypassCPowGuard) {
+      CJPowFuncStr = "powf";
+      DirectLibm = true;
+    } else {
+      CJPowFuncStr = "CJ_CORE_CPowf";
+    }
   } else if (ParamTypes[1]->isIntegerTy(32)) { // 32BitWidth
     CJPowFuncStr = "CJ_CORE_FastPowerFloatInt32";
   } else {
@@ -202,10 +315,183 @@ static void lowerCJPow(Function &F, CallInst *CI) {
 
   // insert new CJ pow function
   auto *CJPowFT = FunctionType::get(ParamTypes[0], ParamTypes, false);
+  if (DirectLibm) {
+    if (Function *Existing = F.getParent()->getFunction(CJPowFuncStr)) {
+      if (Existing->getFunctionType() != CJPowFT) {
+        CJPowFuncStr =
+            ParamTypes[1]->isDoubleTy() ? "CJ_CORE_CPow" : "CJ_CORE_CPowf";
+        DirectLibm = false;
+      }
+    }
+  }
   Function *CJPowFunc = cast<Function>(
       F.getParent()->getOrInsertFunction(CJPowFuncStr, CJPowFT).getCallee());
   CJPowFunc->addFnAttr(Attribute::get(F.getContext(), "gc-leaf-function"));
+  if (DirectLibm) {
+    CJPowFunc->addFnAttr(Attribute::NoUnwind);
+    CJPowFunc->addFnAttr(Attribute::WillReturn);
+  }
   CI->setCalledFunction(CJPowFunc);
+}
+
+static bool isNonHeapOrNullBarrierRoot(const Value *V) {
+  return isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
+         isa<AllocaInst>(V) || isa<GlobalValue>(V) ||
+         isa<AddrSpaceCastInst>(V) || isa<IntToPtrInst>(V);
+}
+
+// Before replaceInvalidAddrpaceCast strips TBAA, recover in-object GEP inbounds
+// proofs for GC reference barriers whose TBAA struct-path tag names a Cangjie
+// class ObjLayout, RawArray ArrayLayout, or embedded record at a verified
+// non-negative header+field offset. Never mutates hoisted/multi-use GEPs in
+// place (clones locally right before the dereferencing barrier) so no non-deref
+// path can observe poison on a null base.
+static bool markInObjectBarrierGEPs(Function &F) {
+  if (CangjieJIT || CangjieLTOPreOpt || !EnableCJMarkInObjectGEP)
+    return false;
+  Module &M = *F.getParent();
+  const DataLayout &DL = M.getDataLayout();
+  constexpr uint64_t ObjectHeadSize = 8;
+  constexpr uint64_t MaxZeroPageSafeOffset = 4096;
+  if (DL.getPointerSize(1) != ObjectHeadSize)
+    return false;
+  LLVMContext &Ctx = F.getContext();
+
+  SmallVector<CallInst *, 16> Barriers;
+  for (Instruction &I : instructions(F)) {
+    auto *CI = dyn_cast<CallInst>(&I);
+    if (!CI)
+      continue;
+    unsigned ID = CI->getIntrinsicID();
+    if (ID == Intrinsic::cj_gcread_ref || ID == Intrinsic::cj_gcread_weakref ||
+        ID == Intrinsic::cj_gcwrite_ref)
+      if (CI->getMetadata(LLVMContext::MD_tbaa))
+        Barriers.push_back(CI);
+  }
+  if (Barriers.empty())
+    return false;
+
+  bool Changed = false;
+  auto ensureInBoundsArg = [&](GetElementPtrInst *GEP, CallInst *CI,
+                               unsigned ArgIdx) {
+    if (GEP->isInBounds())
+      return;
+    if (GEP->getParent() == CI->getParent() && GEP->hasOneUse()) {
+      GEP->setIsInBounds(true);
+    } else {
+      auto *Clone = cast<GetElementPtrInst>(GEP->clone());
+      Clone->setIsInBounds(true);
+      Clone->setDebugLoc(GEP->getDebugLoc());
+      Clone->insertBefore(CI);
+      CI->setArgOperand(ArgIdx, Clone);
+    }
+    Changed = true;
+  };
+
+  for (CallInst *CI : Barriers) {
+    MDNode *Tag = CI->getMetadata(LLVMContext::MD_tbaa);
+    if (!Tag || Tag->getNumOperands() < 3)
+      continue;
+    auto *BaseTypeMD = dyn_cast_or_null<MDNode>(Tag->getOperand(0));
+    auto *OffMD = mdconst::dyn_extract_or_null<ConstantInt>(Tag->getOperand(2));
+    if (!BaseTypeMD || BaseTypeMD->getNumOperands() < 1 || !OffMD ||
+        OffMD->isNegative())
+      continue;
+    auto *BaseNameMD = dyn_cast_or_null<MDString>(BaseTypeMD->getOperand(0));
+    if (!BaseNameMD)
+      continue;
+    StringRef TypeName = BaseNameMD->getString();
+    uint64_t FieldOff = OffMD->getZExtValue();
+
+    unsigned ID = CI->getIntrinsicID();
+    unsigned SlotArgIdx = (ID == Intrinsic::cj_gcwrite_ref)
+                              ? cangjie::GCWriteRef::FieldPtr
+                              : cangjie::GCReadRef::FieldPtr;
+    Value *Slot = CI->getArgOperand(SlotArgIdx);
+    auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
+    if (!GEP || GEP->getPointerAddressSpace() != 1)
+      continue;
+
+    if (TypeName.startswith("ObjLayout.")) {
+      if (GEP->isInBounds())
+        continue;
+      StructType *ST = StructType::getTypeByName(Ctx, TypeName);
+      if (!ST || !ST->isSized())
+        continue;
+      uint64_t PayloadBytes = DL.getTypeAllocSize(ST).getFixedSize();
+      if (FieldOff > PayloadBytes || PayloadBytes - FieldOff < ObjectHeadSize)
+        continue;
+      Value *Base = GEP->getPointerOperand();
+      if (!Base->getType()->isPointerTy() ||
+          Base->getType()->getPointerAddressSpace() != 1 ||
+          isNonHeapOrNullBarrierRoot(Base))
+        continue;
+      APInt Off(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+      if (!GEP->accumulateConstantOffset(DL, Off) || Off.isNegative() ||
+          Off.uge(MaxZeroPageSafeOffset) ||
+          Off.getZExtValue() != ObjectHeadSize + FieldOff)
+        continue;
+      ensureInBoundsArg(GEP, CI, SlotArgIdx);
+    } else if (TypeName.startswith("ArrayLayout.")) {
+      if (!GEP->isInBounds())
+        continue;
+      auto *Outer = dyn_cast<GetElementPtrInst>(GEP->getPointerOperand());
+      if (!Outer || Outer->isInBounds() ||
+          Outer->getPointerAddressSpace() != 1)
+        continue;
+      Value *Base = Outer->getPointerOperand();
+      if (!Base->getType()->isPointerTy() ||
+          Base->getType()->getPointerAddressSpace() != 1 ||
+          isNonHeapOrNullBarrierRoot(Base))
+        continue;
+      APInt Off(DL.getIndexTypeSizeInBits(Outer->getType()), 0);
+      if (!Outer->accumulateConstantOffset(DL, Off) ||
+          Off.getZExtValue() != ObjectHeadSize)
+        continue;
+      if (Outer->getParent() == GEP->getParent() && Outer->hasOneUse() &&
+          GEP->getParent() == CI->getParent()) {
+        Outer->setIsInBounds(true);
+      } else if (GEP->getParent() == CI->getParent() && GEP->hasOneUse()) {
+        auto *OuterClone = cast<GetElementPtrInst>(Outer->clone());
+        OuterClone->setIsInBounds(true);
+        OuterClone->setDebugLoc(Outer->getDebugLoc());
+        OuterClone->insertBefore(GEP);
+        GEP->setOperand(0, OuterClone);
+      } else {
+        auto *OuterClone = cast<GetElementPtrInst>(Outer->clone());
+        OuterClone->setIsInBounds(true);
+        OuterClone->setDebugLoc(Outer->getDebugLoc());
+        OuterClone->insertBefore(CI);
+        auto *InnerClone = cast<GetElementPtrInst>(GEP->clone());
+        InnerClone->setOperand(0, OuterClone);
+        InnerClone->setDebugLoc(GEP->getDebugLoc());
+        InnerClone->insertBefore(CI);
+        CI->setArgOperand(SlotArgIdx, InnerClone);
+      }
+      Changed = true;
+    } else if (TypeName.startswith("record.")) {
+      if (GEP->isInBounds())
+        continue;
+      StructType *ST = StructType::getTypeByName(Ctx, TypeName);
+      if (!ST || !ST->isSized())
+        continue;
+      uint64_t RecordBytes = DL.getTypeAllocSize(ST).getFixedSize();
+      if (FieldOff > RecordBytes || RecordBytes - FieldOff < ObjectHeadSize)
+        continue;
+      Value *Base = GEP->getPointerOperand();
+      if (Base != cangjie::getBaseObj(CI) || !Base->getType()->isPointerTy() ||
+          Base->getType()->getPointerAddressSpace() != 1 ||
+          isNonHeapOrNullBarrierRoot(Base))
+        continue;
+      APInt Off(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+      if (!GEP->accumulateConstantOffset(DL, Off) || Off.isNegative() ||
+          Off.uge(MaxZeroPageSafeOffset) ||
+          Off.getZExtValue() != ObjectHeadSize + FieldOff)
+        continue;
+      ensureInBoundsArg(GEP, CI, SlotArgIdx);
+    }
+  }
+  return Changed;
 }
 
 // IR after inline:
@@ -852,6 +1138,7 @@ static bool runOnFunction(Function &F, unsigned OptLevel, bool OptForSize) {
 
   Changed |= fuseResidualMTableOuterTIPairs(F);
   Changed |= markfastCall(F);
+  Changed |= markInObjectBarrierGEPs(F);
   Changed |= replaceInvalidAddrpaceCast(F);
   const Triple TT(F.getParent()->getTargetTriple());
   Changed |= insertStackCheck(F);
