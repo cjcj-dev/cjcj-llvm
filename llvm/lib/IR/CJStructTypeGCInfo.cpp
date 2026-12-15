@@ -94,13 +94,8 @@ bool llvm::isCJPlainStorage(const Value *Ptr) {
       SawPlainLeaf = true;
       continue;
     }
-    if (isa<GlobalValue>(V) || isa<ConstantPointerNull>(V) ||
-        isa<UndefValue>(V))
-      return false;
-    if (PTy->getAddressSpace() == 0) {
-      SawPlainLeaf = true;
-      continue;
-    }
+    // Fail closed for every non-alloca leaf (including GlobalValue, null,
+    // undef, and arbitrary AS0 arguments/calls/loads which may alias globals).
     return false;
   }
   return SawPlainLeaf;
@@ -305,7 +300,7 @@ StructType *llvm::getCJExtensionDefLayout(LLVMContext &C) {
                              Int8PtrTy, Int8PtrTy, Int8PtrTy});
 }
 
-Type *llvm::getCJPointeeType(const Value *V, const CallBase *Site) {
+Type *llvm::getCJPointeeType(const Value *V, const Instruction *Site) {
   if (!V || !V->getType()->isPointerTy())
     return nullptr;
   if (Site) {

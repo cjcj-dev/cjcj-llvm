@@ -429,7 +429,7 @@ static bool markInObjectBarrierGEPs(Function &F) {
       auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
       if (!ST)
         ST = dyn_cast_or_null<StructType>(
-            getCJPointeeType(GEP->getPointerOperand(), CI));
+            getCJPointeeType(GEP->getPointerOperand(), Access));
       if (!ST || !ST->isSized())
         continue;
       uint64_t PayloadBytes = DL.getTypeAllocSize(ST).getFixedSize();
@@ -489,7 +489,7 @@ static bool markInObjectBarrierGEPs(Function &F) {
       auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
       if (!ST)
         ST = dyn_cast_or_null<StructType>(
-            getCJPointeeType(GEP->getPointerOperand(), CI));
+            getCJPointeeType(GEP->getPointerOperand(), Access));
       if (!ST || !ST->isSized())
         continue;
       uint64_t RecordBytes = DL.getTypeAllocSize(ST).getFixedSize();

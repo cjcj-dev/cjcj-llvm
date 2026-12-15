@@ -1483,9 +1483,13 @@ public:
     if (!Val->getType()->isPointerTy())
       return;
     // Simple managed AS1 ref stores lower directly through ZGC store barriers
-    // in CJBarrierLowering.
-    if (isManagedAS1RefStore(SI))
+    // in CJBarrierLowering and must carry an explicit known cj_strength.
+    if (isManagedAS1RefStore(SI)) {
+      Assert(SI.getCJStoreStrength() != GCWriteRef::Unknown,
+             "Managed AS1 reference store must specify explicit cj_strength.",
+             &SI);
       return;
+    }
     Value *ValBase = findMemoryBasePointer(Val);
     if (isGCPointerType(ValBase->getType()) &&
         isGCPointerType(PtrBase->getType()) &&

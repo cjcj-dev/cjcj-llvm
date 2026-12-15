@@ -91,7 +91,7 @@ StructType *getCJExtensionDefLayout(LLVMContext &C);
 
 /// Return the type accessed through V, or nullptr when it is unknown.
 /// Site's AggType describes the barrier payload beginning at V.
-Type *getCJPointeeType(const Value *V, const CallBase *Site = nullptr);
+Type *getCJPointeeType(const Value *V, const Instruction *Site = nullptr);
 
 struct BitMapInfo {
   bool HasRef = false;

@@ -100,8 +100,8 @@ define void @unknown_then_primitive(i8 addrspace(1)* %base) gc "cangjie" {
 }
 
 ; CHECK-LABEL: define void @typed_without_metadata(
-; CHECK: store i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p0
-; CHECK: store i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p16
+; CHECK: store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p0
+; CHECK: store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p16
 ; CHECK-NOT: @llvm.memset
 ; CHECK: ret void
 ; ASM-LABEL: typed_without_metadata:
@@ -110,7 +110,7 @@ define void @unknown_then_primitive(i8 addrspace(1)* %base) gc "cangjie" {
 define void @typed_without_metadata(i8 addrspace(1)* %base) gc "cangjie" {
   %r0 = getelementptr i8, i8 addrspace(1)* %base, i64 0
   %p0 = bitcast i8 addrspace(1)* %r0 to i8 addrspace(1)* addrspace(1)*
-  store i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p0, align 8
+  store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p0, align 8
   %b8 = getelementptr i8, i8 addrspace(1)* %base, i64 8
   %i8 = bitcast i8 addrspace(1)* %b8 to i32 addrspace(1)*
   store i32 0, i32 addrspace(1)* %i8, align 4
@@ -119,7 +119,7 @@ define void @typed_without_metadata(i8 addrspace(1)* %base) gc "cangjie" {
   store i32 0, i32 addrspace(1)* %i12, align 4
   %r16 = getelementptr i8, i8 addrspace(1)* %base, i64 16
   %p16 = bitcast i8 addrspace(1)* %r16 to i8 addrspace(1)* addrspace(1)*
-  store i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p16, align 8
+  store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p16, align 8
   ret void
 }
 

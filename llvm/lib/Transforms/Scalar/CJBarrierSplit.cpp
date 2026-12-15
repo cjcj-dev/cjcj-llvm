@@ -326,23 +326,121 @@ public:
   // Only record_mut ($BP companion owner) and explicit global-struct sentinel
   // bases require keeping the baseObj-carrying barrier intrinsic. Ordinary
   // managed heap accesses lower directly from native AS1 load/store.
+  // Walk Slot and Base recursively (fail-closed) through GEPs, casts, freezes,
+  // PHIs, and selects so non-zero RefPos GEPs and merged bases never drop $BP
+  // or inttoptr(1).
   bool keepsIntrinsicBaseObj(Value *Base, Value *Slot) const {
     if (!Base)
       return false;
-    Value *StrippedBase = Base->stripPointerCasts();
-    if (auto *Arg = dyn_cast<Argument>(StrippedBase)) {
-      const Function *F = Arg->getParent();
-      unsigned ThisIndex = F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
-      if (F->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex + 1)
+
+    auto HasSensitiveSlotRoot = [](const Value *Root) -> bool {
+      SmallVector<const Value *, 8> Worklist{Root};
+      SmallPtrSet<const Value *, 16> Visited;
+      while (!Worklist.empty()) {
+        const Value *V = Worklist.pop_back_val();
+        if (!V || !Visited.insert(V).second)
+          continue;
+        if (Visited.size() > 64)
+          return true;
+        if (auto *PN = dyn_cast<PHINode>(V)) {
+          for (const Value *Inc : PN->incoming_values())
+            Worklist.push_back(Inc);
+          continue;
+        }
+        if (auto *Sel = dyn_cast<SelectInst>(V)) {
+          Worklist.push_back(Sel->getTrueValue());
+          Worklist.push_back(Sel->getFalseValue());
+          continue;
+        }
+        if (auto *Op = dyn_cast<Operator>(V)) {
+          switch (Op->getOpcode()) {
+          case Instruction::GetElementPtr:
+          case Instruction::BitCast:
+          case Instruction::AddrSpaceCast:
+          case Instruction::Freeze:
+            Worklist.push_back(Op->getOperand(0));
+            continue;
+          case Instruction::Select:
+            Worklist.push_back(Op->getOperand(1));
+            Worklist.push_back(Op->getOperand(2));
+            continue;
+          default:
+            break;
+          }
+        }
+        if (auto *Alias = dyn_cast<GlobalAlias>(V)) {
+          if (!Alias->isInterposable()) {
+            Worklist.push_back(Alias->getAliasee());
+            continue;
+          }
+        }
+        if (auto *Arg = dyn_cast<Argument>(V); Arg && isCJMutThisArg(Arg))
+          return true;
+        if (auto *GV = dyn_cast<GlobalVariable>(V);
+            GV && GV->getAddressSpace() == 0)
+          return true;
+      }
+      return false;
+    };
+    if (Slot && HasSensitiveSlotRoot(Slot))
+      return true;
+
+    SmallVector<const Value *, 8> BaseWorklist{Base};
+    SmallPtrSet<const Value *, 16> BaseVisited;
+    while (!BaseWorklist.empty()) {
+      const Value *V = BaseWorklist.pop_back_val();
+      if (!V || !BaseVisited.insert(V).second)
+        continue;
+      if (BaseVisited.size() > 64)
+        return true;
+      if (auto *PN = dyn_cast<PHINode>(V)) {
+        if (PN->getNumIncomingValues() == 0)
+          return true;
+        for (const Value *Inc : PN->incoming_values())
+          BaseWorklist.push_back(Inc);
+        continue;
+      }
+      if (auto *Sel = dyn_cast<SelectInst>(V)) {
+        BaseWorklist.push_back(Sel->getTrueValue());
+        BaseWorklist.push_back(Sel->getFalseValue());
+        continue;
+      }
+      if (auto *Op = dyn_cast<Operator>(V)) {
+        switch (Op->getOpcode()) {
+        case Instruction::IntToPtr:
+          return true;
+        case Instruction::GetElementPtr:
+        case Instruction::BitCast:
+        case Instruction::AddrSpaceCast:
+        case Instruction::Freeze:
+          BaseWorklist.push_back(Op->getOperand(0));
+          continue;
+        case Instruction::Select:
+          BaseWorklist.push_back(Op->getOperand(1));
+          BaseWorklist.push_back(Op->getOperand(2));
+          continue;
+        default:
+          break;
+        }
+      }
+      if (auto *Alias = dyn_cast<GlobalAlias>(V)) {
+        if (!Alias->isInterposable()) {
+          BaseWorklist.push_back(Alias->getAliasee());
+          continue;
+        }
+      }
+      if (auto *Arg = dyn_cast<Argument>(V)) {
+        const Function *F = Arg->getParent();
+        unsigned ThisIndex =
+            F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
+        if (F->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex + 1)
+          return true;
+        continue;
+      }
+      if (isa<GlobalVariable>(V))
         return true;
     }
-    if (auto *SlotArg = dyn_cast<Argument>(Slot->stripPointerCasts()))
-      if (isCJMutThisArg(SlotArg))
-        return true;
-    if (auto *CE = dyn_cast<ConstantExpr>(StrippedBase))
-      if (CE->getOpcode() == Instruction::IntToPtr)
-        return true;
-    return isa<IntToPtrInst>(StrippedBase);
+    return false;
   }
 
   // InsertCJTBAA describes a struct read using its destination's layout.

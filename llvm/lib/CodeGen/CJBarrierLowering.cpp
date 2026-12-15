@@ -2321,9 +2321,7 @@ static void analyzeSlotDomainLeaders(
       Value *Base = Field->getPointerOperand();
       if (Argument *Receiver = getRelocatedReceiver(Base)) {
         LookupKey = Receiver;
-        if (ID == Intrinsic::cj_gcread_ref &&
-            (Base == getBaseObj(CI) ||
-             isa<ConstantPointerNull>(getBaseObj(CI))))
+        if (ID == Intrinsic::cj_gcread_ref && Base == getBaseObj(CI))
           Domains.ReceiverReads.insert(CI);
       }
     }
@@ -2914,7 +2912,7 @@ public:
     if (Domain && Domains && Domains->ReceiverReads.contains(ReadBarrier) &&
         !Domains->LoopDomains.count(ReadBarrier) && IsX86_64 &&
         Triple(M->getTargetTriple()).isOSLinux())
-      Erased |= inlinePlainReceiverRead(RefFieldPtr, Rec);
+      inlinePlainReceiverRead(RefFieldPtr, Rec);
     if (Domain && Domains)
       Domains->record(ReadBarrier, Rec.JoinBB, Rec.SlowBBs.back());
     Tracker.addRecord(std::move(Rec));
@@ -2925,15 +2923,8 @@ public:
   // IsGlobalStruct. After a complete reservation miss, an untagged owner
   // selects RootSlot::LoadPlain (relaxed), even for a local or stack alias.
   // Keep one non-heap predecessor for domain reuse and GC epoch refresh.
-  bool inlinePlainReceiverRead(Value *Slot, LoweredBarrierRecord &Rec) {
+  void inlinePlainReceiverRead(Value *Slot, LoweredBarrierRecord &Rec) {
     IRBuilder<> B(ReadInst);
-    if (isa<ConstantPointerNull>(getBaseObj(ReadInst))) {
-      auto *Load = B.CreateLoad(DstTy, Slot, "cj.root");
-      Load->setAtomic(AtomicOrdering::Monotonic);
-      ReadInst->replaceAllUsesWith(Load);
-      ReadInst->eraseFromParent();
-      return true;
-    }
     Value *Owner = B.CreatePtrToInt(getBaseObj(ReadInst), B.getInt64Ty());
     Value *Plain = B.CreateIsNull(B.CreateAnd(Owner, B.getInt64(1)));
     Instruction *Local, *Global;
@@ -2949,7 +2940,6 @@ public:
     Result->addIncoming(Load, Local->getParent());
     Result->addIncoming(ReadInst, Global->getParent());
     Rec.SlowBBs.back() = Result->getParent();
-    return false;
   }
 
   // insert a load from RefFieldPtr:
@@ -4329,25 +4319,72 @@ static bool lowerNoReferenceStructCopies(Function &F) {
   return !Copies.empty();
 }
 
-static const Value *stripToUnderlyingObjectForAS1(const Value *V) {
+static void classifyAS1SlotRoots(const Value *Slot, bool &AllStaticGlobals,
+                                 bool &HasStaticGlobal, bool &HasMutThis) {
+  AllStaticGlobals = true;
+  HasStaticGlobal = false;
+  HasMutThis = false;
+  bool SawLeaf = false;
+  SmallVector<const Value *, 8> Worklist{Slot};
   SmallPtrSet<const Value *, 16> Visited;
-  while (V && V->getType()->isPointerTy() && Visited.insert(V).second) {
-    switch (Operator::getOpcode(V)) {
-    case Instruction::GetElementPtr:
-    case Instruction::BitCast:
-    case Instruction::AddrSpaceCast:
-      V = cast<Operator>(V)->getOperand(0);
+  while (!Worklist.empty()) {
+    const Value *V = Worklist.pop_back_val();
+    if (!V || !V->getType()->isPointerTy() || !Visited.insert(V).second)
+      continue;
+    if (auto *PN = dyn_cast<PHINode>(V)) {
+      if (PN->getNumIncomingValues() == 0) {
+        AllStaticGlobals = false;
+        continue;
+      }
+      for (const Value *Inc : PN->incoming_values())
+        Worklist.push_back(Inc);
       continue;
     }
-    if (auto *Alias = dyn_cast<GlobalAlias>(V)) {
-      if (!Alias->isInterposable()) {
-        V = Alias->getAliasee();
+    if (auto *Sel = dyn_cast<SelectInst>(V)) {
+      Worklist.push_back(Sel->getTrueValue());
+      Worklist.push_back(Sel->getFalseValue());
+      continue;
+    }
+    if (auto *Reloc = dyn_cast<GCRelocateInst>(V)) {
+      if (Reloc->getIntrinsicID() == Intrinsic::cj_gc_relocate) {
+        Worklist.push_back(Reloc->getDerivedPtr());
         continue;
       }
     }
-    break;
+    if (auto *Op = dyn_cast<Operator>(V)) {
+      switch (Op->getOpcode()) {
+      case Instruction::GetElementPtr:
+      case Instruction::BitCast:
+      case Instruction::AddrSpaceCast:
+      case Instruction::Freeze:
+        Worklist.push_back(Op->getOperand(0));
+        continue;
+      case Instruction::Select:
+        Worklist.push_back(Op->getOperand(1));
+        Worklist.push_back(Op->getOperand(2));
+        continue;
+      default:
+        break;
+      }
+    }
+    if (auto *Alias = dyn_cast<GlobalAlias>(V)) {
+      if (!Alias->isInterposable()) {
+        Worklist.push_back(Alias->getAliasee());
+        continue;
+      }
+    }
+    SawLeaf = true;
+    if (auto *GV = dyn_cast<GlobalVariable>(V);
+        GV && GV->getAddressSpace() == 0) {
+      HasStaticGlobal = true;
+      continue;
+    }
+    AllStaticGlobals = false;
+    if (auto *Arg = dyn_cast<Argument>(V); Arg && isCJMutThisArg(Arg))
+      HasMutThis = true;
   }
-  return V;
+  if (!SawLeaf)
+    AllStaticGlobals = false;
 }
 
 static Value *castPtrForBarrier(Value *V, IRBuilder<> &IRB, Type *TargetTy) {
@@ -4364,6 +4401,115 @@ static Value *castPtrForBarrier(Value *V, IRBuilder<> &IRB, Type *TargetTy) {
   return IRB.CreateAddrSpaceCast(IRB.CreateBitCast(V, SameASTy), TargetTy);
 }
 
+static Value *buildReconstructedBaseObj(Value *V, Type *Int8AS1Ty,
+                                        Constant *NullBase,
+                                        Constant *GlobalBaseTag,
+                                        DenseMap<Value *, Value *> &Memo,
+                                        Function &F) {
+  if (!V || !V->getType()->isPointerTy())
+    return NullBase;
+  if (auto It = Memo.find(V); It != Memo.end())
+    return It->second;
+
+  if (auto *Reloc = dyn_cast<GCRelocateInst>(V)) {
+    if (Reloc->getIntrinsicID() == Intrinsic::cj_gc_relocate) {
+      Value *Res = buildReconstructedBaseObj(Reloc->getDerivedPtr(), Int8AS1Ty,
+                                             NullBase, GlobalBaseTag, Memo, F);
+      Memo[V] = Res;
+      return Res;
+    }
+  }
+  if (auto *Op = dyn_cast<Operator>(V)) {
+    switch (Op->getOpcode()) {
+    case Instruction::GetElementPtr:
+    case Instruction::BitCast:
+    case Instruction::AddrSpaceCast:
+    case Instruction::Freeze: {
+      Value *Res = buildReconstructedBaseObj(Op->getOperand(0), Int8AS1Ty,
+                                             NullBase, GlobalBaseTag, Memo, F);
+      Memo[V] = Res;
+      return Res;
+    }
+    case Instruction::Select: {
+      if (auto *Sel = dyn_cast<SelectInst>(V)) {
+        Value *TB = buildReconstructedBaseObj(Sel->getTrueValue(), Int8AS1Ty,
+                                              NullBase, GlobalBaseTag, Memo, F);
+        Value *FB = buildReconstructedBaseObj(Sel->getFalseValue(), Int8AS1Ty,
+                                              NullBase, GlobalBaseTag, Memo, F);
+        Value *Res =
+            (TB == FB)
+                ? TB
+                : SelectInst::Create(Sel->getCondition(), TB, FB, "cj.base.sel",
+                                     Sel);
+        Memo[V] = Res;
+        return Res;
+      }
+      auto *CE = cast<ConstantExpr>(V);
+      Value *TB = buildReconstructedBaseObj(CE->getOperand(1), Int8AS1Ty,
+                                            NullBase, GlobalBaseTag, Memo, F);
+      Value *FB = buildReconstructedBaseObj(CE->getOperand(2), Int8AS1Ty,
+                                            NullBase, GlobalBaseTag, Memo, F);
+      Value *Res =
+          (TB == FB)
+              ? TB
+              : ConstantExpr::getSelect(cast<Constant>(CE->getOperand(0)),
+                                        cast<Constant>(TB), cast<Constant>(FB));
+      Memo[V] = Res;
+      return Res;
+    }
+    default:
+      break;
+    }
+  }
+  if (auto *Alias = dyn_cast<GlobalAlias>(V)) {
+    if (!Alias->isInterposable()) {
+      Value *Res = buildReconstructedBaseObj(Alias->getAliasee(), Int8AS1Ty,
+                                             NullBase, GlobalBaseTag, Memo, F);
+      Memo[V] = Res;
+      return Res;
+    }
+  }
+  if (auto *PN = dyn_cast<PHINode>(V)) {
+    PHINode *BasePN = PHINode::Create(Int8AS1Ty, PN->getNumIncomingValues(),
+                                      "cj.base.phi", PN);
+    Memo[V] = BasePN;
+    Value *Common = nullptr;
+    bool AllSame = true;
+    for (unsigned I = 0, E = PN->getNumIncomingValues(); I < E; ++I) {
+      Value *IncBase = buildReconstructedBaseObj(
+          PN->getIncomingValue(I), Int8AS1Ty, NullBase, GlobalBaseTag, Memo, F);
+      BasePN->addIncoming(IncBase, PN->getIncomingBlock(I));
+      if (IncBase != BasePN) {
+        if (!Common)
+          Common = IncBase;
+        else if (Common != IncBase)
+          AllSame = false;
+      }
+    }
+    if (AllSame && Common) {
+      BasePN->replaceAllUsesWith(Common);
+      BasePN->eraseFromParent();
+      Memo[V] = Common;
+      return Common;
+    }
+    return BasePN;
+  }
+  if (auto *GV = dyn_cast<GlobalVariable>(V);
+      GV && GV->getAddressSpace() == 0) {
+    Memo[V] = GlobalBaseTag;
+    return GlobalBaseTag;
+  }
+  if (auto *Arg = dyn_cast<Argument>(V); Arg && isCJMutThisArg(Arg)) {
+    Value *BP = F.getArg(Arg->getArgNo() + 1);
+    IRBuilder<> EntryIRB(&*F.getEntryBlock().getFirstInsertionPt());
+    Value *Res = castPtrForBarrier(BP, EntryIRB, Int8AS1Ty);
+    Memo[V] = Res;
+    return Res;
+  }
+  Memo[V] = NullBase;
+  return NullBase;
+}
+
 // Lower native managed AS1 load/store instructions into barrier entries at the
 // start of CJBarrierLowering so they participate uniformly in dominating-barrier
 // elision, slot-domain reuse, loop versioning, ZGC fast-path lowering, and
@@ -4371,10 +4517,14 @@ static Value *castPtrForBarrier(Value *V, IRBuilder<> &IRB, Type *TargetTy) {
 static bool materializeManagedAS1Barriers(Function &F) {
   Module *M = F.getParent();
   LLVMContext &C = F.getContext();
+  const DataLayout &DL = M->getDataLayout();
   Type *Int8AS1Ty = Type::getInt8PtrTy(C, 1);
   Type *SlotAS1Ty = Int8AS1Ty->getPointerTo(1);
   Type *SlotAS0Ty = Int8AS1Ty->getPointerTo(0);
   Constant *NullBase = ConstantPointerNull::get(cast<PointerType>(Int8AS1Ty));
+  Constant *GlobalBaseTag = ConstantExpr::getIntToPtr(
+      ConstantInt::get(DL.getIntPtrType(C, 1), 1), Int8AS1Ty);
+  DenseMap<Value *, Value *> BaseObjMemo;
 
   bool Changed = false;
   for (BasicBlock &BB : F) {
@@ -4385,10 +4535,12 @@ static bool materializeManagedAS1Barriers(Function &F) {
         Value *Slot = LI->getPointerOperand();
         IRBuilder<> IRB(LI);
         IRB.SetCurrentDebugLocation(LI->getDebugLoc());
-        const Value *Root = stripToUnderlyingObjectForAS1(Slot);
+        bool AllStaticGlobals = false, HasStaticGlobal = false,
+             HasMutThis = false;
+        classifyAS1SlotRoots(Slot, AllStaticGlobals, HasStaticGlobal,
+                             HasMutThis);
         CallInst *ReadCI = nullptr;
-        if (auto *GV = dyn_cast_or_null<GlobalVariable>(Root);
-            GV && GV->getAddressSpace() == 0) {
+        if (AllStaticGlobals) {
           Function *Callee =
               Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_static_ref);
           Value *StaticSlot = castPtrForBarrier(Slot, IRB, SlotAS0Ty);
@@ -4397,7 +4549,12 @@ static bool materializeManagedAS1Barriers(Function &F) {
           Function *Callee =
               Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_ref);
           Value *FieldSlot = castPtrForBarrier(Slot, IRB, SlotAS1Ty);
-          ReadCI = IRB.CreateCall(Callee, {NullBase, FieldSlot});
+          Value *BaseObj =
+              (HasStaticGlobal || HasMutThis)
+                  ? buildReconstructedBaseObj(Slot, Int8AS1Ty, NullBase,
+                                              GlobalBaseTag, BaseObjMemo, F)
+                  : static_cast<Value *>(NullBase);
+          ReadCI = IRB.CreateCall(Callee, {BaseObj, FieldSlot});
         }
         ReadCI->copyMetadata(*LI);
         ReadCI->takeName(LI);
@@ -4412,24 +4569,32 @@ static bool materializeManagedAS1Barriers(Function &F) {
         Value *Val = SI->getValueOperand();
         IRBuilder<> IRB(SI);
         IRB.SetCurrentDebugLocation(SI->getDebugLoc());
-        const Value *Root = stripToUnderlyingObjectForAS1(Slot);
+        bool AllStaticGlobals = false, HasStaticGlobal = false,
+             HasMutThis = false;
+        classifyAS1SlotRoots(Slot, AllStaticGlobals, HasStaticGlobal,
+                             HasMutThis);
         CallInst *WriteCI = nullptr;
         Value *ValAS1 = castPtrForBarrier(Val, IRB, Int8AS1Ty);
-        if (auto *GV = dyn_cast_or_null<GlobalVariable>(Root);
-            GV && GV->getAddressSpace() == 0) {
+        if (AllStaticGlobals) {
           Function *Callee =
               Intrinsic::getDeclaration(M, Intrinsic::cj_gcwrite_static_ref);
           Value *StaticSlot = castPtrForBarrier(Slot, IRB, SlotAS0Ty);
           WriteCI = IRB.CreateCall(Callee, {ValAS1, StaticSlot});
         } else {
+          unsigned Strength = SI->getCJStoreStrength();
+          if (Strength == GCWriteRef::Unknown)
+            report_fatal_error(
+                "Managed AS1 reference store missing explicit cj_strength");
           Function *Callee =
               Intrinsic::getDeclaration(M, Intrinsic::cj_gcwrite_ref);
           Value *FieldSlot = castPtrForBarrier(Slot, IRB, SlotAS1Ty);
-          unsigned Strength = SI->getCJStoreStrength();
-          if (Strength == GCWriteRef::Unknown)
-            Strength = GCWriteRef::Strong;
+          Value *BaseObj =
+              (HasStaticGlobal || HasMutThis)
+                  ? buildReconstructedBaseObj(Slot, Int8AS1Ty, NullBase,
+                                              GlobalBaseTag, BaseObjMemo, F)
+                  : static_cast<Value *>(NullBase);
           WriteCI = IRB.CreateCall(
-              Callee, {ValAS1, NullBase, FieldSlot, IRB.getInt32(Strength)});
+              Callee, {ValAS1, BaseObj, FieldSlot, IRB.getInt32(Strength)});
         }
         WriteCI->copyMetadata(*SI);
         SI->eraseFromParent();
