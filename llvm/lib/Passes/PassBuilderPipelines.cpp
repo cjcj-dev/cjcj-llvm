@@ -251,6 +251,7 @@ extern cl::opt<bool> CJLTOOpt;
 extern cl::opt<bool> CJDisableEscapeAnalysis;
 extern cl::opt<bool> EnableCJIRCEPass;
 extern cl::opt<bool> EnableCJGenericIntrinsicOpt;
+extern cl::opt<bool> EnableCJFunctionSpecialization;
 } // namespace llvm
 
 void PassBuilder::invokePeepholeEPCallbacks(FunctionPassManager &FPM,
@@ -1080,7 +1081,9 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
     C(MPM, Level);
 
   // Specialize functions with IPSCCP.
-  if (EnableFunctionSpecialization && Level == OptimizationLevel::O3)
+  if ((EnableFunctionSpecialization && Level == OptimizationLevel::O3) ||
+      (CJPipeline && EnableCJFunctionSpecialization &&
+       Level.getSpeedupLevel() >= 2 && !Level.isOptimizingForSize()))
     MPM.addPass(FunctionSpecializationPass());
 
   // Interprocedural constant propagation now that basic cleanup has occurred
@@ -1758,7 +1761,9 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
     MPM.addPass(PGOIndirectCallPromotion(
         true /* InLTO */, PGOOpt && PGOOpt->Action == PGOOptions::SampleUse));
 
-    if (EnableFunctionSpecialization && Level == OptimizationLevel::O3)
+    if ((EnableFunctionSpecialization && Level == OptimizationLevel::O3) ||
+        (CJPipeline && EnableCJFunctionSpecialization &&
+         Level.getSpeedupLevel() >= 2 && !Level.isOptimizingForSize()))
       MPM.addPass(FunctionSpecializationPass());
     // Propagate constants at call sites into the functions they call.  This
     // opens opportunities for globalopt (and inlining) by substituting function

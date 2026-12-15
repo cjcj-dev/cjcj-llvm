@@ -70,6 +70,7 @@
 #include "llvm/IR/Statepoint.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -125,8 +126,10 @@ struct CountedLoopStripInfo {
   Instruction *Next = nullptr;
   ICmpInst *Cmp = nullptr;
   unsigned LimitOpIdx = 1;
+  unsigned StepLog2 = 0; // |Step| = 2^StepLog2, StepLog2 in [0, 6]
   bool IsAscending = true;
   bool EntryGuarded = false;
+  bool AlignmentGuaranteed = true;
   ICmpInst::Predicate ContinuePred = ICmpInst::BAD_ICMP_PREDICATE;
 };
 
@@ -606,6 +609,36 @@ static void scanInlinedCode(Instruction *Start, Instruction *End,
   }
 }
 
+// Prove (Limit - Init) == 0 (mod 2^StepLog2) at CtxI without relying on
+// nsw/nuw. Handles aligned LoopVectorize bounds (Init = 0, Limit = N & -step),
+// congruent low bits, and explicit Limit = Init +/- aligned_offset shapes.
+static bool isDiffDivisibleByPow2(Value *Init, Value *Limit, unsigned StepLog2,
+                                  const DataLayout &DL, Instruction *CtxI,
+                                  DominatorTree *DT) {
+  if (StepLog2 == 0 || Init == Limit)
+    return true;
+
+  KnownBits InitKB = computeKnownBits(Init, DL, 0, nullptr, CtxI, DT);
+  KnownBits LimitKB = computeKnownBits(Limit, DL, 0, nullptr, CtxI, DT);
+  APInt LowMask = APInt::getLowBitsSet(InitKB.getBitWidth(), StepLog2);
+  if (((InitKB.Zero | InitKB.One) & LowMask) == LowMask &&
+      ((LimitKB.Zero | LimitKB.One) & LowMask) == LowMask &&
+      (InitKB.One & LowMask) == (LimitKB.One & LowMask))
+    return true;
+
+  using namespace PatternMatch;
+  auto HasAlignedOffset = [&](Value *A, Value *B) -> bool {
+    Value *Offset = nullptr;
+    if (match(A, m_c_Add(m_Specific(B), m_Value(Offset))) ||
+        match(A, m_Sub(m_Specific(B), m_Value(Offset)))) {
+      KnownBits OffKB = computeKnownBits(Offset, DL, 0, nullptr, CtxI, DT);
+      return OffKB.countMinTrailingZeros() >= StepLog2;
+    }
+    return false;
+  };
+  return HasAlignedOffset(Limit, Init) || HasAlignedOffset(Init, Limit);
+}
+
 // Generalized counted-loop strip-mining (aligned with HotSpot/ZGC
 // LoopStripMiningIter): split an innermost call-free counted loop into an
 // unpolled inner chunk of at most 2^CJStripMineChunkBits iterations and an
@@ -655,14 +688,115 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
     ++NumHeaderPhis;
   }
 
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || !Cmp->hasOneUse() || Cmp->getParent() != Latch)
+    return None;
+
+  using namespace PatternMatch;
+  auto MatchNextIV = [&](Value *Cand, PHINode *&OutIV, bool &OutAscending,
+                         unsigned &OutStepLog2) -> Instruction * {
+    auto *NextInst = dyn_cast<Instruction>(Cand);
+    if (!NextInst || !L->contains(NextInst->getParent()))
+      return nullptr;
+    Value *IVVal = nullptr;
+    const APInt *StepVal = nullptr;
+    bool Asc = true;
+    unsigned StepLog2 = 0;
+    auto MatchPow2Mag = [](const APInt &V, unsigned &Log2) -> bool {
+      if (!V.isPowerOf2() || !V.ule(64))
+        return false;
+      Log2 = V.exactLogBase2();
+      return true;
+    };
+    if (match(NextInst, m_c_Add(m_Value(IVVal), m_APInt(StepVal)))) {
+      if (MatchPow2Mag(*StepVal, StepLog2))
+        Asc = true;
+      else if (MatchPow2Mag(-(*StepVal), StepLog2))
+        Asc = false;
+      else
+        return nullptr;
+    } else if (match(NextInst, m_Sub(m_Value(IVVal), m_APInt(StepVal)))) {
+      if (MatchPow2Mag(*StepVal, StepLog2))
+        Asc = false;
+      else if (MatchPow2Mag(-(*StepVal), StepLog2))
+        Asc = true;
+      else
+        return nullptr;
+    } else {
+      return nullptr;
+    }
+    auto *IV = dyn_cast<PHINode>(IVVal);
+    if (!IV || IV->getParent() != Header ||
+        (!IV->getType()->isIntegerTy(32) && !IV->getType()->isIntegerTy(64)))
+      return nullptr;
+    if (IV->getIncomingValueForBlock(Latch) != NextInst)
+      return nullptr;
+    OutIV = IV;
+    OutAscending = Asc;
+    OutStepLog2 = StepLog2;
+    return NextInst;
+  };
+
+  PHINode *IV = nullptr;
+  bool IsAscending = true;
+  unsigned StepLog2 = 0;
+  Instruction *Next = nullptr;
+  unsigned LimitOpIdx = 1;
+  ICmpInst::Predicate Pred = Cmp->getPredicate();
+
+  if (L->isLoopInvariant(Cmp->getOperand(1))) {
+    Next = MatchNextIV(Cmp->getOperand(0), IV, IsAscending, StepLog2);
+    LimitOpIdx = 1;
+  }
+  if (!Next && L->isLoopInvariant(Cmp->getOperand(0))) {
+    Next = MatchNextIV(Cmp->getOperand(1), IV, IsAscending, StepLog2);
+    LimitOpIdx = 0;
+    Pred = ICmpInst::getSwappedPredicate(Pred);
+  }
+  if (!Next)
+    return None;
+
+  ICmpInst::Predicate ContinuePred =
+      BackedgeIdx == 1 ? ICmpInst::getInversePredicate(Pred) : Pred;
+
+  bool ValidPred = false;
+  if (ContinuePred == ICmpInst::ICMP_NE) {
+    ValidPred = true;
+  } else if (StepLog2 == 0) {
+    if (IsAscending) {
+      ValidPred = (ContinuePred == ICmpInst::ICMP_SLT ||
+                   ContinuePred == ICmpInst::ICMP_SLE ||
+                   ContinuePred == ICmpInst::ICMP_ULT ||
+                   ContinuePred == ICmpInst::ICMP_ULE);
+    } else {
+      ValidPred = (ContinuePred == ICmpInst::ICMP_SGT ||
+                   ContinuePred == ICmpInst::ICMP_SGE ||
+                   ContinuePred == ICmpInst::ICMP_UGT ||
+                   ContinuePred == ICmpInst::ICMP_UGE);
+    }
+  } else {
+    if (IsAscending) {
+      ValidPred = (ContinuePred == ICmpInst::ICMP_SLT ||
+                   ContinuePred == ICmpInst::ICMP_ULT);
+    } else {
+      ValidPred = (ContinuePred == ICmpInst::ICMP_SGT ||
+                   ContinuePred == ICmpInst::ICMP_UGT);
+    }
+  }
+  if (!ValidPred)
+    return None;
+
   // Nested dynamic-bound inner loops (such as short triangular inner loops)
   // pay strip.chunk + strip.poll entry overhead on every outer iteration.
-  // Restrict nested loops to tight, low-PHI scans where per-iteration poll and
-  // LoadBadMask savings amortize chunk entry cost cleanly.
+  // Restrict nested scalar loops to tight, low-PHI scans where per-iteration
+  // poll and LoadBadMask savings amortize chunk entry cost cleanly, while
+  // allowing power-of-2 stepped vectorized inner loops (which carry vector
+  // reduction/IV PHIs and are guarded by LoopVectorize's min.iters.check).
   const bool IsNested = L->getParentLoop() != nullptr;
   const unsigned MaxBlocks = IsNested ? 2 : 24;
-  const unsigned MaxInsts = IsNested ? 24 : 192;
-  if (IsNested && NumHeaderPhis > 2)
+  const unsigned MaxInsts = IsNested ? (StepLog2 > 0 ? 96 : 24) : 192;
+  const unsigned MaxNestedPhis = StepLog2 > 0 ? 8 : 2;
+  if (IsNested && NumHeaderPhis > MaxNestedPhis)
     return None;
   if (L->getNumBlocks() > MaxBlocks)
     return None;
@@ -689,84 +823,20 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
     }
   }
 
-  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
-  if (!Cmp || !Cmp->hasOneUse() || Cmp->getParent() != Latch)
+  Value *Init = IV->getIncomingValueForBlock(Pre);
+  Value *Limit = Cmp->getOperand(LimitOpIdx);
+  const DataLayout &DL = F->getParent()->getDataLayout();
+  if (StepLog2 > 0 &&
+      !isDiffDivisibleByPow2(Init, Limit, StepLog2, DL, Pre->getTerminator(),
+                             DT))
     return None;
 
-  using namespace PatternMatch;
-  auto MatchNextIV = [&](Value *Cand, PHINode *&OutIV,
-                         bool &OutAscending) -> Instruction * {
-    auto *NextInst = dyn_cast<Instruction>(Cand);
-    if (!NextInst || !L->contains(NextInst->getParent()))
-      return nullptr;
-    Value *IVVal = nullptr;
-    const APInt *StepVal = nullptr;
-    bool Asc = true;
-    if (match(NextInst, m_c_Add(m_Value(IVVal), m_APInt(StepVal)))) {
-      if (StepVal->isOne())
-        Asc = true;
-      else if (StepVal->isAllOnes())
-        Asc = false;
-      else
-        return nullptr;
-    } else if (match(NextInst, m_Sub(m_Value(IVVal), m_APInt(StepVal)))) {
-      if (StepVal->isOne())
-        Asc = false;
-      else if (StepVal->isAllOnes())
-        Asc = true;
-      else
-        return nullptr;
-    } else {
-      return nullptr;
-    }
-    auto *IV = dyn_cast<PHINode>(IVVal);
-    if (!IV || IV->getParent() != Header ||
-        (!IV->getType()->isIntegerTy(32) && !IV->getType()->isIntegerTy(64)))
-      return nullptr;
-    if (IV->getIncomingValueForBlock(Latch) != NextInst)
-      return nullptr;
-    OutIV = IV;
-    OutAscending = Asc;
-    return NextInst;
-  };
-
-  PHINode *IV = nullptr;
-  bool IsAscending = true;
-  Instruction *Next = nullptr;
-  unsigned LimitOpIdx = 1;
-  ICmpInst::Predicate Pred = Cmp->getPredicate();
-
-  if (L->isLoopInvariant(Cmp->getOperand(1))) {
-    Next = MatchNextIV(Cmp->getOperand(0), IV, IsAscending);
-    LimitOpIdx = 1;
-  }
-  if (!Next && L->isLoopInvariant(Cmp->getOperand(0))) {
-    Next = MatchNextIV(Cmp->getOperand(1), IV, IsAscending);
-    LimitOpIdx = 0;
-    Pred = ICmpInst::getSwappedPredicate(Pred);
-  }
-  if (!Next)
-    return None;
-
-  ICmpInst::Predicate ContinuePred =
-      BackedgeIdx == 1 ? ICmpInst::getInversePredicate(Pred) : Pred;
-
-  bool ValidPred = false;
-  if (ContinuePred == ICmpInst::ICMP_NE) {
-    ValidPred = true;
-  } else if (IsAscending) {
-    ValidPred = (ContinuePred == ICmpInst::ICMP_SLT ||
-                 ContinuePred == ICmpInst::ICMP_SLE ||
-                 ContinuePred == ICmpInst::ICMP_ULT ||
-                 ContinuePred == ICmpInst::ICMP_ULE);
-  } else {
-    ValidPred = (ContinuePred == ICmpInst::ICMP_SGT ||
-                 ContinuePred == ICmpInst::ICMP_SGE ||
-                 ContinuePred == ICmpInst::ICMP_UGT ||
-                 ContinuePred == ICmpInst::ICMP_UGE);
-  }
-  if (!ValidPred)
-    return None;
+  bool BothNotUndefOrPoison =
+      DT &&
+      isGuaranteedNotToBeUndefOrPoison(Init, nullptr, Pre->getTerminator(),
+                                       DT) &&
+      isGuaranteedNotToBeUndefOrPoison(Limit, nullptr, Pre->getTerminator(),
+                                       DT);
 
   CountedLoopStripInfo Info;
   Info.Pre = Pre;
@@ -776,25 +846,20 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
   Info.Next = Next;
   Info.Cmp = Cmp;
   Info.LimitOpIdx = LimitOpIdx;
+  Info.StepLog2 = StepLog2;
   Info.IsAscending = IsAscending;
   Info.ContinuePred = ContinuePred;
-  if (SE && DT &&
+  Info.AlignmentGuaranteed = (StepLog2 == 0) || BothNotUndefOrPoison;
+  if (SE && BothNotUndefOrPoison &&
       (ContinuePred == ICmpInst::ICMP_SLT ||
        ContinuePred == ICmpInst::ICMP_ULT ||
        ContinuePred == ICmpInst::ICMP_SGT ||
        ContinuePred == ICmpInst::ICMP_UGT)) {
-    Value *Init = IV->getIncomingValueForBlock(Pre);
-    Value *Limit = Cmp->getOperand(LimitOpIdx);
     // Require Init and Limit to be guaranteed non-undef/non-poison at Pre so
     // freezing them in stripMineCountedLoop preserves the dominating entry
     // guard ContinuePred(Init, Limit).
-    if (isGuaranteedNotToBeUndefOrPoison(Init, nullptr, Pre->getTerminator(),
-                                         DT) &&
-        isGuaranteedNotToBeUndefOrPoison(Limit, nullptr, Pre->getTerminator(),
-                                         DT)) {
-      Info.EntryGuarded = SE->isLoopEntryGuardedByCond(
-          L, ContinuePred, SE->getSCEV(Init), SE->getSCEV(Limit));
-    }
+    Info.EntryGuarded = SE->isLoopEntryGuardedByCond(
+        L, ContinuePred, SE->getSCEV(Init), SE->getSCEV(Limit));
   }
   return Info;
 }
@@ -866,22 +931,33 @@ static Instruction *stripMineCountedLoop(const CountedLoopStripInfo &Info) {
   assert(Start && "IV must be among Header PHIs");
 
   // Overflow-safe modular chunk bound Stop (zero nsw/nuw assumptions):
-  // Let FirstNext = Start +/- 1 (mod 2^W) be Next on iteration 1 of the chunk.
-  // Compute Step in [0, ChunkSize - 1] such that the inner loop runs
-  // m = Step + 1 iterations (1 <= m <= min(ChunkSize, k*)) where k* is the
-  // exact exit iteration of the original loop (or infinity for non-terminating
-  // bounds such as SLE with INT_MAX / ULE with UINT_MAX).
+  // Let S = 2^StepLog2 and FirstNext = Start +/- S (mod 2^W) be Next on
+  // iteration 1 of the chunk. Compute Step = (m - 1) * S with
+  // 1 <= m <= min(EffChunkSize, k*) where k* is the exact exit iteration of
+  // the original loop (or infinity for non-terminating bounds such as SLE with
+  // INT_MAX / ULE with UINT_MAX).
   Type *IVTy = Info.IV->getType();
-  uint64_t ChunkSize = 1ULL << CJStripMineChunkBits;
-  Constant *One = ConstantInt::get(IVTy, 1);
+  unsigned IVBits = IVTy->getIntegerBitWidth();
+  unsigned EffChunkBits =
+      std::min<unsigned>(CJStripMineChunkBits, IVBits - Info.StepLog2 - 1);
+  uint64_t ChunkSize = 1ULL << EffChunkBits;
+  uint64_t StepStride = 1ULL << Info.StepLog2;
+  uint64_t MaxStep = (ChunkSize - 1) * StepStride;
+  Constant *StrideConst = ConstantInt::get(IVTy, StepStride);
   Constant *Zero = ConstantInt::get(IVTy, 0);
 
   Value *FirstNext = Info.IsAscending
-                         ? B.CreateAdd(Start, One, "strip.first")
-                         : B.CreateSub(Start, One, "strip.first");
+                         ? B.CreateAdd(Start, StrideConst, "strip.first")
+                         : B.CreateSub(Start, StrideConst, "strip.first");
   Value *RawDist = Info.IsAscending
                        ? B.CreateSub(FrozenLimit, FirstNext, "strip.dist")
                        : B.CreateSub(FirstNext, FrozenLimit, "strip.dist");
+  if (Info.StepLog2 > 0 && !Info.AlignmentGuaranteed) {
+    // Preserve Step % S == 0 unconditionally even if Freeze materialized an
+    // unaligned value from undef/poison, guaranteeing bounded inner TTSP.
+    Constant *AlignMask = ConstantInt::get(IVTy, ~(StepStride - 1));
+    RawDist = B.CreateAnd(RawDist, AlignMask, "strip.dist.aligned");
+  }
   Value *Step = nullptr;
   if (Info.ContinuePred == ICmpInst::ICMP_NE || Info.EntryGuarded) {
     // For ICMP_NE, or for strict inequalities where entry is guarded by
@@ -890,20 +966,22 @@ static Instruction *stripMineCountedLoop(const CountedLoopStripInfo &Info) {
     // Limit) so FirstNext never passes Limit and RawDist is exact without a
     // runtime InRange select.
     Step = B.CreateBinaryIntrinsic(Intrinsic::umin, RawDist,
-                                   ConstantInt::get(IVTy, ChunkSize - 1),
-                                   nullptr, "strip.step");
+                                   ConstantInt::get(IVTy, MaxStep), nullptr,
+                                   "strip.step");
   } else if (Info.ContinuePred == ICmpInst::ICMP_SLT ||
              Info.ContinuePred == ICmpInst::ICMP_ULT ||
              Info.ContinuePred == ICmpInst::ICMP_SGT ||
              Info.ContinuePred == ICmpInst::ICMP_UGT) {
     Value *InRange = B.CreateICmp(Info.ContinuePred, FirstNext, FrozenLimit);
     Value *Clamped = B.CreateBinaryIntrinsic(
-        Intrinsic::umin, RawDist, ConstantInt::get(IVTy, ChunkSize - 1));
+        Intrinsic::umin, RawDist, ConstantInt::get(IVTy, MaxStep));
     Step = B.CreateSelect(InRange, Clamped, Zero, "strip.step");
   } else {
-    // Non-strict inequalities (SLE, ULE, SGE, UGE): clamp RawDist to
-    // ChunkSize - 2 and add 1 so even Limit == INT_MAX / UINT_MAX / INT_MIN /
-    // 0 never wraps and still polls every ChunkSize iterations.
+    // Non-strict inequalities (SLE, ULE, SGE, UGE; StepLog2 == 0 only): clamp
+    // RawDist to ChunkSize - 2 and add 1 so even Limit == INT_MAX / UINT_MAX /
+    // INT_MIN / 0 never wraps and still polls every ChunkSize iterations.
+    assert(Info.StepLog2 == 0 && "non-strict predicates require |step| == 1");
+    Constant *One = ConstantInt::get(IVTy, 1);
     Value *InRange = B.CreateICmp(Info.ContinuePred, FirstNext, FrozenLimit);
     Value *Clamped = B.CreateBinaryIntrinsic(
         Intrinsic::umin, RawDist, ConstantInt::get(IVTy, ChunkSize - 2));

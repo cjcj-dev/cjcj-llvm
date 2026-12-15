@@ -45,13 +45,16 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/CodeMetrics.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/InlineCost.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueLattice.h"
 #include "llvm/Analysis/ValueLatticeUtils.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Transforms/Scalar/SCCP.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -60,6 +63,26 @@
 #include <cmath>
 
 using namespace llvm;
+
+namespace llvm {
+extern cl::opt<bool> CJPipeline;
+cl::opt<bool> EnableCJFunctionSpecialization(
+    "enable-cj-function-specialization", cl::init(true), cl::Hidden,
+    cl::desc("Enable loop-driven constant-argument function specialization in "
+             "the Cangjie O2/O3 pipeline"));
+} // namespace llvm
+
+static cl::opt<unsigned> CJFuncSpecMaxModuleClones(
+    "cj-func-spec-max-module-clones", cl::init(16), cl::Hidden,
+    cl::desc("Maximum specialized clones per module in Cangjie mode"));
+
+static cl::opt<unsigned> CJFuncSpecMinInsts(
+    "cj-func-spec-min-insts", cl::init(24), cl::Hidden,
+    cl::desc("Minimum instructions for Cangjie constant-arg specialization"));
+
+static cl::opt<unsigned> CJFuncSpecMaxInsts(
+    "cj-func-spec-max-insts", cl::init(400), cl::Hidden,
+    cl::desc("Maximum instructions for Cangjie constant-arg specialization"));
 
 #define DEBUG_TYPE "function-specialization"
 
@@ -265,11 +288,281 @@ static void removeSSACopy(Module &M) {
     removeSSACopy(F);
 }
 
+// Strict IEEE-754 / exact-integer algebraic simplification check: returns a
+// positive score when substituting constant C at operand OpIdx of I (inside a
+// loop) eliminates or strength-reduces the operation without fast-math.
+static uint64_t getLoopAlgebraicSimpScore(const Instruction &I, unsigned OpIdx,
+                                          const Constant *C) {
+  switch (I.getOpcode()) {
+  case Instruction::FMul: {
+    auto *CFP = dyn_cast<ConstantFP>(C);
+    if (!CFP)
+      return 0;
+    // IEEE-754 exact: x * 1.0 == x, x * -1.0 == fneg x (no fast-math needed).
+    if (CFP->isExactlyValue(1.0) || CFP->isExactlyValue(-1.0))
+      return 300;
+    return 0;
+  }
+  case Instruction::FDiv: {
+    if (OpIdx != 1)
+      return 0;
+    auto *CFP = dyn_cast<ConstantFP>(C);
+    if (!CFP)
+      return 0;
+    if (CFP->isExactlyValue(1.0) || CFP->isExactlyValue(-1.0))
+      return 350;
+    // Exact power-of-2 divisor with normal reciprocal: fdiv x, 2^k -> fmul x, 2^-k.
+    const APFloat &Val = CFP->getValueAPF();
+    if (Val.isFiniteNonZero()) {
+      APFloat Recip(Val.getSemantics(), 1);
+      if (Recip.divide(Val, APFloat::rmNearestTiesToEven) == APFloat::opOK &&
+          Recip.isNormal())
+        return 300;
+    }
+    return 0;
+  }
+  case Instruction::FAdd:
+  case Instruction::FSub: {
+    auto *CFP = dyn_cast<ConstantFP>(C);
+    if (!CFP || !CFP->isZero())
+      return 0;
+    if (I.hasNoSignedZeros() ||
+        (I.getOpcode() == Instruction::FAdd && CFP->isNegative()) ||
+        (I.getOpcode() == Instruction::FSub && OpIdx == 1 &&
+         !CFP->isNegative()))
+      return 120;
+    return 0;
+  }
+  case Instruction::Mul: {
+    auto *CI = dyn_cast<ConstantInt>(C);
+    if (!CI)
+      return 0;
+    if (CI->isZero() || CI->isOne() || CI->isMinusOne() ||
+        CI->getValue().isPowerOf2())
+      return 250;
+    return 0;
+  }
+  case Instruction::SDiv:
+  case Instruction::UDiv:
+  case Instruction::SRem:
+  case Instruction::URem: {
+    if (OpIdx != 1)
+      return 0;
+    auto *CI = dyn_cast<ConstantInt>(C);
+    if (CI && !CI->isZero())
+      return 350;
+    return 0;
+  }
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::Or:
+  case Instruction::Xor:
+  case Instruction::Shl:
+  case Instruction::LShr:
+  case Instruction::AShr: {
+    auto *CI = dyn_cast<ConstantInt>(C);
+    if (CI && CI->isZero())
+      return 80;
+    return 0;
+  }
+  case Instruction::And: {
+    auto *CI = dyn_cast<ConstantInt>(C);
+    if (CI && (CI->isZero() || CI->isMinusOne()))
+      return 80;
+    return 0;
+  }
+  default:
+    return 0;
+  }
+}
+
+struct CJSpecSimResult {
+  unsigned TotalInsts = 0;
+  unsigned DeadInsts = 0;
+  uint64_t LoopSimpBonus = 0;
+};
+
+static uint64_t pow10LoopScale(unsigned Depth) {
+  if (Depth == 0)
+    return 0;
+  if (Depth == 1)
+    return 1;
+  if (Depth == 2)
+    return 10;
+  return 100;
+}
+
+static CJSpecSimResult
+simulateCJSpecialization(Function *F, const SmallVectorImpl<ArgInfo> &Args,
+                         const DataLayout &DL,
+                         std::function<TargetLibraryInfo &(Function &)> &GetTLI,
+                         unsigned CallDepthRemaining) {
+  CJSpecSimResult Res;
+  DominatorTree DT(*F);
+  LoopInfo LI(DT);
+  auto &TLI = GetTLI(*F);
+
+  DenseMap<const Value *, Constant *> ConstMap;
+  for (const ArgInfo &Arg : Args)
+    ConstMap[Arg.Formal] = Arg.Actual;
+
+  auto LookupConst = [&](Value *V) -> Constant * {
+    if (auto *C = dyn_cast<Constant>(V))
+      return C;
+    auto It = ConstMap.find(V);
+    return It != ConstMap.end() ? It->second : nullptr;
+  };
+
+  SmallPtrSet<BasicBlock *, 32> Reachable;
+  Reachable.insert(&F->getEntryBlock());
+  ReversePostOrderTraversal<Function *> RPOT(F);
+
+  for (BasicBlock *BB : RPOT) {
+    if (!Reachable.contains(BB))
+      continue;
+    unsigned LoopDepth = LI.getLoopDepth(BB);
+    uint64_t LoopScale = pow10LoopScale(LoopDepth);
+
+    for (Instruction &I : *BB) {
+      if (isa<DbgInfoIntrinsic>(I) || isa<PHINode>(I))
+        continue;
+
+      Constant *Folded = nullptr;
+      if (auto *SI = dyn_cast<SelectInst>(&I)) {
+        if (auto *CondC = dyn_cast_or_null<ConstantInt>(
+                LookupConst(SI->getCondition()))) {
+          Value *Chosen =
+              CondC->isZero() ? SI->getFalseValue() : SI->getTrueValue();
+          Folded = LookupConst(Chosen);
+        }
+      } else if (I.getOpcode() == Instruction::And &&
+                 I.getType()->isIntegerTy(1)) {
+        for (unsigned Idx = 0; Idx < 2; ++Idx) {
+          if (auto *CI =
+                  dyn_cast_or_null<ConstantInt>(LookupConst(I.getOperand(Idx))))
+            if (CI->isZero())
+              Folded = CI;
+        }
+      } else if (I.getOpcode() == Instruction::Or &&
+                 I.getType()->isIntegerTy(1)) {
+        for (unsigned Idx = 0; Idx < 2; ++Idx) {
+          if (auto *CI =
+                  dyn_cast_or_null<ConstantInt>(LookupConst(I.getOperand(Idx))))
+            if (!CI->isZero())
+              Folded = CI;
+        }
+      }
+
+      if (!Folded &&
+          (isa<CastInst>(I) || isa<CmpInst>(I) || isa<BinaryOperator>(I) ||
+           isa<UnaryOperator>(I) || isa<SelectInst>(I))) {
+        SmallVector<Constant *, 4> Ops;
+        bool AllConst = true;
+        bool AnyFromMap = false;
+        for (Value *Op : I.operands()) {
+          if (auto *C = dyn_cast<Constant>(Op)) {
+            Ops.push_back(C);
+          } else if (auto *MC = LookupConst(Op)) {
+            Ops.push_back(MC);
+            AnyFromMap = true;
+          } else {
+            AllConst = false;
+            break;
+          }
+        }
+        if (AllConst && AnyFromMap)
+          Folded = ConstantFoldInstOperands(&I, Ops, DL, &TLI);
+      }
+
+      if (Folded && !isa<UndefValue>(Folded)) {
+        ConstMap[&I] = Folded;
+        if (LoopDepth > 0)
+          Res.LoopSimpBonus += 25 * LoopScale;
+        continue;
+      }
+
+      if (LoopDepth > 0 && isa<BinaryOperator>(I)) {
+        for (unsigned OpIdx = 0; OpIdx < 2; ++OpIdx) {
+          Value *Op = I.getOperand(OpIdx);
+          if (isa<Constant>(Op))
+            continue;
+          if (Constant *MC = LookupConst(Op))
+            Res.LoopSimpBonus +=
+                getLoopAlgebraicSimpScore(I, OpIdx, MC) * LoopScale;
+        }
+      }
+
+      if (CallDepthRemaining > 0 && LoopDepth > 0) {
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          Function *Callee = CB->getCalledFunction();
+          if (Callee && !Callee->isDeclaration() && Callee != F &&
+              Callee->hasExactDefinition() &&
+              Callee->getInstructionCount() <= CJFuncSpecMaxInsts) {
+            SmallVector<ArgInfo, 4> CalleeArgs;
+            for (Argument &Formal : Callee->args()) {
+              unsigned ArgNo = Formal.getArgNo();
+              if (ArgNo >= CB->arg_size())
+                break;
+              Value *Actual = CB->getArgOperand(ArgNo);
+              if (isa<Constant>(Actual))
+                continue;
+              if (Constant *MC = LookupConst(Actual))
+                CalleeArgs.push_back({&Formal, MC});
+            }
+            if (!CalleeArgs.empty()) {
+              CJSpecSimResult Sub = simulateCJSpecialization(
+                  Callee, CalleeArgs, DL, GetTLI, CallDepthRemaining - 1);
+              Res.LoopSimpBonus += Sub.LoopSimpBonus * 10 * LoopScale;
+              if (Sub.TotalInsts > 0 && Sub.DeadInsts >= 20 &&
+                  Sub.DeadInsts * 3 >= Sub.TotalInsts)
+                Res.LoopSimpBonus +=
+                    uint64_t(Sub.DeadInsts) * 20 * LoopScale;
+            }
+          }
+        }
+      }
+    }
+
+    Instruction *Term = BB->getTerminator();
+    if (auto *BI = dyn_cast<BranchInst>(Term)) {
+      if (BI->isConditional()) {
+        if (auto *CondC = dyn_cast_or_null<ConstantInt>(
+                LookupConst(BI->getCondition()))) {
+          Reachable.insert(BI->getSuccessor(CondC->isZero() ? 1 : 0));
+          continue;
+        }
+      }
+    } else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
+      if (auto *CondC =
+              dyn_cast_or_null<ConstantInt>(LookupConst(SI->getCondition()))) {
+        Reachable.insert(SI->findCaseValue(CondC)->getCaseSuccessor());
+        continue;
+      }
+    }
+    for (BasicBlock *Succ : successors(BB))
+      Reachable.insert(Succ);
+  }
+
+  for (BasicBlock &BB : *F) {
+    unsigned BBInsts = 0;
+    for (Instruction &I : BB)
+      if (!isa<DbgInfoIntrinsic>(I))
+        ++BBInsts;
+    Res.TotalInsts += BBInsts;
+    if (!Reachable.contains(&BB))
+      Res.DeadInsts += BBInsts;
+  }
+  return Res;
+}
+
 namespace {
 class FunctionSpecializer {
 
   /// The IPSCCP Solver.
   SCCPSolver &Solver;
+
+  const DataLayout &DL;
+  bool CJMode;
 
   /// Analyses used to help determine if a function should be specialized.
   std::function<AssumptionCache &(Function &)> GetAC;
@@ -282,11 +575,12 @@ class FunctionSpecializer {
   DenseMap<Function *, CodeMetrics> FunctionMetrics;
 
 public:
-  FunctionSpecializer(SCCPSolver &Solver,
+  FunctionSpecializer(SCCPSolver &Solver, const DataLayout &DL, bool CJMode,
                       std::function<AssumptionCache &(Function &)> GetAC,
                       std::function<TargetTransformInfo &(Function &)> GetTTI,
                       std::function<TargetLibraryInfo &(Function &)> GetTLI)
-      : Solver(Solver), GetAC(GetAC), GetTTI(GetTTI), GetTLI(GetTLI) {}
+      : Solver(Solver), DL(DL), CJMode(CJMode), GetAC(GetAC), GetTTI(GetTTI),
+        GetTLI(GetTLI) {}
 
   ~FunctionSpecializer() {
     // Eliminate dead code.
@@ -301,6 +595,8 @@ public:
   bool specializeFunctions(FuncList &Candidates, FuncList &WorkList) {
     bool Changed = false;
     for (auto *F : Candidates) {
+      if (CJMode && NbFunctionsSpecialized >= CJFuncSpecMaxModuleClones)
+        break;
       if (!isCandidateFunction(F))
         continue;
 
@@ -321,8 +617,11 @@ public:
       }
 
       Changed = true;
-      for (auto &Entry : Specializations)
+      for (auto &Entry : Specializations) {
+        if (CJMode && NbFunctionsSpecialized >= CJFuncSpecMaxModuleClones)
+          break;
         specializeFunction(F, Entry.second, WorkList);
+      }
     }
 
     updateSpecializedFuncs(Candidates, WorkList);
@@ -447,18 +746,66 @@ private:
 
         if (I.second)
           S.Gain = ForceFunctionSpecialization ? 1 : 0 - Cost;
-        if (!ForceFunctionSpecialization)
+        if (!ForceFunctionSpecialization && !CJMode)
           S.Gain += getSpecializationBonus(&FormalArg, ActualArg);
         S.Args.push_back({&FormalArg, ActualArg});
       }
     }
 
-    // Remove unprofitable specializations.
-    Specializations.remove_if(
-        [](const auto &Entry) { return Entry.second.Gain <= 0; });
+    // Deduplicate identical constant-argument bindings across call sites so we
+    // never emit dead duplicate clones when multiple calls share the same args.
+    SmallVector<CallSpecBinding, 8> UniqueSpecs;
+    for (auto &Entry : Specializations) {
+      auto SameArgs = [&](const CallSpecBinding &Prev) {
+        if (Prev.second.Args.size() != Entry.second.Args.size())
+          return false;
+        for (size_t Idx = 0; Idx < Prev.second.Args.size(); ++Idx) {
+          if (Prev.second.Args[Idx].Formal != Entry.second.Args[Idx].Formal ||
+              Prev.second.Args[Idx].Actual != Entry.second.Args[Idx].Actual)
+            return false;
+        }
+        return true;
+      };
+      if (none_of(UniqueSpecs, SameArgs))
+        UniqueSpecs.push_back(std::move(Entry));
+    }
 
-    // Clear the MapVector and return the underlying vector.
-    WorkList = Specializations.takeVector();
+    if (CJMode && !ForceFunctionSpecialization) {
+      DominatorTree DT(*F);
+      LoopInfo LI(DT);
+      if (LI.empty())
+        return false;
+      unsigned LocalCloneIdx = 0;
+      for (auto &Entry : UniqueSpecs) {
+        SpecializationInfo &S = Entry.second;
+        CJSpecSimResult Sim = simulateCJSpecialization(
+            F, S.Args, DL, GetTLI, /*CallDepthRemaining=*/1);
+        unsigned LiveInsts =
+            Sim.TotalInsts > Sim.DeadInsts ? Sim.TotalInsts - Sim.DeadInsts : 0;
+        uint64_t NetCost = uint64_t(LiveInsts) * InlineConstants::InstrCost *
+                           (LocalCloneIdx + 1);
+        bool GoodDeadBranch = (Sim.TotalInsts > 0 && Sim.DeadInsts >= 20 &&
+                               Sim.DeadInsts * 3 >= Sim.TotalInsts &&
+                               LiveInsts <= 180);
+        bool GoodLoopSimp = (Sim.LoopSimpBonus > NetCost && LiveInsts <= 250);
+        if (GoodDeadBranch || GoodLoopSimp) {
+          int64_t Score =
+              int64_t(Sim.LoopSimpBonus) +
+              int64_t(Sim.DeadInsts) * InlineConstants::InstrCost -
+              int64_t(NetCost);
+          S.Gain = std::max<int64_t>(1, Score);
+          ++LocalCloneIdx;
+        } else {
+          S.Gain = 0;
+        }
+      }
+    }
+
+    // Remove unprofitable specializations.
+    llvm::erase_if(UniqueSpecs,
+                   [](const auto &Entry) { return Entry.second.Gain <= 0; });
+
+    WorkList = std::move(UniqueSpecs);
 
     // Sort the candidates in descending order.
     llvm::stable_sort(WorkList, [](const auto &L, const auto &R) {
@@ -518,6 +865,12 @@ private:
                           FuncList &WorkList) {
     ValueToValueMapTy Mappings;
     Function *Clone = cloneCandidateFunction(F, Mappings);
+    if (!F->hasLocalLinkage()) {
+      Clone->setLinkage(GlobalValue::InternalLinkage);
+      Clone->setVisibility(GlobalValue::DefaultVisibility);
+      Clone->setDLLStorageClass(GlobalValue::DefaultStorageClass);
+      Clone->setComdat(nullptr);
+    }
 
     // Rewrite calls to the function so that they call the clone instead.
     rewriteCallSites(Clone, S.Args, Mappings);
@@ -532,12 +885,14 @@ private:
     NbFunctionsSpecialized++;
 
     // If the function has been completely specialized, the original function
-    // is no longer needed. Mark it unreachable.
-    if (F->getNumUses() == 0 || all_of(F->users(), [F](User *U) {
-          if (auto *CS = dyn_cast<CallBase>(U))
-            return CS->getFunction() == F;
-          return false;
-        })) {
+    // is no longer needed. Mark it unreachable (only safe for local-linkage
+    // non-address-taken functions).
+    if (canTrackArgumentsInterprocedurally(F) &&
+        (F->getNumUses() == 0 || all_of(F->users(), [F](User *U) {
+           if (auto *CS = dyn_cast<CallBase>(U))
+             return CS->getFunction() == F;
+           return false;
+         }))) {
       Solver.markFunctionUnreachable(F);
       FullySpecialized.insert(F);
     }
@@ -550,9 +905,12 @@ private:
     // shouldn't specialize it. Set the specialization cost to Invalid.
     // Or if the lines of codes implies that this function is easy to get
     // inlined so that we shouldn't specialize it.
+    unsigned MinInsts = CJMode ? unsigned(CJFuncSpecMinInsts)
+                               : unsigned(SmallFunctionThreshold);
     if (Metrics.notDuplicatable || !Metrics.NumInsts.isValid() ||
         (!ForceFunctionSpecialization &&
-         *Metrics.NumInsts.getValue() < SmallFunctionThreshold)) {
+         (*Metrics.NumInsts.getValue() < MinInsts ||
+          (CJMode && *Metrics.NumInsts.getValue() > CJFuncSpecMaxInsts)))) {
       InstructionCost C{};
       C.setInvalid();
       return C;
@@ -672,9 +1030,9 @@ private:
     if (!A->getType()->isSingleValueType() || A->user_empty())
       return false;
 
-    // If the argument isn't overdefined, there's nothing to do. It should
-    // already be constant.
-    if (!Solver.getLatticeValueFor(A).isOverdefined()) {
+    // If the argument isn't overdefined (including a multi-element
+    // ConstantRange), there's nothing to do. It should already be constant.
+    if (!isOverdefined(Solver.getLatticeValueFor(A))) {
       LLVM_DEBUG(dbgs() << "FnSpecialization: Nothing to do, argument "
                         << A->getNameOrAsOperand()
                         << " is already constant?\n");
@@ -746,8 +1104,10 @@ private:
           return;
       }
 
-      if (isa<Constant>(V) && (Solver.getLatticeValueFor(V).isConstant() ||
-                               EnableSpecializationForLiteralConstant))
+      if (isa<Constant>(V) &&
+          (Solver.getLatticeValueFor(V).isConstant() ||
+           EnableSpecializationForLiteralConstant ||
+           (CJMode && (isa<ConstantInt>(V) || isa<ConstantFP>(V)))))
         Constants.push_back({&CS, cast<Constant>(V)});
     }
   }
@@ -829,9 +1189,11 @@ bool llvm::runFunctionSpecialization(
     std::function<TargetTransformInfo &(Function &)> GetTTI,
     std::function<AssumptionCache &(Function &)> GetAC,
     function_ref<AnalysisResultsForFn(Function &)> GetAnalysis) {
+  const bool CJMode = CJPipeline && EnableCJFunctionSpecialization;
   SCCPSolver Solver(DL, GetTLI, M.getContext());
-  FunctionSpecializer FS(Solver, GetAC, GetTTI, GetTLI);
+  FunctionSpecializer FS(Solver, DL, CJMode, GetAC, GetTTI, GetTLI);
   bool Changed = false;
+  SmallVector<Function *, 16> ExternalSpecCandidates;
 
   // Loop over all functions, marking arguments to those with their addresses
   // taken or that are external as overdefined.
@@ -863,6 +1225,32 @@ bool llvm::runFunctionSpecialization(
     // Assume nothing about the incoming arguments.
     for (Argument &AI : F.args())
       Solver.markOverdefined(&AI);
+
+    // In Cangjie mode, non-local exact-definition functions can still be
+    // specialized into internal clones for direct in-module call sites passing
+    // scalar literal constants, while leaving the original external symbol
+    // untouched for any external or indirect callers.
+    if (CJMode && F.hasExactDefinition() && !F.hasOptSize() &&
+        !F.hasMinSize() && !F.hasFnAttribute(Attribute::NoInline) &&
+        !F.hasFnAttribute(Attribute::AlwaysInline) && !F.isPresplitCoroutine()) {
+      bool HasConstDirectCall = false;
+      for (User *U : F.users()) {
+        auto *CB = dyn_cast<CallBase>(U);
+        if (!CB || CB->getCalledFunction() != &F ||
+            CB->hasFnAttr(Attribute::MinSize))
+          continue;
+        for (const Use &Arg : CB->args()) {
+          if (isa<ConstantInt>(Arg.get()) || isa<ConstantFP>(Arg.get())) {
+            HasConstDirectCall = true;
+            break;
+          }
+        }
+        if (HasConstDirectCall)
+          break;
+      }
+      if (HasConstDirectCall)
+        ExternalSpecCandidates.push_back(&F);
+    }
   }
 
   // Determine if we can track any of the module's global variables. If so, add
@@ -877,10 +1265,14 @@ bool llvm::runFunctionSpecialization(
   auto &TrackedFuncs = Solver.getArgumentTrackedFunctions();
   SmallVector<Function *, 16> FuncDecls(TrackedFuncs.begin(),
                                         TrackedFuncs.end());
+  SmallVector<Function *, 16> SpecCandidates(FuncDecls.begin(),
+                                             FuncDecls.end());
+  SpecCandidates.append(ExternalSpecCandidates.begin(),
+                        ExternalSpecCandidates.end());
 
-  // No tracked functions, so nothing to do: don't run the solver and remove
+  // No candidate functions, so nothing to do: don't run the solver and remove
   // the ssa_copy intrinsics that may have been introduced.
-  if (TrackedFuncs.empty()) {
+  if (SpecCandidates.empty()) {
     removeSSACopy(M);
     return false;
   }
@@ -917,17 +1309,18 @@ bool llvm::runFunctionSpecialization(
 
 #ifndef NDEBUG
   LLVM_DEBUG(dbgs() << "FnSpecialization: Worklist fn decls:\n");
-  for (auto *F : FuncDecls)
+  for (auto *F : SpecCandidates)
     LLVM_DEBUG(dbgs() << "FnSpecialization: *) " << F->getName() << "\n");
 #endif
 
-  // Initially resolve the constants in all the argument tracked functions.
+  // Initially resolve the constants in all the argument tracked functions (and
+  // populate block executability across callers for external candidates).
   RunSCCPSolver(FuncDecls);
 
   SmallVector<Function *, 8> WorkList;
   unsigned I = 0;
   while (FuncSpecializationMaxIters != I++ &&
-         FS.specializeFunctions(FuncDecls, WorkList)) {
+         FS.specializeFunctions(SpecCandidates, WorkList)) {
     LLVM_DEBUG(dbgs() << "FnSpecialization: Finished iteration " << I << "\n");
 
     // Run the solver for the specialized functions.
