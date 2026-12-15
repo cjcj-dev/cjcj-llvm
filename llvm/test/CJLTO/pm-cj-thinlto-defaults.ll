@@ -8,7 +8,6 @@
 ; CHECK-O: Running pass: VerifierPass on [module]
 ; CHECK-O: Running pass: CJRuntimeLowering on [module]
 ; CHECK-O: Running pass: CJBarrierSplit on [module]
-; CHECK-O: Running pass: CJGCInstrReplace on _ZN7default17benchmarkIfElseD4Ev
 ; CHECK-O: Running pass: CJSimpleOpt on _ZN7default17benchmarkIfElseD4Ev
 ; CHECK-O: Running pass: Annotation2MetadataPass on [module]
 ; CHECK-O: Running pass: WholeProgramDevirtPass on [module]
@@ -21,7 +20,6 @@
 ; CHECK-O: Running pass: CJRSSCEPass on _ZN7default17benchmarkIfElseD4Ev
 ; CHECK-O: Running pass: GlobalDCEPass on [module]
 ; CHECK-O: Running pass: CJExceptionTailOutline on [module]
-; CHECK-O: Running pass: CJGCInstrRestore on _ZN7default4mainEv
 ; CHECK-O: Running pass: ManagedABIGateVerifierPass on [module]
 ; CHECK-O: Running pass: CJSpecificOpt on [module]
 ; CHECK-O: Running pass: CJAnnotationOutline on [module]

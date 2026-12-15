@@ -54,7 +54,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
-#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Utils.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
@@ -1162,7 +1162,7 @@ static bool shouldPeelCJReads(Loop &L, DominatorTree &DT) {
       }
       auto *Load = dyn_cast<LoadInst>(&I);
       if (Load && Load->isSimple() && BB != L.getHeader() &&
-          Load->getMetadata(CJGCInstrReplace::GC_READ_REF_IID) &&
+          isManagedAS1RefLoad(*Load) &&
           L.isLoopInvariant(Load->getPointerOperand()) &&
           DT.dominates(BB, L.getLoopLatch()))
         ++Reads;

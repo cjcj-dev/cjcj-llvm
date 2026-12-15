@@ -29,7 +29,7 @@ entry:
 define void @safe_does_not_hide_coloured() gc "cangjie" {
 ; CHECK: reason=COLOURED_ARGUMENT function=safe_does_not_hide_coloured callee=managed_sink index=0 state=COLOURED
 entry:
-  %coloured = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* @heap_slot
+  %coloured = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* @heap_slot, !cj.colored.value !0
   %forged_safe = call i8 addrspace(1)* @llvm.ptr.annotation.p1i8(
       i8 addrspace(1)* %coloured,
       i8* getelementptr inbounds ([22 x i8], [22 x i8]* @.safe, i64 0, i64 0),
@@ -68,4 +68,5 @@ entry:
   call void @managed_sink(i8 addrspace(1)* %coloured)
   ret void
 }
+!0 = !{}
 

@@ -1,11 +1,10 @@
 ; RUN: split-file %s %t
-; RUN: not not opt -passes=cj-ir-verifier < %S/Inputs/counterexample-unknown-dst-reference-slot.ll -disable-output 2>&1 | FileCheck %s -check-prefixes=REVIEW,ABORT
+; RUN: opt -passes=cj-ir-verifier < %S/Inputs/counterexample-unknown-dst-reference-slot.ll -disable-output 2>&1 | FileCheck %s -check-prefixes=REVIEW,UNKNOWN
 ; RUN: not not opt -passes=cj-ir-verifier < %S/Inputs/dynamic-addrspacecast-unknown.ll -disable-output 2>&1 | FileCheck %s -check-prefixes=DYNAMIC,ABORT
 ; RUN: opt -passes=cj-ir-verifier < %S/Inputs/constant-cast-nonzero-offset-unknown.ll -disable-output 2>&1 | FileCheck %s -check-prefixes=NONZERO,UNKNOWN
 ; RUN: not not opt -passes=cj-ir-verifier < %S/Inputs/constant-cast-reference-source.ll -disable-output 2>&1 | FileCheck %s -check-prefixes=REFSRC,ABORT
 ; RUN: not not opt -passes=cj-ir-verifier < %t/select-reference-slots.ll -disable-output 2>&1 | FileCheck %s -check-prefixes=SELECT,ABORT
 
-; REVIEW: Need write barrier!
 ; REVIEW: Bare memcpy/memmove payload provenance is unknown; use cj_array_copy_ref, a typed helper, or supply typed provenance. [unknown-payload:report]
 ; REVIEW: in function unknown_dst_actually_contains_reference
 ; DYNAMIC: Bare memcpy/memmove payload provenance is unknown; use cj_array_copy_ref, a typed helper, or supply typed provenance. [unknown-payload:report]

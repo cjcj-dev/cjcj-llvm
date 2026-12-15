@@ -26,7 +26,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
@@ -331,7 +331,7 @@ const Value *getArrayViewBackingReadSlot(const Instruction &Inst) {
     Base = Call->getArgOperand(0);
     SlotVal = Call->getArgOperand(1);
   } else if (const auto *Load = dyn_cast<LoadInst>(&Inst)) {
-    if (!Load->getMetadata(CJGCInstrReplace::GC_READ_REF_IID))
+    if (!isManagedAS1RefLoad(*Load))
       return nullptr;
     SlotVal = Load->getPointerOperand();
     Base = getUnderlyingObject(SlotVal);

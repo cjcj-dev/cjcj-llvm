@@ -1482,9 +1482,14 @@ public:
     }
     if (!Val->getType()->isPointerTy())
       return;
+    // Simple managed AS1 ref stores lower directly through ZGC store barriers
+    // in CJBarrierLowering.
+    if (isManagedAS1RefStore(SI))
+      return;
     Value *ValBase = findMemoryBasePointer(Val);
     if (isGCPointerType(ValBase->getType()) &&
-        isGCPointerType(PtrBase->getType())) {
+        isGCPointerType(PtrBase->getType()) &&
+        !SI.getMetadata("cj.plain.slot")) {
       checkFailed("Need write barrier!", &SI);
     }
 
@@ -1517,7 +1522,8 @@ public:
       Assert(!Loaded->getMetadata("cj.colored.value"),
              "P01: colored field value cannot be used as an address", &LI);
     }
-    if (!LI.getType()->isPointerTy() || LI.getMetadata("cj.colored.value"))
+    if (!LI.getType()->isPointerTy() || LI.getMetadata("cj.colored.value") ||
+        LI.getMetadata("cj.plain.slot") || isManagedAS1RefLoad(LI))
       return;
     if (isGCPointerType(LI.getType()) && isGCPointerType(PtrBase->getType())) {
       checkFailed("Need read barrier!", &LI);
@@ -2414,6 +2420,8 @@ private:
   bool LastHeapRootRejectWasSafepointStale = false;
 
   bool isBarrieredHeapRefResult(Value *Base) {
+    if (auto *LI = dyn_cast<LoadInst>(Base))
+      return isManagedAS1RefLoad(*LI);
     auto *II = dyn_cast<IntrinsicInst>(Base);
     if (!II || II->getType() != Type::getInt8PtrTy(C, 1))
       return false;

@@ -9,7 +9,8 @@ define void @coloured_argument() gc "cangjie" {
 ; CHECK: [MANAGED_ABI_GATE] report reason=COLOURED_ARGUMENT function=coloured_argument callee=managed_sink index=0 state=COLOURED
 ; CHECK: [MANAGED_ABI_GATE] summary module={{.*}} calls_total=1 calls_passed=0 calls_reported=1
 entry:
-  %coloured = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* @heap_slot
+  %coloured = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* @heap_slot, !cj.colored.value !0
   call void @managed_sink(i8 addrspace(1)* %coloured)
   ret void
 }
+!0 = !{}

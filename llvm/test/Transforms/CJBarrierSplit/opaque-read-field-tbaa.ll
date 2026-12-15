@@ -8,9 +8,9 @@ declare void @consume(ptr)
 
 ; Both barrier reads survive a possible change to the slot.
 ; CHECK-LABEL: define void @whole(
-; CHECK: call ptr addrspace(1) @llvm.cj.gcread.ref({{.*}}), !tbaa ![[TAG:[0-9]+]]
+; CHECK: load ptr addrspace(1), ptr addrspace(1) {{.*}}, !tbaa ![[TAG:[0-9]+]]
 ; CHECK: call void @may_change_slot
-; CHECK: call ptr addrspace(1) @llvm.cj.gcread.ref({{.*}}), !tbaa ![[TAG]]
+; CHECK: load ptr addrspace(1), ptr addrspace(1) {{.*}}, !tbaa ![[TAG]]
 define void @whole(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "cangjie" {
   %out = alloca %Pair
   call void @llvm.cj.gcread.struct.i64(ptr %out, ptr addrspace(1) %owner, ptr addrspace(1) %src, i64 16), !tbaa.struct !0
@@ -22,7 +22,7 @@ define void @whole(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "cangjie" 
 }
 
 ; CHECK-LABEL: define void @subrecord(
-; CHECK: call ptr addrspace(1) @llvm.cj.gcread.ref({{.*}}){{$}}
+; CHECK: load ptr addrspace(1), ptr addrspace(1) {{.*}}, align 8{{$}}
 define void @subrecord(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "cangjie" {
   %out = alloca %Outer
   %field = getelementptr %Outer, ptr %out, i32 0, i32 1
@@ -31,7 +31,7 @@ define void @subrecord(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "cangj
 }
 
 ; CHECK-LABEL: define void @partial_tag(
-; CHECK: call ptr addrspace(1) @llvm.cj.gcread.ref({{.*}}){{$}}
+; CHECK: load ptr addrspace(1), ptr addrspace(1) {{.*}}, align 8{{$}}
 define void @partial_tag(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "cangjie" {
   %out = alloca %Pair
   call void @llvm.cj.gcread.struct.i64(ptr %out, ptr addrspace(1) %owner, ptr addrspace(1) %src, i64 16), !tbaa.struct !4

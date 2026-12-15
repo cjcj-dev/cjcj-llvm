@@ -43,7 +43,7 @@ entry:
 
 loop:
   %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
-  ; VARY %base = load ptr addrspace(1), ptr addrspace(1) %owner
+  ; VARY %base = load ptr addrspace(1), ptr addrspace(1) %owner, !cj.plain.slot !0
   ; REMAT %payload = getelementptr ptr, ptr addrspace(1) %p, i64 1
   %slot = getelementptr inbounds ptr, ptr addrspace(1) %p, i64 %i
   %value = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %owner, ptr addrspace(1) %slot)
@@ -93,3 +93,4 @@ exit:
 
 declare void @observe(ptr addrspace(1))
 declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
+!0 = !{}

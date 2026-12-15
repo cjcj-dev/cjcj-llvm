@@ -10,8 +10,6 @@
 ; RUN:   -r %t.thin.bc,CJ_MCC_AddLocalFinalizer, 2>&1 | FileCheck %s --check-prefix=PASSES
 ; RUN: llvm-dis %t.thin.1.4.opt.bc -o - | FileCheck %s
 
-; PASSES: Running pass: CJGCInstrReplace on run
-; PASSES: Running pass: CJGCInstrRestore on run
 ; PASSES: Running pass: ManagedABIGateVerifierPass on [module]
 ; PASSES: Running pass: CJInsertRemoveLocalFinalizer on run
 ; PASSES: Running pass: CJRewriteStatepoint on [module]

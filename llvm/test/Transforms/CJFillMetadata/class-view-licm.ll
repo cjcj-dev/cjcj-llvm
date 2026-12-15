@@ -1,5 +1,5 @@
-; RUN: opt --cangjie-pipeline -passes='function(insert-cj-tbaa),cj-fill-metadata,function(cj-gcinstr-replace,loop-mssa(licm))' -verify-each -S %s | FileCheck %s
-; RUN: sed 's/!"Holder.ti", !"", !3, !3, !4, !5/!"Holder.ti", !"", !3, !3, !3, !4/' %s | opt --cangjie-pipeline -passes='function(insert-cj-tbaa),cj-fill-metadata,function(cj-gcinstr-replace,loop-mssa(licm))' -verify-each -S | FileCheck %s --check-prefix=STATIC
+; RUN: opt --cangjie-pipeline -passes='function(insert-cj-tbaa),cj-fill-metadata,function(loop-mssa(licm))' -verify-each -S %s | FileCheck %s
+; RUN: sed 's/!"Holder.ti", !"", !3, !3, !4, !5/!"Holder.ti", !"", !3, !3, !3, !4/' %s | opt --cangjie-pipeline -passes='function(insert-cj-tbaa),cj-fill-metadata,function(loop-mssa(licm))' -verify-each -S | FileCheck %s --check-prefix=STATIC
 
 target datalayout = "e-p:64:64-p1:64:64-i64:64"
 %TypeInfo = type { ptr, i8, i8, i16, i32, ptr, i32, i8, i8, i16, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
@@ -40,7 +40,7 @@ loop:
   %cond = icmp slt i64 %i, %n
   br i1 %cond, label %update.element, label %latch
 update.element:
-  %a = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %this, ptr addrspace(1) %base)
+  %a = load ptr addrspace(1), ptr addrspace(1) %base
   %offset = load i64, ptr addrspace(1) %start, align 1
   %length = load i64, ptr addrspace(1) %len, align 1
   %idx = add i64 %offset, %i

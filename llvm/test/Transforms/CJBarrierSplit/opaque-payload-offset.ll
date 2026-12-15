@@ -8,9 +8,9 @@ declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1),
 ; AggType starts at the copied field, eight bytes into the outer object.
 ; CHECK-LABEL: define void @write_field(
 ; CHECK: load ptr addrspace(1), ptr %field
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
+; CHECK: store cj_strength(1) ptr addrspace(1)
 ; CHECK: getelementptr inbounds i8, ptr %field, i32 8
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
+; CHECK: store cj_strength(1) ptr addrspace(1)
 ; CHECK-NOT: memcpy
 ; CHECK: ret void
 define void @write_field(ptr addrspace(1) %owner, ptr addrspace(1) %dst) gc "cangjie" {
@@ -21,7 +21,7 @@ define void @write_field(ptr addrspace(1) %owner, ptr addrspace(1) %dst) gc "can
 }
 
 ; CHECK-LABEL: define void @read_pair(
-; CHECK-COUNT-2: call ptr addrspace(1) @llvm.cj.gcread.ref
+; CHECK-COUNT-2: load ptr addrspace(1), ptr addrspace(1)
 ; CHECK: ret void
 define void @read_pair(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "cangjie" {
   %out = alloca %Pair

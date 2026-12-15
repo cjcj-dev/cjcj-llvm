@@ -16,7 +16,7 @@ declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspa
 ; ASM: CJ_MCC_WriteRefField_Strong
 ; ASM-NOT: CJ_MCC_WriteRefField@PLT
 ; CHECK-LABEL: define void @record_store(
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref({{.*}}, i32 1)
+; CHECK: store cj_strength(1) i8 addrspace(1)*
 ; CHECK-NOT: call void {{.*}}@llvm.cj.gcwrite.struct
 ; CHECK: ret void
 define void @record_store(i8 addrspace(1)* %interior, %Record* %source) gc "cangjie" {

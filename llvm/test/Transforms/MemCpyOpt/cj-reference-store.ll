@@ -1,4 +1,4 @@
-; RUN: opt -S -passes='cj-gcinstr-replace,memcpyopt,cj-gcinstr-restore,verify' %s -o %t
+; RUN: opt -S -passes='memcpyopt,verify' %s -o %t
 ; RUN: FileCheck %s < %t
 ; RUN: FileCheck %s --check-prefix=DATA < %t
 ; RUN: llc --cangjie-pipeline -mtriple=x86_64 %t -o - | FileCheck %s --check-prefix=ASM
@@ -15,17 +15,17 @@ declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspa
 declare void @llvm.memset.p1i8.i64(i8 addrspace(1)* nocapture writeonly, i8, i64, i1 immarg)
 
 ; CHECK-LABEL: define void @two_refs(
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 1)
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 1)
-; CHECK-NOT: @llvm.cj.gcwrite.ref
+; CHECK: store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p0
+; CHECK: store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p16
+; CHECK-NOT: @llvm.memset
 ; CHECK: ret void
 ; ASM-LABEL: two_refs:
 ; ASM-DAG: CJ_MCC_WriteRefField_Strong
-; ASM-DAG: CJ_MCC_StoreBarrierOnHeapField@PLT
+; ASM-DAG: __cj_store_barrier_medium_slow
 define void @two_refs(i8 addrspace(1)* %base) gc "cangjie" {
   %r0 = getelementptr i8, i8 addrspace(1)* %base, i64 0
   %p0 = bitcast i8 addrspace(1)* %r0 to i8 addrspace(1)* addrspace(1)*
-  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* null, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %p0, i32 1)
+  store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p0, align 8
   %b8 = getelementptr i8, i8 addrspace(1)* %base, i64 8
   %i8 = bitcast i8 addrspace(1)* %b8 to i32 addrspace(1)*
   store i32 0, i32 addrspace(1)* %i8, align 4
@@ -34,20 +34,19 @@ define void @two_refs(i8 addrspace(1)* %base) gc "cangjie" {
   store i32 0, i32 addrspace(1)* %i12, align 4
   %r16 = getelementptr i8, i8 addrspace(1)* %base, i64 16
   %p16 = bitcast i8 addrspace(1)* %r16 to i8 addrspace(1)* addrspace(1)*
-  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* null, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %p16, i32 1)
+  store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p16, align 8
   ret void
 }
 
 ; DATA-LABEL: define void @primitive_then_ref(
 ; DATA: call void @llvm.memset.p1i8.i64({{.*}}i64 24, i1 false)
-; DATA: @llvm.cj.gcwrite.ref({{.*}}i32 1)
+; DATA: store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p24
 ; CHECK-LABEL: define void @primitive_then_ref(
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 1)
-; CHECK-NOT: @llvm.cj.gcwrite.ref
+; CHECK: store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p24
 ; CHECK: ret void
 ; ASM-LABEL: primitive_then_ref:
 ; ASM-DAG: CJ_MCC_WriteRefField_Strong
-; ASM-DAG: CJ_MCC_StoreBarrierOnHeapField@PLT
+; ASM-DAG: __cj_store_barrier_medium_slow
 define void @primitive_then_ref(i8 addrspace(1)* %base) gc "cangjie" {
   %b0 = getelementptr i8, i8 addrspace(1)* %base, i64 0
   %i0 = bitcast i8 addrspace(1)* %b0 to i64 addrspace(1)*
@@ -60,16 +59,15 @@ define void @primitive_then_ref(i8 addrspace(1)* %base) gc "cangjie" {
   store i64 0, i64 addrspace(1)* %i16, align 4
   %r24 = getelementptr i8, i8 addrspace(1)* %base, i64 24
   %p24 = bitcast i8 addrspace(1)* %r24 to i8 addrspace(1)* addrspace(1)*
-  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* null, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %p24, i32 1)
+  store cj_strength(1) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p24, align 8
   ret void
 }
 
 ; DATA-LABEL: define void @memset_then_ref(
 ; DATA: call void @llvm.memset.p1i8.i64({{.*}}i64 24, i1 false)
-; DATA: @llvm.cj.gcwrite.ref({{.*}}i32 2)
+; DATA: store cj_strength(2) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p24
 ; CHECK-LABEL: define void @memset_then_ref(
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}i32 2)
-; CHECK-NOT: @llvm.cj.gcwrite.ref
+; CHECK: store cj_strength(2) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p24
 ; CHECK: ret void
 ; ASM-LABEL: memset_then_ref:
 ; ASM-DAG: CJ_MCC_WriteRefField_Weak
@@ -78,7 +76,7 @@ define void @memset_then_ref(i8 addrspace(1)* %base) gc "cangjie" {
   call void @llvm.memset.p1i8.i64(i8 addrspace(1)* align 8 %base, i8 0, i64 24, i1 false)
   %r24 = getelementptr i8, i8 addrspace(1)* %base, i64 24
   %p24 = bitcast i8 addrspace(1)* %r24 to i8 addrspace(1)* addrspace(1)*
-  call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* null, i8 addrspace(1)* %base, i8 addrspace(1)* addrspace(1)* %p24, i32 2)
+  store cj_strength(2) i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p24, align 8
   ret void
 }
 
@@ -102,12 +100,13 @@ define void @unknown_then_primitive(i8 addrspace(1)* %base) gc "cangjie" {
 }
 
 ; CHECK-LABEL: define void @typed_without_metadata(
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}{{%p[0-9]+}})
-; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref(i8 addrspace(1)* null, {{.*}}{{%p[0-9]+}})
-; CHECK-NOT: @llvm.cj.gcwrite.ref
+; CHECK: store i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p0
+; CHECK: store i8 addrspace(1)* null, i8 addrspace(1)* addrspace(1)* %p16
+; CHECK-NOT: @llvm.memset
 ; CHECK: ret void
 ; ASM-LABEL: typed_without_metadata:
-; ASM: CJ_MCC_WriteRefField{{(@PLT)?$}}
+; ASM-DAG: CJ_MCC_WriteRefField_Strong
+; ASM-DAG: __cj_store_barrier_medium_slow
 define void @typed_without_metadata(i8 addrspace(1)* %base) gc "cangjie" {
   %r0 = getelementptr i8, i8 addrspace(1)* %base, i64 0
   %p0 = bitcast i8 addrspace(1)* %r0 to i8 addrspace(1)* addrspace(1)*

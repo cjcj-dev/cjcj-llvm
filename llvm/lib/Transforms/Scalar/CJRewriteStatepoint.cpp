@@ -2918,11 +2918,20 @@ static void stripInvalidMetadataFromInstruction(Instruction &I) {
   // changed once it became dereferenceable. This is no longer true after RS4GC.
   // Similar reasoning applies to invariant.group metadata, which applies to
   // loads within a group.
+  LLVMContext &Ctx = I.getContext();
   unsigned ValidMetadataAfterRS4GC[] = {
-      LLVMContext::MD_tbaa,        LLVMContext::MD_range,
-      LLVMContext::MD_alias_scope, LLVMContext::MD_nontemporal,
-      LLVMContext::MD_nonnull,     LLVMContext::MD_align,
-      LLVMContext::MD_type};
+      LLVMContext::MD_tbaa,
+      LLVMContext::MD_range,
+      LLVMContext::MD_alias_scope,
+      LLVMContext::MD_nontemporal,
+      LLVMContext::MD_nonnull,
+      LLVMContext::MD_align,
+      LLVMContext::MD_type,
+      LLVMContext::MD_untrusted_ref,
+      Ctx.getMDKindID("cj.heap.slot"),
+      Ctx.getMDKindID("cj.plain.slot"),
+      Ctx.getMDKindID("cj.colored.value"),
+      Ctx.getMDKindID("cj.barrier.elided")};
 
   // Drops all metadata on the instruction other than ValidMetadataAfterRS4GC.
   I.dropUnknownNonDebugMetadata(ValidMetadataAfterRS4GC);

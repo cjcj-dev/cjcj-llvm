@@ -57,13 +57,26 @@ entry:
   ret void
 }
 
-define i8 addrspace(1)* @heap_place_untouched(i8 addrspace(1)* addrspace(1)* %field) gc "cangjie" {
-; CHECK-LABEL: define i8 addrspace(1)* @heap_place_untouched(
+define i8 addrspace(1)* @heap_place_plain_slot_untouched(i8 addrspace(1)* addrspace(1)* %field) gc "cangjie" {
+; CHECK-LABEL: define i8 addrspace(1)* @heap_place_plain_slot_untouched(
 ; CHECK-NOT: llvm.ptrmask
 ; CHECK-NOT: @g_cjLoadShift
-; CHECK: [[V:%.*]] = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %field
+; CHECK: [[V:%.*]] = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %field, align 8, !cj.plain.slot !0
 ; CHECK-NEXT: ret i8 addrspace(1)* [[V]]
+entry:
+  %v = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %field, align 8, !cj.plain.slot !0
+  ret i8 addrspace(1)* %v
+}
+
+; Native AS1 ref load without !cj.plain.slot / !cj.colored.value lowers directly
+; through the ZGC read barrier.
+define i8 addrspace(1)* @heap_place_barriered(i8 addrspace(1)* addrspace(1)* %field) gc "cangjie" {
+; CHECK-LABEL: define i8 addrspace(1)* @heap_place_barriered(
+; CHECK: load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %field{{.*}}!cj.colored.value
+; CHECK: CJ_MCC_LoadBarrierOnOopFieldPreloaded
 entry:
   %v = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %field, align 8
   ret i8 addrspace(1)* %v
 }
+
+!0 = !{}

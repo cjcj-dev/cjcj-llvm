@@ -16,7 +16,7 @@ declare void @llvm.cj.gcread.struct(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64
 ; CHECK-NEXT: %2 = bitcast %record addrspace(1)* %1 to i8 addrspace(1)*
 ; CHECK-NEXT: %3 = bitcast %record* %value to i8*
 ; CHECK-NEXT: %4 = bitcast i8 addrspace(1)* %2 to i8 addrspace(1)* addrspace(1)*
-; CHECK-NEXT: %5 = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %this, i8 addrspace(1)* addrspace(1)* %4)
+; CHECK-NEXT: %5 = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %4, align 8
 ; CHECK-NEXT: %6 = bitcast i8* %3 to i8 addrspace(1)**
 ; CHECK-NEXT: store i8 addrspace(1)* %5, i8 addrspace(1)** %6, align 8
 ; CHECK-NEXT: ret void
@@ -41,7 +41,7 @@ entry1:
 ; CHECK-NEXT: %4 = getelementptr inbounds i8, i8* %3, i32 8
 ; CHECK-NEXT: %5 = getelementptr inbounds i8, i8 addrspace(1)* %2, i32 8
 ; CHECK-NEXT: %6 = bitcast i8 addrspace(1)* %5 to i8 addrspace(1)* addrspace(1)*
-; CHECK-NEXT: %7 = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %this, i8 addrspace(1)* addrspace(1)* %6)
+; CHECK-NEXT: %7 = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %6, align 8
 ; CHECK-NEXT: %8 = bitcast i8* %4 to i8 addrspace(1)**
 ; CHECK-NEXT: store i8 addrspace(1)* %7, i8 addrspace(1)** %8, align 8
 ; CHECK-NEXT: ret void
@@ -66,7 +66,7 @@ entry2:
 ; CHECK-NEXT: %4 = getelementptr inbounds i8, i8* %3, i32 8
 ; CHECK-NEXT: %5 = getelementptr inbounds i8, i8 addrspace(1)* %2, i32 8
 ; CHECK-NEXT: %6 = bitcast i8 addrspace(1)* %5 to i8 addrspace(1)* addrspace(1)*
-; CHECK-NEXT: %7 = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %this, i8 addrspace(1)* addrspace(1)* %6)
+; CHECK-NEXT: %7 = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %6, align 8
 ; CHECK-NEXT: %8 = bitcast i8* %4 to i8 addrspace(1)**
 ; CHECK-NEXT: store i8 addrspace(1)* %7, i8 addrspace(1)** %8, align 8
 ; CHECK-NEXT: %9 = getelementptr inbounds i8, i8* %3, i32 16

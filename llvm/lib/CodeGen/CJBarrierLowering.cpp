@@ -792,84 +792,10 @@ private:
 
 // ZBarrierSet::barrier_needed (zBarrierSet.cpp:230-244): the storage
 // contract, not the collection phase, determines whether a barrier is needed.
-// Preserve P01's proof for plain stack/value storage. A null owner alone is
-// not sufficient: an unknown or mixed AS1 slot must retain its runtime barrier,
-// even when arms merge in AS0 before casting back to AS1.
+// Preserve P01's proof for plain stack/value storage. Delegates to the shared
+// isCJPlainStorage provenance check (excluding GlobalValue / null / undef / AS1).
 static bool isPlainStorage(Value *Dst) {
-  SmallVector<Value *, 8> Worklist{Dst};
-  SmallPtrSet<Value *, 16> Seen;
-  bool SawPlainLeaf = false;
-  while (!Worklist.empty()) {
-    Value *V = Worklist.pop_back_val();
-    if (!Seen.insert(V).second)
-      continue;
-    auto *PTy = dyn_cast<PointerType>(V->getType());
-    if (!PTy)
-      return false;
-
-    if (auto *Phi = dyn_cast<PHINode>(V)) {
-      if (Phi->getNumIncomingValues() == 0)
-        return false;
-      append_range(Worklist, Phi->incoming_values());
-      continue;
-    }
-    if (auto *Sel = dyn_cast<SelectInst>(V)) {
-      Worklist.push_back(Sel->getTrueValue());
-      Worklist.push_back(Sel->getFalseValue());
-      continue;
-    }
-    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
-      Worklist.push_back(GEP->getPointerOperand());
-      continue;
-    }
-    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::ptrmask:
-      case Intrinsic::launder_invariant_group:
-      case Intrinsic::strip_invariant_group:
-        Worklist.push_back(II->getArgOperand(0));
-        continue;
-      default:
-        break;
-      }
-    }
-    if (auto *Op = dyn_cast<Operator>(V)) {
-      switch (Op->getOpcode()) {
-      case Instruction::Select: // Constant expression.
-        Worklist.push_back(Op->getOperand(1));
-        Worklist.push_back(Op->getOperand(2));
-        continue;
-      case Instruction::IntToPtr:
-        return false;
-      case Instruction::AddrSpaceCast: {
-        Value *Src = Op->getOperand(0);
-        auto *SrcTy = dyn_cast<PointerType>(Src->getType());
-        if (!SrcTy || SrcTy->getAddressSpace() == 1)
-          return false;
-        Worklist.push_back(Src);
-        continue;
-      }
-      case Instruction::BitCast:
-      case Instruction::Freeze:
-        Worklist.push_back(Op->getOperand(0));
-        continue;
-      default:
-        break;
-      }
-    }
-    if (isa<AllocaInst>(V)) {
-      SawPlainLeaf = true;
-      continue;
-    }
-    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V))
-      return false;
-    if (PTy->getAddressSpace() == 0) {
-      SawPlainLeaf = true;
-      continue;
-    }
-    return false;
-  }
-  return SawPlainLeaf;
+  return isCJPlainStorage(Dst);
 }
 
 static bool isPlainStorage(CallBase *CI) {
@@ -2395,7 +2321,9 @@ static void analyzeSlotDomainLeaders(
       Value *Base = Field->getPointerOperand();
       if (Argument *Receiver = getRelocatedReceiver(Base)) {
         LookupKey = Receiver;
-        if (ID == Intrinsic::cj_gcread_ref && Base == getBaseObj(CI))
+        if (ID == Intrinsic::cj_gcread_ref &&
+            (Base == getBaseObj(CI) ||
+             isa<ConstantPointerNull>(getBaseObj(CI))))
           Domains.ReceiverReads.insert(CI);
       }
     }
@@ -2979,15 +2907,14 @@ public:
     Rec.GCDataLoad = GCDataLoad;
     Rec.MaskLoad = MaskLoad;
     Rec.PrimaryMaskSlot = Weak ? ES_MarkBad : ES_LoadBad;
-    const bool Erased = splitFastPathAndSlowPath(FastTestBB, CmpEQ, PtrToInt,
-                                                 RefFieldPtr, Domain, InHeap,
-                                                 Rec);
+    bool Erased = splitFastPathAndSlowPath(FastTestBB, CmpEQ, PtrToInt,
+                                           RefFieldPtr, Domain, InHeap, Rec);
     if (InHeap && !ReusedDomain)
       threadReservedHeapSlot(InHeap);
     if (Domain && Domains && Domains->ReceiverReads.contains(ReadBarrier) &&
         !Domains->LoopDomains.count(ReadBarrier) && IsX86_64 &&
         Triple(M->getTargetTriple()).isOSLinux())
-      inlinePlainReceiverRead(RefFieldPtr, Rec);
+      Erased |= inlinePlainReceiverRead(RefFieldPtr, Rec);
     if (Domain && Domains)
       Domains->record(ReadBarrier, Rec.JoinBB, Rec.SlowBBs.back());
     Tracker.addRecord(std::move(Rec));
@@ -2998,8 +2925,15 @@ public:
   // IsGlobalStruct. After a complete reservation miss, an untagged owner
   // selects RootSlot::LoadPlain (relaxed), even for a local or stack alias.
   // Keep one non-heap predecessor for domain reuse and GC epoch refresh.
-  void inlinePlainReceiverRead(Value *Slot, LoweredBarrierRecord &Rec) {
+  bool inlinePlainReceiverRead(Value *Slot, LoweredBarrierRecord &Rec) {
     IRBuilder<> B(ReadInst);
+    if (isa<ConstantPointerNull>(getBaseObj(ReadInst))) {
+      auto *Load = B.CreateLoad(DstTy, Slot, "cj.root");
+      Load->setAtomic(AtomicOrdering::Monotonic);
+      ReadInst->replaceAllUsesWith(Load);
+      ReadInst->eraseFromParent();
+      return true;
+    }
     Value *Owner = B.CreatePtrToInt(getBaseObj(ReadInst), B.getInt64Ty());
     Value *Plain = B.CreateIsNull(B.CreateAnd(Owner, B.getInt64(1)));
     Instruction *Local, *Global;
@@ -3015,6 +2949,7 @@ public:
     Result->addIncoming(Load, Local->getParent());
     Result->addIncoming(ReadInst, Global->getParent());
     Rec.SlowBBs.back() = Result->getParent();
+    return false;
   }
 
   // insert a load from RefFieldPtr:
@@ -4394,11 +4329,124 @@ static bool lowerNoReferenceStructCopies(Function &F) {
   return !Copies.empty();
 }
 
+static const Value *stripToUnderlyingObjectForAS1(const Value *V) {
+  SmallPtrSet<const Value *, 16> Visited;
+  while (V && V->getType()->isPointerTy() && Visited.insert(V).second) {
+    switch (Operator::getOpcode(V)) {
+    case Instruction::GetElementPtr:
+    case Instruction::BitCast:
+    case Instruction::AddrSpaceCast:
+      V = cast<Operator>(V)->getOperand(0);
+      continue;
+    }
+    if (auto *Alias = dyn_cast<GlobalAlias>(V)) {
+      if (!Alias->isInterposable()) {
+        V = Alias->getAliasee();
+        continue;
+      }
+    }
+    break;
+  }
+  return V;
+}
+
+static Value *castPtrForBarrier(Value *V, IRBuilder<> &IRB, Type *TargetTy) {
+  if (V->getType() == TargetTy)
+    return V;
+  auto *SrcPT = cast<PointerType>(V->getType());
+  auto *DstPT = cast<PointerType>(TargetTy);
+  if (SrcPT->getAddressSpace() == DstPT->getAddressSpace())
+    return IRB.CreateBitCast(V, TargetTy);
+  if (DstPT->isOpaque())
+    return IRB.CreateAddrSpaceCast(V, TargetTy);
+  Type *SameASTy =
+      PointerType::getWithSamePointeeType(DstPT, SrcPT->getAddressSpace());
+  return IRB.CreateAddrSpaceCast(IRB.CreateBitCast(V, SameASTy), TargetTy);
+}
+
+// Lower native managed AS1 load/store instructions into barrier entries at the
+// start of CJBarrierLowering so they participate uniformly in dominating-barrier
+// elision, slot-domain reuse, loop versioning, ZGC fast-path lowering, and
+// 32-bit/Wasm/compact fallback lowering.
+static bool materializeManagedAS1Barriers(Function &F) {
+  Module *M = F.getParent();
+  LLVMContext &C = F.getContext();
+  Type *Int8AS1Ty = Type::getInt8PtrTy(C, 1);
+  Type *SlotAS1Ty = Int8AS1Ty->getPointerTo(1);
+  Type *SlotAS0Ty = Int8AS1Ty->getPointerTo(0);
+  Constant *NullBase = ConstantPointerNull::get(cast<PointerType>(Int8AS1Ty));
+
+  bool Changed = false;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : llvm::make_early_inc_range(BB)) {
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        if (!isManagedAS1RefLoad(*LI))
+          continue;
+        Value *Slot = LI->getPointerOperand();
+        IRBuilder<> IRB(LI);
+        IRB.SetCurrentDebugLocation(LI->getDebugLoc());
+        const Value *Root = stripToUnderlyingObjectForAS1(Slot);
+        CallInst *ReadCI = nullptr;
+        if (auto *GV = dyn_cast_or_null<GlobalVariable>(Root);
+            GV && GV->getAddressSpace() == 0) {
+          Function *Callee =
+              Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_static_ref);
+          Value *StaticSlot = castPtrForBarrier(Slot, IRB, SlotAS0Ty);
+          ReadCI = IRB.CreateCall(Callee, {StaticSlot});
+        } else {
+          Function *Callee =
+              Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_ref);
+          Value *FieldSlot = castPtrForBarrier(Slot, IRB, SlotAS1Ty);
+          ReadCI = IRB.CreateCall(Callee, {NullBase, FieldSlot});
+        }
+        ReadCI->copyMetadata(*LI);
+        ReadCI->takeName(LI);
+        Value *Res = castPtrForBarrier(ReadCI, IRB, LI->getType());
+        LI->replaceAllUsesWith(Res);
+        LI->eraseFromParent();
+        Changed = true;
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        if (!isManagedAS1RefStore(*SI))
+          continue;
+        Value *Slot = SI->getPointerOperand();
+        Value *Val = SI->getValueOperand();
+        IRBuilder<> IRB(SI);
+        IRB.SetCurrentDebugLocation(SI->getDebugLoc());
+        const Value *Root = stripToUnderlyingObjectForAS1(Slot);
+        CallInst *WriteCI = nullptr;
+        Value *ValAS1 = castPtrForBarrier(Val, IRB, Int8AS1Ty);
+        if (auto *GV = dyn_cast_or_null<GlobalVariable>(Root);
+            GV && GV->getAddressSpace() == 0) {
+          Function *Callee =
+              Intrinsic::getDeclaration(M, Intrinsic::cj_gcwrite_static_ref);
+          Value *StaticSlot = castPtrForBarrier(Slot, IRB, SlotAS0Ty);
+          WriteCI = IRB.CreateCall(Callee, {ValAS1, StaticSlot});
+        } else {
+          Function *Callee =
+              Intrinsic::getDeclaration(M, Intrinsic::cj_gcwrite_ref);
+          Value *FieldSlot = castPtrForBarrier(Slot, IRB, SlotAS1Ty);
+          unsigned Strength = SI->getCJStoreStrength();
+          if (Strength == GCWriteRef::Unknown)
+            Strength = GCWriteRef::Strong;
+          WriteCI = IRB.CreateCall(
+              Callee, {ValAS1, NullBase, FieldSlot, IRB.getInt32(Strength)});
+        }
+        WriteCI->copyMetadata(*SI);
+        SI->eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+  return Changed;
+}
+
 bool CJBarrierLowering::runOnFunction(Function &F) {
   bool Changed = lowerNoReferenceStructCopies(F);
   // Quick exit for functions that do not use Cangjie GC.
   if (!F.hasCangjieGC())
     return Changed;
+
+  Changed |= materializeManagedAS1Barriers(F);
 
   const Triple TT(F.getParent()->getTargetTriple());
   const bool UseTaggedPointer =

@@ -84,7 +84,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
-#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -1447,8 +1447,8 @@ bool LoopConstrainer::run() {
     for (Loop *Sub : OriginalLoop)
       for (BasicBlock *BB : Sub->blocks())
         for (Instruction &I : *BB)
-          if (isa<LoadInst>(I) &&
-              I.getMetadata(CJGCInstrReplace::GC_READ_REF_IID))
+          if (auto *LI = dyn_cast<LoadInst>(&I);
+              LI && isManagedAS1RefLoad(*LI))
             return false;
   }
 

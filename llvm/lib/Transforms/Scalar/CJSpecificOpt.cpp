@@ -357,39 +357,42 @@ static bool markInObjectBarrierGEPs(Function &F) {
   if (DL.getPointerSize(1) != ObjectHeadSize)
     return false;
 
-  SmallVector<CallInst *, 16> Barriers;
+  SmallVector<Instruction *, 16> Barriers;
   for (Instruction &I : instructions(F)) {
-    auto *CI = dyn_cast<CallInst>(&I);
-    if (!CI)
+    if (!I.getMetadata(LLVMContext::MD_tbaa))
       continue;
-    unsigned ID = CI->getIntrinsicID();
-    if (ID == Intrinsic::cj_gcread_ref || ID == Intrinsic::cj_gcread_weakref ||
-        ID == Intrinsic::cj_gcwrite_ref)
-      if (CI->getMetadata(LLVMContext::MD_tbaa))
+    if (auto *CI = dyn_cast<CallInst>(&I)) {
+      unsigned ID = CI->getIntrinsicID();
+      if (ID == Intrinsic::cj_gcread_ref ||
+          ID == Intrinsic::cj_gcread_weakref ||
+          ID == Intrinsic::cj_gcwrite_ref)
         Barriers.push_back(CI);
+    } else if (isManagedAS1RefAccess(I)) {
+      Barriers.push_back(&I);
+    }
   }
   if (Barriers.empty())
     return false;
 
   bool Changed = false;
-  auto ensureInBoundsArg = [&](GetElementPtrInst *GEP, CallInst *CI,
-                               unsigned ArgIdx) {
+  auto ensureInBoundsOperand = [&](GetElementPtrInst *GEP, Instruction *Access,
+                                   unsigned OpIdx) {
     if (GEP->isInBounds())
       return;
-    if (GEP->getParent() == CI->getParent() && GEP->hasOneUse()) {
+    if (GEP->getParent() == Access->getParent() && GEP->hasOneUse()) {
       GEP->setIsInBounds(true);
     } else {
       auto *Clone = cast<GetElementPtrInst>(GEP->clone());
       Clone->setIsInBounds(true);
       Clone->setDebugLoc(GEP->getDebugLoc());
-      Clone->insertBefore(CI);
-      CI->setArgOperand(ArgIdx, Clone);
+      Clone->insertBefore(Access);
+      Access->setOperand(OpIdx, Clone);
     }
     Changed = true;
   };
 
-  for (CallInst *CI : Barriers) {
-    MDNode *Tag = CI->getMetadata(LLVMContext::MD_tbaa);
+  for (Instruction *Access : Barriers) {
+    MDNode *Tag = Access->getMetadata(LLVMContext::MD_tbaa);
     if (!Tag || Tag->getNumOperands() < 3)
       continue;
     auto *BaseTypeMD = dyn_cast_or_null<MDNode>(Tag->getOperand(0));
@@ -403,11 +406,19 @@ static bool markInObjectBarrierGEPs(Function &F) {
     StringRef TypeName = BaseNameMD->getString();
     uint64_t FieldOff = OffMD->getZExtValue();
 
-    unsigned ID = CI->getIntrinsicID();
-    unsigned SlotArgIdx = (ID == Intrinsic::cj_gcwrite_ref)
-                              ? cangjie::GCWriteRef::FieldPtr
-                              : cangjie::GCReadRef::FieldPtr;
-    Value *Slot = CI->getArgOperand(SlotArgIdx);
+    unsigned SlotOpIdx = 0;
+    auto *CI = dyn_cast<CallInst>(Access);
+    if (CI) {
+      unsigned ID = CI->getIntrinsicID();
+      SlotOpIdx = (ID == Intrinsic::cj_gcwrite_ref)
+                      ? cangjie::GCWriteRef::FieldPtr
+                      : cangjie::GCReadRef::FieldPtr;
+    } else if (isa<LoadInst>(Access)) {
+      SlotOpIdx = LoadInst::getPointerOperandIndex();
+    } else {
+      SlotOpIdx = StoreInst::getPointerOperandIndex();
+    }
+    Value *Slot = Access->getOperand(SlotOpIdx);
     auto *GEP = dyn_cast<GetElementPtrInst>(Slot);
     if (!GEP || GEP->getPointerAddressSpace() != 1)
       continue;
@@ -434,7 +445,7 @@ static bool markInObjectBarrierGEPs(Function &F) {
           Off.uge(MaxZeroPageSafeOffset) ||
           Off.getZExtValue() != ObjectHeadSize + FieldOff)
         continue;
-      ensureInBoundsArg(GEP, CI, SlotArgIdx);
+      ensureInBoundsOperand(GEP, Access, SlotOpIdx);
     } else if (TypeName.startswith("ArrayLayout.")) {
       if (!GEP->isInBounds())
         continue;
@@ -452,9 +463,9 @@ static bool markInObjectBarrierGEPs(Function &F) {
           Off.getZExtValue() != ObjectHeadSize)
         continue;
       if (Outer->getParent() == GEP->getParent() && Outer->hasOneUse() &&
-          GEP->getParent() == CI->getParent()) {
+          GEP->getParent() == Access->getParent()) {
         Outer->setIsInBounds(true);
-      } else if (GEP->getParent() == CI->getParent() && GEP->hasOneUse()) {
+      } else if (GEP->getParent() == Access->getParent() && GEP->hasOneUse()) {
         auto *OuterClone = cast<GetElementPtrInst>(Outer->clone());
         OuterClone->setIsInBounds(true);
         OuterClone->setDebugLoc(Outer->getDebugLoc());
@@ -464,12 +475,12 @@ static bool markInObjectBarrierGEPs(Function &F) {
         auto *OuterClone = cast<GetElementPtrInst>(Outer->clone());
         OuterClone->setIsInBounds(true);
         OuterClone->setDebugLoc(Outer->getDebugLoc());
-        OuterClone->insertBefore(CI);
+        OuterClone->insertBefore(Access);
         auto *InnerClone = cast<GetElementPtrInst>(GEP->clone());
         InnerClone->setOperand(0, OuterClone);
         InnerClone->setDebugLoc(GEP->getDebugLoc());
-        InnerClone->insertBefore(CI);
-        CI->setArgOperand(SlotArgIdx, InnerClone);
+        InnerClone->insertBefore(Access);
+        Access->setOperand(SlotOpIdx, InnerClone);
       }
       Changed = true;
     } else if (TypeName.startswith("record.")) {
@@ -485,7 +496,8 @@ static bool markInObjectBarrierGEPs(Function &F) {
       if (FieldOff > RecordBytes || RecordBytes - FieldOff < ObjectHeadSize)
         continue;
       Value *Base = GEP->getPointerOperand();
-      if (Base != cangjie::getBaseObj(CI) || !Base->getType()->isPointerTy() ||
+      if ((CI && Base != cangjie::getBaseObj(CI)) ||
+          !Base->getType()->isPointerTy() ||
           Base->getType()->getPointerAddressSpace() != 1 ||
           isNonHeapOrNullBarrierRoot(Base))
         continue;
@@ -494,7 +506,7 @@ static bool markInObjectBarrierGEPs(Function &F) {
           Off.uge(MaxZeroPageSafeOffset) ||
           Off.getZExtValue() != ObjectHeadSize + FieldOff)
         continue;
-      ensureInBoundsArg(GEP, CI, SlotArgIdx);
+      ensureInBoundsOperand(GEP, Access, SlotOpIdx);
     }
   }
   return Changed;

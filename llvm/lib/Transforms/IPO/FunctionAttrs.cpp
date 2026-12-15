@@ -70,7 +70,6 @@ using namespace llvm;
 
 namespace llvm {
 extern cl::opt<bool> CJPipeline;
-extern cl::opt<bool> EnableCJGCInstrTransform;
 } // namespace llvm
 
 #define DEBUG_TYPE "function-attrs"
@@ -796,12 +795,11 @@ determinePointerAccessAttrs(Argument *A,
   else if (IsRead)
     return Attribute::ReadOnly;
   else if (IsWrite) {
-    // In the Cangjie pipeline, CJGCInstrReplace can lower gcwrite barriers into
-    // raw stores before function-attrs runs. Suppress writeonly inference for
-    // managed i8 addrspace(1)* parameters so later GC liveness does not treat
-    // them as dead-at-call purely based on this transient lowering.
-    if (CJPipeline && EnableCJGCInstrTransform &&
-        A->getType() == Type::getInt8PtrTy(A->getContext(), 1))
+    // In the Cangjie pipeline, managed AS1 reference stores lower to ZGC store
+    // barriers that read the prior slot value before overwriting. Suppress
+    // writeonly inference for managed AS1 pointer parameters so later passes
+    // and GC liveness do not treat them as write-only.
+    if (CJPipeline && isGCPointerType(A->getType()))
       return Attribute::None;
     return Attribute::WriteOnly;
   } else {

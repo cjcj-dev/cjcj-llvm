@@ -21,7 +21,31 @@
 #include <unordered_map>
 
 namespace llvm {
+class Argument;
 class CallBase;
+class LoadInst;
+class StoreInst;
+
+/// Return true if Ptr is statically proven to point exclusively into plain
+/// non-heap, non-global storage (e.g. AllocaInst or AS0 local/value pointers).
+bool isCJPlainStorage(const Value *Ptr);
+
+/// Return true if Arg is the `this` receiver of a `record_mut` function whose
+/// companion `$BP` owner pointer is passed in `Arg->getArgNo() + 1`.
+bool isCJMutThisArg(const Argument *Arg);
+
+/// Return true if LI is a simple managed-heap reference load (AS1 value loaded
+/// from AS1 pointer) that requires ZGC read-barrier lowering rather than a
+/// raw unbarriered/colored load.
+bool isManagedAS1RefLoad(const LoadInst &LI);
+
+/// Return true if SI is a simple managed-heap reference store (AS1 value stored
+/// to AS1 pointer) that requires ZGC write-barrier lowering rather than a raw
+/// plain/stack store.
+bool isManagedAS1RefStore(const StoreInst &SI);
+
+/// Return true if I is a managed AS1 reference load or store.
+bool isManagedAS1RefAccess(const Instruction &I);
 
 /// Return the pointee encoded in a typed pointer, if any.
 inline Type *getCJTypedPointeeType(PointerType *PT) {

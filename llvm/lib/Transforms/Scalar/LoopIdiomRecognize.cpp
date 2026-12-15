@@ -93,7 +93,7 @@
 #include "llvm/Support/InstructionCost.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
-#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/Transforms/Utils/BuildLibCalls.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -397,12 +397,11 @@ bool CJTraversal::match(Loop *L, bool AllowReduction) {
   for (Instruction &I : *BB) {
     if (auto *S = dyn_cast<StoreInst>(&I)) {
       if (Store || !S->isSimple() || S->getCJStoreStrength() ||
-          S->getMetadata(CJGCInstrReplace::GC_WRITE_REF_IID))
+          isManagedAS1RefStore(*S))
         return false;
       Store = S;
     } else if (auto *Load = dyn_cast<LoadInst>(&I)) {
-      if (!Load->isSimple() ||
-          Load->getMetadata(CJGCInstrReplace::GC_READ_REF_IID))
+      if (!Load->isSimple() || isManagedAS1RefLoad(*Load))
         return false;
       Loads.push_back(Load);
     } else if (!isa<BinaryOperator, CastInst, GetElementPtrInst, ICmpInst,
@@ -813,8 +812,7 @@ static bool foldCJRepeatedStores(Loop *L, AAResults &AA, ScalarEvolution &SE) {
       } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
         Value *Row = getUnderlyingObject(Store->getPointerOperand());
         if (!Store->isSimple() || !isa<ConstantInt>(Store->getValueOperand()) ||
-            Store->getCJStoreStrength() ||
-            Store->getMetadata(CJGCInstrReplace::GC_WRITE_REF_IID) ||
+            Store->getCJStoreStrength() || isManagedAS1RefStore(*Store) ||
             !isa<LoadInst>(Row) || !L->contains(cast<LoadInst>(Row)))
           return false;
         Rows.insert(Row);
@@ -979,10 +977,9 @@ LoopIdiomRecognize::isLegalStore(StoreInst *SI) {
   Value *StorePtr = SI->getPointerOperand();
   Type *StoredScalarTy = StoredVal->getType()->getScalarType();
 
-  // CJGCInstrRestore needs a typed store to recover the heap write barrier.
+  // CJBarrierLowering needs a typed store to emit the heap write barrier.
   // A memory idiom would hide the reference slots, including null stores.
   if (SI->getCJStoreStrength() ||
-      SI->getMetadata(CJGCInstrReplace::GC_WRITE_REF_IID) ||
       (SI->getFunction()->hasCangjieGC() &&
        SI->getPointerAddressSpace() == 1 && StoredScalarTy->isPointerTy() &&
        StoredScalarTy->getPointerAddressSpace() == 1))
@@ -1072,11 +1069,10 @@ LoopIdiomRecognize::isLegalStore(StoreInst *SI) {
     if (!LI->isUnordered())
       return LegalStoreKind::None;
 
-    // CJGCInstrRestore needs the reference load even for copies into AS0.
-    if (LI->getMetadata(CJGCInstrReplace::GC_READ_REF_IID) ||
-        (LI->getFunction()->hasCangjieGC() &&
-         LI->getPointerAddressSpace() == 1 && StoredScalarTy->isPointerTy() &&
-         StoredScalarTy->getPointerAddressSpace() == 1))
+    // CJBarrierLowering needs the reference load even for copies into AS0.
+    if (LI->getFunction()->hasCangjieGC() &&
+        LI->getPointerAddressSpace() == 1 && StoredScalarTy->isPointerTy() &&
+        StoredScalarTy->getPointerAddressSpace() == 1)
       return LegalStoreKind::None;
 
     // See if the pointer expression is an AddRec like {base,+,1} on the current

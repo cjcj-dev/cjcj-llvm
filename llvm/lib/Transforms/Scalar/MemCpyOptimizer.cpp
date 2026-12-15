@@ -75,7 +75,7 @@ STATISTIC(NumMoveToCpy,   "Number of memmoves converted to memcpy");
 STATISTIC(NumCpyToSet,    "Number of memcpys converted to memset");
 STATISTIC(NumCallSlot,    "Number of call slot optimizations performed");
 
-// CJGCInstrRestore needs the reference value type and semantic store strength
+// CJBarrierLowering needs the reference value type and semantic store strength
 // to restore the heap write barrier. Byte stores cannot represent that duty,
 // even for null. ZGC likewise retains barrier_data on oop stores (see
 // zBarrierSetC2.cpp:342-375 and zBarrierSet.inline.hpp:349-359).

@@ -7,7 +7,7 @@
 ; CHECK-NEXT: %10 = getelementptr inbounds i8, i8 addrspace(1)* %3, i64 0
 ; CHECK-NEXT: %11 = bitcast %S* %1 to i8*
 ; CHECK-NEXT: %12 = bitcast i8 addrspace(1)* %10 to i8 addrspace(1)* addrspace(1)*
-; CHECK-NEXT: %13 = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %3, i8 addrspace(1)* addrspace(1)* %12), !tbaa !7
+; CHECK-NEXT: %13 = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* %12, align 8, !tbaa !7
 ; CHECK-NEXT: %14 = bitcast i8* %11 to i8 addrspace(1)**
 ; CHECK-NEXT: store i8 addrspace(1)* %13, i8 addrspace(1)** %14, align 8, !tbaa !8
 ; CHECK-NEXT: %15 = getelementptr inbounds i8, i8* %11, i32 8

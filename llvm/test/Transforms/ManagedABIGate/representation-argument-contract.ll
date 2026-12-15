@@ -16,8 +16,9 @@ entry:
   %unknown = load i8 addrspace(1)*, i8 addrspace(1)** @root_slot
   call void @managed_sink(
       i8 addrspace(1)* "cj.repr.arg"="plain_safe" %unknown)
-  %coloured = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* @heap_slot
+  %coloured = load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* @heap_slot, !cj.colored.value !0
   call void @managed_sink(
       i8 addrspace(1)* "cj.repr.arg"="plain_safe" %coloured)
   ret void
 }
+!0 = !{}

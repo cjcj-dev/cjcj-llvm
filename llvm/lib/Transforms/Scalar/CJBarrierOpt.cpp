@@ -306,6 +306,10 @@ public:
       Type *Ty = SI->getValueOperand()->stripPointerCasts()->getType();
       if (!isGCPointerType(Ty))
         continue;
+      // Simple managed AS1 ref stores lower directly through ZGC store
+      // barriers in CJBarrierLowering.
+      if (isManagedAS1RefStore(*SI))
+        continue;
 
       if (barriersCheckFail(SI->getPointerOperand(), SI)) {
         report_fatal_error("Need write barrier in function: " +
@@ -327,6 +331,11 @@ public:
       }
     }
 
+    for (auto *Access : NativeAccessSet) {
+      if (optNativeStackAccess(Access))
+        Changed = true;
+    }
+
     return Changed;
   }
 
@@ -336,6 +345,8 @@ private:
   const DataLayout &DL;
   // Record gcwrite and gcwrite.agg
   DenseSet<CallBase *> BarrierSet;
+  // Record managed AS1 load/store instructions eligible for stack elision
+  DenseSet<Instruction *> NativeAccessSet;
   // Record store insts
   DenseSet<StoreInst *> StoreSet;
   // Record memcpy and memmove insts
@@ -372,8 +383,46 @@ private:
   void replaceBarrier(CallBase *Barrier) {
     IRBuilder<> Builder(Barrier);
     Builder.SetInsertPoint(Barrier);
-    createStoreOrMems(Barrier, Builder);
+    Instruction *NewInst = createStoreOrMems(Barrier, Builder);
+    if (NewInst && (isa<LoadInst>(NewInst) || isa<StoreInst>(NewInst))) {
+      NewInst->setMetadata("cj.plain.slot",
+                           MDNode::get(Barrier->getContext(), {}));
+    }
     Barrier->eraseFromParent();
+  }
+
+  bool optNativeStackAccess(Instruction *Access) {
+    Value *FieldPtr = nullptr;
+    if (auto *LI = dyn_cast<LoadInst>(Access))
+      FieldPtr = LI->getPointerOperand();
+    else if (auto *SI = dyn_cast<StoreInst>(Access))
+      FieldPtr = SI->getPointerOperand();
+    else
+      return false;
+
+    auto PtrCheck = [this](Value *Ptr,
+                           const std::function<bool(Value *)> &Check) {
+      if (Check(Ptr))
+        return true;
+      auto *Arg = dyn_cast<Argument>(findMemoryBasePointer(Ptr));
+      if (Arg == nullptr || !F->hasLocalLinkage())
+        return false;
+      DenseSet<std::pair<CallBase *, unsigned>> CallSets;
+      return argumentCheck(F, Arg->getArgNo(), CallSets, Check);
+    };
+
+    bool IsFieldNotGV = PtrCheck(FieldPtr, [this](Value *Ptr) {
+      return !hasGlobalOrArgumentOrigin(Ptr);
+    });
+    bool IsFieldNonHeap = PtrCheck(FieldPtr, [this](Value *Ptr) {
+      return hasProvenNonHeapDestination(Ptr);
+    });
+    if (IsFieldNotGV && IsFieldNonHeap) {
+      Access->setMetadata("cj.plain.slot",
+                          MDNode::get(Access->getContext(), {}));
+      return true;
+    }
+    return false;
   }
 
   bool argumentCheck(Function *Callee, unsigned ArgNo,
@@ -645,6 +694,9 @@ private:
         }
         if (auto SI = dyn_cast<StoreInst>(&I)) {
           StoreSet.insert(SI);
+        }
+        if (isManagedAS1RefAccess(I)) {
+          NativeAccessSet.insert(&I);
         }
         CallBase *CB = dyn_cast<CallBase>(&I);
         if (CB == nullptr) {

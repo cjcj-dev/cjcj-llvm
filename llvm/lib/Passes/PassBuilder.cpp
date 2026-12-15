@@ -159,8 +159,6 @@
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
 #include "llvm/Transforms/Scalar/CJFrontendLoopOpt.h"
 #include "llvm/Transforms/Scalar/CJDevirtualOpt.h"
-#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
-#include "llvm/Transforms/Scalar/CJGCInstrRestore.h"
 #include "llvm/Transforms/Scalar/CJSimpleOpt.h"
 #include "llvm/Transforms/Scalar/CJObjectReuseOpt.h"
 #include "llvm/Transforms/Scalar/CJGenericIntrinsicOpt.h"
@@ -341,7 +339,6 @@ cl::opt<bool> PrintPipelinePasses(
              "(best-effort only)."));
 extern cl::opt<bool> CJPipeline;
 extern cl::opt<bool> EnableCJBarrierSplit;
-extern cl::opt<bool> EnableCJGCInstrTransform;
 extern cl::opt<bool> IVCallInstrEnable;
 } // namespace llvm
 
@@ -1191,18 +1188,12 @@ static void addCangjieFrontendPasses(ModulePassManager &MPM,
     MPM.addPass(CJTypeInfoContext());
 }
 
-static bool transformCangjieGCInstructions(OptimizationLevel Level) {
-  return Level.getSpeedupLevel() >= 2 && EnableCJGCInstrTransform;
-}
-
 void PassBuilder::addCangjiePreOptPasses(ModulePassManager &MPM,
                                         OptimizationLevel Level) {
   unsigned SpeedupLevel = Level.getSpeedupLevel();
   MPM.addPass(CJRuntimeLowering());
   if (EnableCJBarrierSplit)
     MPM.addPass(CJBarrierSplit());
-  if (transformCangjieGCInstructions(Level))
-    MPM.addPass(createModuleToFunctionPassAdaptor(CJGCInstrReplace()));
   if (SpeedupLevel >= 2) {
     MPM.addPass(createModuleToFunctionPassAdaptor(CJStringLiteralOptPass()));
     MPM.addPass(createModuleToFunctionPassAdaptor(CJSimpleOpt()));
@@ -1216,9 +1207,6 @@ void PassBuilder::addCangjiePostOptPasses(ModulePassManager &MPM,
   // Full and ThinLTO pre-link pipelines leave these tails for the backend.
   if (!PreLink)
     MPM.addPass(CJExceptionTailOutline());
-  // Pre-link bitcode must carry barriers across the LTO boundary.
-  if (transformCangjieGCInstructions(Level))
-    MPM.addPass(createModuleToFunctionPassAdaptor(CJGCInstrRestore()));
   if (PreLink)
     return;
 

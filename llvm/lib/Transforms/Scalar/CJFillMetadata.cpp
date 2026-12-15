@@ -14,6 +14,7 @@
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
 
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Dominators.h"
@@ -784,6 +785,9 @@ static void describeClassReceiver(Function &F, GlobalVariable *Owner) {
         if (auto *II = dyn_cast<IntrinsicInst>(&I))
           ReadsField |= II->getIntrinsicID() == Intrinsic::cj_gcread_ref &&
                         II->getArgOperand(0) == Receiver;
+        else if (auto *LI = dyn_cast<LoadInst>(&I))
+          ReadsField |= isManagedAS1RefLoad(*LI) &&
+                        getUnderlyingObject(LI->getPointerOperand()) == Receiver;
         if (auto *Store = dyn_cast<StoreInst>(&I))
           if (auto *GEP = dyn_cast<GEPOperator>(Store->getPointerOperand()))
             if (auto *ST = dyn_cast<StructType>(GEP->getSourceElementType()))

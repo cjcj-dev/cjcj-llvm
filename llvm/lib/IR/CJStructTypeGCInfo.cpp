@@ -14,13 +14,145 @@
 
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Triple.h"
 
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Operator.h"
 
 using namespace llvm;
+
+bool llvm::isCJPlainStorage(const Value *Ptr) {
+  if (!Ptr)
+    return false;
+  SmallVector<const Value *, 8> Worklist{Ptr};
+  SmallPtrSet<const Value *, 16> Seen;
+  bool SawPlainLeaf = false;
+  while (!Worklist.empty()) {
+    const Value *V = Worklist.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    auto *PTy = dyn_cast<PointerType>(V->getType());
+    if (!PTy)
+      return false;
+
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      if (Phi->getNumIncomingValues() == 0)
+        return false;
+      for (const Value *Incoming : Phi->incoming_values())
+        Worklist.push_back(Incoming);
+      continue;
+    }
+    if (auto *Sel = dyn_cast<SelectInst>(V)) {
+      Worklist.push_back(Sel->getTrueValue());
+      Worklist.push_back(Sel->getFalseValue());
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+      Worklist.push_back(GEP->getPointerOperand());
+      continue;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::ptrmask:
+      case Intrinsic::launder_invariant_group:
+      case Intrinsic::strip_invariant_group:
+        Worklist.push_back(II->getArgOperand(0));
+        continue;
+      default:
+        break;
+      }
+    }
+    if (auto *Op = dyn_cast<Operator>(V)) {
+      switch (Op->getOpcode()) {
+      case Instruction::Select:
+        Worklist.push_back(Op->getOperand(1));
+        Worklist.push_back(Op->getOperand(2));
+        continue;
+      case Instruction::IntToPtr:
+        return false;
+      case Instruction::AddrSpaceCast: {
+        const Value *Src = Op->getOperand(0);
+        auto *SrcTy = dyn_cast<PointerType>(Src->getType());
+        if (!SrcTy || SrcTy->getAddressSpace() == 1)
+          return false;
+        Worklist.push_back(Src);
+        continue;
+      }
+      case Instruction::BitCast:
+      case Instruction::Freeze:
+        Worklist.push_back(Op->getOperand(0));
+        continue;
+      default:
+        break;
+      }
+    }
+    if (isa<AllocaInst>(V)) {
+      SawPlainLeaf = true;
+      continue;
+    }
+    if (isa<GlobalValue>(V) || isa<ConstantPointerNull>(V) ||
+        isa<UndefValue>(V))
+      return false;
+    if (PTy->getAddressSpace() == 0) {
+      SawPlainLeaf = true;
+      continue;
+    }
+    return false;
+  }
+  return SawPlainLeaf;
+}
+
+bool llvm::isCJMutThisArg(const Argument *Arg) {
+  if (!Arg)
+    return false;
+  const Function *F = Arg->getParent();
+  unsigned ThisIndex = F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
+  auto IsAS1Ptr = [](Type *Ty) {
+    auto *PT = dyn_cast<PointerType>(Ty);
+    return PT && PT->getAddressSpace() == 1;
+  };
+  return F->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex &&
+         ThisIndex + 1 < F->arg_size() && IsAS1Ptr(Arg->getType()) &&
+         IsAS1Ptr(F->getArg(ThisIndex + 1)->getType());
+}
+
+bool llvm::isManagedAS1RefLoad(const LoadInst &LI) {
+  if (!LI.isSimple())
+    return false;
+  auto *ValTy = dyn_cast<PointerType>(LI.getType());
+  if (!ValTy || ValTy->getAddressSpace() != 1)
+    return false;
+  if (LI.getPointerAddressSpace() != 1)
+    return false;
+  if (LI.getMetadata("cj.colored.value") || LI.getMetadata("cj.plain.slot"))
+    return false;
+  return !isCJPlainStorage(LI.getPointerOperand());
+}
+
+bool llvm::isManagedAS1RefStore(const StoreInst &SI) {
+  if (!SI.isSimple())
+    return false;
+  auto *ValTy = dyn_cast<PointerType>(SI.getValueOperand()->getType());
+  if (!ValTy || ValTy->getAddressSpace() != 1)
+    return false;
+  if (SI.getPointerAddressSpace() != 1)
+    return false;
+  if (SI.getMetadata("cj.plain.slot"))
+    return false;
+  return !isCJPlainStorage(SI.getPointerOperand());
+}
+
+bool llvm::isManagedAS1RefAccess(const Instruction &I) {
+  if (const auto *LI = dyn_cast<LoadInst>(&I))
+    return isManagedAS1RefLoad(*LI);
+  if (const auto *SI = dyn_cast<StoreInst>(&I))
+    return isManagedAS1RefStore(*SI);
+  return false;
+}
 
 StructType *llvm::getCJLayoutStructType(const MDNode *MD) {
   if (!MD || MD->getNumOperands() != 1)

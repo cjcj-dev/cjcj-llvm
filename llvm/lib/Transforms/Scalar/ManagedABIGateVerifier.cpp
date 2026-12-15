@@ -22,6 +22,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
@@ -514,8 +515,10 @@ class StateClassifier {
     }
 
     if (const auto *LI = dyn_cast<LoadInst>(V)) {
-      if (LI->getPointerAddressSpace() == 1)
+      if (LI->getMetadata("cj.colored.value"))
         return {RepresentationState::Coloured, V};
+      if (isManagedAS1RefLoad(*LI))
+        return {RepresentationState::PlainSafe, V};
       return {RepresentationState::Unknown, V};
     }
 

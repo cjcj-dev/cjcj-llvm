@@ -313,14 +313,36 @@ public:
   // that storage, so the domain proof carries over unchanged. Only the
   // BaseObj (gcread.ref/gcwrite.ref) forms consume it (CJBarrierLowering
   // isHeapFieldSlot); static-ref forms have no owner and are left untagged.
-  void propagateHeapSlot(CallInst *Ref) {
+  void propagateHeapSlot(Instruction *Ref) {
     if (MDNode *MD = Barrier->getMetadata("cj.heap.slot"))
       Ref->setMetadata("cj.heap.slot", MD);
   }
 
-  void propagateUntrustedRef(CallInst *Ref) {
+  void propagateUntrustedRef(Instruction *Ref) {
     if (MDNode *MD = Barrier->getMetadata(LLVMContext::MD_untrusted_ref))
       Ref->setMetadata(LLVMContext::MD_untrusted_ref, MD);
+  }
+
+  // Only record_mut ($BP companion owner) and explicit global-struct sentinel
+  // bases require keeping the baseObj-carrying barrier intrinsic. Ordinary
+  // managed heap accesses lower directly from native AS1 load/store.
+  bool keepsIntrinsicBaseObj(Value *Base, Value *Slot) const {
+    if (!Base)
+      return false;
+    Value *StrippedBase = Base->stripPointerCasts();
+    if (auto *Arg = dyn_cast<Argument>(StrippedBase)) {
+      const Function *F = Arg->getParent();
+      unsigned ThisIndex = F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
+      if (F->hasFnAttribute("record_mut") && Arg->getArgNo() == ThisIndex + 1)
+        return true;
+    }
+    if (auto *SlotArg = dyn_cast<Argument>(Slot->stripPointerCasts()))
+      if (isCJMutThisArg(SlotArg))
+        return true;
+    if (auto *CE = dyn_cast<ConstantExpr>(StrippedBase))
+      if (CE->getOpcode() == Instruction::IntToPtr)
+        return true;
+    return isa<IntToPtrInst>(StrippedBase);
   }
 
   // InsertCJTBAA describes a struct read using its destination's layout.
@@ -350,12 +372,17 @@ public:
   void createReadRefByOffset(uint64_t RefPos) {
     auto [DstPtr, SrcPtr] = maybeCreateGEPByOffset(RefPos);
     Type *Int8AS1Ty = IRB.getInt8PtrTy(1);
-    CallInst *ReadRef = nullptr;
+    Instruction *ReadRef = nullptr;
     Value *SrcCast = nullptr;
     if (BaseObj) {
       SrcCast = IRB.CreateBitCast(SrcPtr, Int8AS1Ty->getPointerTo(1));
-      Function *Callee = Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_ref);
-      ReadRef = IRB.CreateCall(Callee, {BaseObj, SrcCast});
+      if (keepsIntrinsicBaseObj(BaseObj, SrcPtr)) {
+        Function *Callee =
+            Intrinsic::getDeclaration(M, Intrinsic::cj_gcread_ref);
+        ReadRef = IRB.CreateCall(Callee, {BaseObj, SrcCast});
+      } else {
+        ReadRef = IRB.CreateLoad(Int8AS1Ty, SrcCast);
+      }
       propagateHeapSlot(ReadRef);
     } else {
       SrcCast = IRB.CreateBitCast(SrcPtr, Int8AS1Ty->getPointerTo(0));
@@ -391,19 +418,25 @@ public:
     if (!SrcPtr->getType()->isOpaquePointerTy())
       prepareCJTBAA(DL, LI, SrcCast, Int8AS1Ty);
 
-    // Create gcwrite.ref
+    // Create native AS1 store (or residual gcwrite.ref / gcwrite.static.ref)
     Value *DstCast = nullptr;
-    CallInst *WriteRef = nullptr;
+    Instruction *WriteRef = nullptr;
     if (BaseObj) {
       DstCast = IRB.CreateBitCast(DstPtr, Int8AS1Ty->getPointerTo(1));
-      Function *Callee =
-          Intrinsic::getDeclaration(M, Intrinsic::cj_gcwrite_ref);
       // Value-record slots are statically strong, even when BaseObj is an
       // interior record address. ZGC zBarrierSet.inline.hpp:232-242 selects
       // known strength before the store; only unknown oop accesses inspect
       // the holder's Reference type.
-      WriteRef = IRB.CreateCall(
-          Callee, {LI, BaseObj, DstCast, IRB.getInt32(GCWriteRef::Strong)});
+      if (keepsIntrinsicBaseObj(BaseObj, DstPtr)) {
+        Function *Callee =
+            Intrinsic::getDeclaration(M, Intrinsic::cj_gcwrite_ref);
+        WriteRef = IRB.CreateCall(
+            Callee, {LI, BaseObj, DstCast, IRB.getInt32(GCWriteRef::Strong)});
+      } else {
+        StoreInst *WriteStore = IRB.CreateStore(LI, DstCast);
+        WriteStore->setCJStoreStrength(GCWriteRef::Strong);
+        WriteRef = WriteStore;
+      }
       propagateHeapSlot(WriteRef);
     } else {
       DstCast = IRB.CreateBitCast(DstPtr, Int8AS1Ty->getPointerTo());

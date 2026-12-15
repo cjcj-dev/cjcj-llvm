@@ -20,8 +20,8 @@ declare void @llvm.cj.gcread.struct(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64
 declare void @llvm.cj.gcread.static.struct(i8*, i8*, i64)
 
 ; CHECK-LABEL: define void @read_heap_untrusted(
-; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.ref({{.*}}), {{.*}}!untrusted_ref [[UR:![0-9]+]]
-; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.ref({{.*}}), {{.*}}!untrusted_ref [[UR]]
+; CHECK: load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* {{.*}}, !untrusted_ref [[UR:![0-9]+]]
+; CHECK: load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* {{.*}}, !untrusted_ref [[UR]]
 ; CHECK-NOT: @llvm.cj.gcread.struct
 ; CHECK: ret void
 define void @read_heap_untrusted(i8 addrspace(1)* %this) gc "cangjie" {
@@ -52,7 +52,7 @@ entry:
 ; Negative control: struct names containing "Option" or "enum" without
 ; !untrusted_ref on the struct barrier must NOT receive !untrusted_ref.
 ; CHECK-LABEL: define void @read_option_name_untagged(
-; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.ref(
+; CHECK: load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*
 ; CHECK-NOT: !untrusted_ref
 ; CHECK: ret void
 define void @read_option_name_untagged(i8 addrspace(1)* %this) gc "cangjie" {
@@ -67,7 +67,7 @@ entry:
 }
 
 ; CHECK-LABEL: define void @read_enum_name_untagged(
-; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.ref(
+; CHECK: load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*
 ; CHECK-NOT: !untrusted_ref
 ; CHECK: ret void
 define void @read_enum_name_untagged(i8 addrspace(1)* %this) gc "cangjie" {

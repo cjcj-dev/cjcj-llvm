@@ -12,8 +12,8 @@ declare void @llvm.cj.gcread.struct(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64
 declare void @llvm.cj.gcwrite.struct(i8 addrspace(1)*, i8 addrspace(1)*, i8*, i64)
 
 ; CHECK-LABEL: define void @read_tagged(
-; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.ref({{.*}}), {{.*}}!cj.heap.slot [[HS:![0-9]+]]
-; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.ref({{.*}}), {{.*}}!cj.heap.slot [[HS]]
+; CHECK: load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* {{.*}}, !cj.heap.slot [[HS:![0-9]+]]
+; CHECK: load i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)* {{.*}}, !cj.heap.slot [[HS]]
 ; CHECK-NOT: @llvm.cj.gcread.struct
 ; CHECK: ret void
 define void @read_tagged(i8 addrspace(1)* %this, %record* %value) gc "cangjie" {
@@ -27,8 +27,8 @@ entry:
 }
 
 ; CHECK-LABEL: define void @write_tagged(
-; CHECK: @llvm.cj.gcwrite.ref({{.*}}), {{.*}}!cj.heap.slot [[HS]]
-; CHECK: @llvm.cj.gcwrite.ref({{.*}}), {{.*}}!cj.heap.slot [[HS]]
+; CHECK: store cj_strength(1) i8 addrspace(1)* {{.*}}, !cj.heap.slot [[HS]]
+; CHECK: store cj_strength(1) i8 addrspace(1)* {{.*}}, !cj.heap.slot [[HS]]
 ; CHECK-NOT: @llvm.cj.gcwrite.struct
 ; CHECK: ret void
 define void @write_tagged(i8 addrspace(1)* %this, %record* %value) gc "cangjie" {
