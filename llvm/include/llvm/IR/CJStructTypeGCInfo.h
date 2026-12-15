@@ -72,6 +72,20 @@ StructType *getCJCallParamLayout(const CallBase *CB, unsigned ArgNo);
 /// Set or update argument ArgNo's layout in call-site !cj.param.layouts.
 void setCJCallParamLayout(CallBase &CB, unsigned ArgNo, StructType *ST);
 
+/// Remap function-level !cj.param.layouts from OldF onto NewF using
+/// OldToNewArgNo (negative entries drop the corresponding parameter layout).
+void remapCJParamLayouts(Function &NewF, const Function &OldF,
+                         ArrayRef<int> OldToNewArgNo);
+
+/// Remap call-site !cj.param.layouts from OldCB onto NewCB using OldToNewArgNo
+/// (negative entries drop the corresponding argument layout; when
+/// PreserveTrailingVarArgs is true, arguments at index >= OldToNewArgNo.size()
+/// are shifted to NewFixedArgCount + (OldIdx - OldToNewArgNo.size())).
+void remapCJCallParamLayouts(CallBase &NewCB, const CallBase &OldCB,
+                             ArrayRef<int> OldToNewArgNo,
+                             bool PreserveTrailingVarArgs = false,
+                             unsigned NewFixedArgCount = 0);
+
 /// Return the structural ExtensionDef layout without relying on getTypeByName.
 StructType *getCJExtensionDefLayout(LLVMContext &C);
 

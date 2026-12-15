@@ -786,6 +786,10 @@ public:
     return !MFI.isFixedObjectIndex(FI) && MFI.getObjectAllocation(FI) != nullptr;
   }
 
+  static bool hasTrackedOutSlot(const SetVector<SPType *> &OutTmp) {
+    return any_of(OutTmp, [](SPType *SP) { return isa<SlotSPType>(SP); });
+  }
+
   void transferSPData(MachineBasicBlock &MBB, SetVector<SPType *> &Tmp,
                       SetVector<SPType *> &OutTmp) {
     updateLiveInRegs(MBB, Tmp);
@@ -798,11 +802,16 @@ public:
       // STATEPOINT metadata (GC and deopt locations) describes the suspended
       // caller. Only the call operands and implicit uses reach the callee.
       // A provably local-frame alloca points into the current frame (already
-      // watermarked), never into an ancestor frame above FA, so only incoming
-      // potential-ancestor OutArgPtrs or non-local FIs drop Precise.
+      // watermarked), never into an ancestor frame above FA, UNLESS an incoming
+      // OutArgPtr has been stored into a stack slot (OutTmp contains a slot),
+      // in which case passing a local-alloca address lets the callee reload the
+      // stored ancestor pointer.
+      const bool HasOutSlot = hasTrackedOutSlot(OutTmp);
       auto IsPotentialAncestorOperand = [&](const MachineOperand &MO) {
         if (MO.isFI())
-          return !isLocalAllocaFI(MO.getIndex());
+          return HasOutSlot || !isLocalAllocaFI(MO.getIndex());
+        if (HasOutSlot && isTrackedReg(MO, Tmp))
+          return true;
         return isTrackedReg(MO, OutTmp);
       };
       if (Statepoints.contains(&MI)) {
@@ -1078,15 +1087,18 @@ private:
         ProducedOut.insert(L.Reg);
     }
     // A dereference through a tracked register can itself load a pointer.
+    // When an incoming OutArgPtr has been stored into any stack slot, an
+    // indirect load through a local-alloca pointer can reload that OutArgPtr.
     // Folded arithmetic/selects also read their register input and can define
     // flags implicitly.
     if (ReadsReg && (Folded || Pair || !loadsNarrowIntegerFields(MI))) {
+      const bool IndirectOutLoad = Loads.empty() && hasTrackedOutSlot(OutTmp);
       const TargetRegisterClass *PointerRC = TRI->getPointerRegClass(MF);
       for (const MachineOperand &Def : MI.defs())
         if (!Def.isDead() && !TRI->isConstantPhysReg(Def.getReg()) &&
             PointerRC->contains(Def.getReg())) {
           Produced.insert(Def.getReg());
-          if (ReadsOutReg)
+          if (ReadsOutReg || IndirectOutLoad)
             ProducedOut.insert(Def.getReg());
         }
     }

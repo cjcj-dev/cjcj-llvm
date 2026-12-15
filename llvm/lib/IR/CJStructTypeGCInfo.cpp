@@ -241,6 +241,61 @@ void llvm::setCJCallParamLayout(CallBase &CB, unsigned ArgNo, StructType *ST) {
   CB.setMetadata("cj.param.layouts", NewMD);
 }
 
+static MDNode *remapParamLayoutMD(LLVMContext &C, const MDNode *OldMD,
+                                  ArrayRef<int> OldToNewArgNo,
+                                  bool PreserveTrailingVarArgs,
+                                  unsigned NewFixedArgCount) {
+  if (!OldMD || (OldMD->getNumOperands() % 2) != 0)
+    return nullptr;
+  SmallVector<Metadata *, 8> Ops;
+  for (unsigned I = 0, E = OldMD->getNumOperands(); I < E; I += 2) {
+    auto *IdxCM =
+        dyn_cast_or_null<ConstantAsMetadata>(OldMD->getOperand(I).get());
+    auto *IdxCI = IdxCM ? dyn_cast<ConstantInt>(IdxCM->getValue()) : nullptr;
+    if (!IdxCI)
+      continue;
+    uint64_t OldIdx = IdxCI->getZExtValue();
+    unsigned NewIdx = 0;
+    if (OldIdx < OldToNewArgNo.size()) {
+      if (OldToNewArgNo[OldIdx] < 0)
+        continue;
+      NewIdx = static_cast<unsigned>(OldToNewArgNo[OldIdx]);
+    } else if (PreserveTrailingVarArgs) {
+      NewIdx = NewFixedArgCount +
+               static_cast<unsigned>(OldIdx - OldToNewArgNo.size());
+    } else {
+      continue;
+    }
+    Ops.push_back(ConstantAsMetadata::get(
+        ConstantInt::get(Type::getInt32Ty(C), NewIdx)));
+    Ops.push_back(OldMD->getOperand(I + 1).get());
+  }
+  return Ops.empty() ? nullptr : MDNode::get(C, Ops);
+}
+
+void llvm::remapCJParamLayouts(Function &NewF, const Function &OldF,
+                               ArrayRef<int> OldToNewArgNo) {
+  const MDNode *OldMD = OldF.getMetadata("cj.param.layouts");
+  if (!OldMD && !NewF.getMetadata("cj.param.layouts"))
+    return;
+  MDNode *NewMD =
+      remapParamLayoutMD(NewF.getContext(), OldMD, OldToNewArgNo, false, 0);
+  NewF.setMetadata("cj.param.layouts", NewMD);
+}
+
+void llvm::remapCJCallParamLayouts(CallBase &NewCB, const CallBase &OldCB,
+                                   ArrayRef<int> OldToNewArgNo,
+                                   bool PreserveTrailingVarArgs,
+                                   unsigned NewFixedArgCount) {
+  const MDNode *OldMD = OldCB.getMetadata("cj.param.layouts");
+  if (!OldMD)
+    return;
+  MDNode *NewMD =
+      remapParamLayoutMD(NewCB.getContext(), OldMD, OldToNewArgNo,
+                         PreserveTrailingVarArgs, NewFixedArgCount);
+  NewCB.setMetadata("cj.param.layouts", NewMD);
+}
+
 StructType *llvm::getCJExtensionDefLayout(LLVMContext &C) {
   Type *Int8PtrTy = Type::getInt8PtrTy(C);
   // Matches runtime ExtensionData (ExtensionData.h, ATTR_PACKED(4)) and

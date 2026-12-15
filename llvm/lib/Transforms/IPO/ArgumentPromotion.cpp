@@ -47,6 +47,7 @@
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
@@ -166,12 +167,14 @@ doPromotion(Function *F, FunctionAnalysisManager &FAM,
   SmallVector<AttributeSet, 8> ArgAttrVec;
   AttributeList PAL = F->getAttributes();
 
+  SmallVector<int, 8> OldToNewArgNo(F->arg_size(), -1);
   // First, determine the new argument list
   unsigned ArgNo = 0;
   for (Function::arg_iterator I = F->arg_begin(), E = F->arg_end(); I != E;
        ++I, ++ArgNo) {
     if (!ArgsToPromote.count(&*I)) {
       // Unchanged argument
+      OldToNewArgNo[ArgNo] = static_cast<int>(Params.size());
       Params.push_back(I->getType());
       ArgAttrVec.push_back(PAL.getParamAttrs(ArgNo));
     } else if (I->use_empty()) {
@@ -197,6 +200,7 @@ doPromotion(Function *F, FunctionAnalysisManager &FAM,
                                   F->getName());
   NF->copyAttributesFrom(F);
   NF->copyMetadata(F, 0);
+  remapCJParamLayouts(*NF, *F, OldToNewArgNo);
 
   // The new function will have the !dbg metadata copied from the original
   // function. The original function may not be deleted, and dbg metadata need
@@ -287,6 +291,8 @@ doPromotion(Function *F, FunctionAnalysisManager &FAM,
                                             CallPAL.getFnAttrs(),
                                             CallPAL.getRetAttrs(), ArgAttrVec));
     NewCS->copyMetadata(CB, {LLVMContext::MD_prof, LLVMContext::MD_dbg});
+    remapCJCallParamLayouts(*NewCS, CB, OldToNewArgNo, FTy->isVarArg(),
+                            Params.size());
     Args.clear();
     ArgAttrVec.clear();
 

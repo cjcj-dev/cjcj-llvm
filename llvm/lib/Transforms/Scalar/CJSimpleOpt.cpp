@@ -382,6 +382,13 @@ struct FPToSIState {
     if (!(AndMask->equalsInt(DOUBLE_INF_OR_NAN) ||
           AndMask->equalsInt(FLOAT_INF_OR_NAN)))
       return nullptr;
+    if (!BCI->hasOneUse() || !AndInst->hasOneUse() || !Cmp->hasOneUse())
+      return nullptr;
+    // Splitting BB at BCI moves every instruction in [BCI, BR) into the cold
+    // exception block; reject if any unrelated instruction sits between them.
+    for (const Instruction &I : make_range(BCI->getIterator(), BR->getIterator()))
+      if (&I != BCI && &I != AndInst && &I != Cmp && !I.isDebugOrPseudoInst())
+        return nullptr;
     if (Cmp->getPredicate() == ICmpInst::ICMP_NE)
       return BR->getSuccessor(0);
     if (Cmp->getPredicate() == ICmpInst::ICMP_EQ)

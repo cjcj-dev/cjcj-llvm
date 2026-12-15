@@ -167,6 +167,9 @@ bool DeadArgumentEliminationPass::deleteDeadVarargs(Function &F) {
   std::vector<Type *> Params(FTy->param_begin(), FTy->param_end());
   FunctionType *NFTy = FunctionType::get(FTy->getReturnType(), Params, false);
   unsigned NumArgs = Params.size();
+  SmallVector<int, 8> OldToNewArgNo(NumArgs);
+  for (unsigned ArgNo = 0; ArgNo < NumArgs; ++ArgNo)
+    OldToNewArgNo[ArgNo] = static_cast<int>(ArgNo);
 
   // Create the new function body and insert it into the module...
   Function *NF = Function::Create(NFTy, F.getLinkage(), F.getAddressSpace());
@@ -212,6 +215,7 @@ bool DeadArgumentEliminationPass::deleteDeadVarargs(Function &F) {
     NewCB->setCallingConv(CB->getCallingConv());
     NewCB->setAttributes(PAL);
     NewCB->copyMetadata(*CB, {LLVMContext::MD_prof, LLVMContext::MD_dbg});
+    remapCJCallParamLayouts(*NewCB, *CB, OldToNewArgNo);
 
     Args.clear();
 
@@ -246,6 +250,7 @@ bool DeadArgumentEliminationPass::deleteDeadVarargs(Function &F) {
   F.getAllMetadata(MDs);
   for (auto MD : MDs)
     NF->addMetadata(MD.first, *MD.second);
+  remapCJParamLayouts(*NF, F, OldToNewArgNo);
 
   // Fix up any BlockAddresses that refer to the function.
   F.replaceAllUsesWith(ConstantExpr::getBitCast(NF, F.getType()));
@@ -912,6 +917,12 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
     return false;
 
   // Create the new function body and insert it into the module...
+  SmallVector<int, 8> OldToNewArgNo(FTy->getNumParams(), -1);
+  unsigned NewFixedArgCount = 0;
+  for (unsigned Pi = 0, E = FTy->getNumParams(); Pi != E; ++Pi)
+    if (ArgAlive[Pi])
+      OldToNewArgNo[Pi] = static_cast<int>(NewFixedArgCount++);
+
   Function *NF = Function::Create(NFTy, F->getLinkage(), F->getAddressSpace());
   NF->copyAttributesFrom(F);
   NF->setComdat(F->getComdat());
@@ -994,6 +1005,8 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
     NewCB->setCallingConv(CB.getCallingConv());
     NewCB->setAttributes(NewCallPAL);
     NewCB->copyMetadata(CB, {LLVMContext::MD_prof, LLVMContext::MD_dbg});
+    remapCJCallParamLayouts(*NewCB, CB, OldToNewArgNo, FTy->isVarArg(),
+                            NewFixedArgCount);
     Args.clear();
     ArgAttrVec.clear();
 
@@ -1121,6 +1134,7 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
   F->getAllMetadata(MDs);
   for (auto MD : MDs)
     NF->addMetadata(MD.first, *MD.second);
+  remapCJParamLayouts(*NF, *F, OldToNewArgNo);
 
   // If either the return value(s) or argument(s) are removed, then probably the
   // function does not follow standard calling conventions anymore. Hence, add
