@@ -15,18 +15,26 @@
 #include "llvm/Transforms/Scalar/CJSimpleRangeAnalysis.h"
 
 #include "llvm/Analysis/DomTreeUpdater.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <cstdint>
 
 using namespace llvm;
 static cl::opt<bool> EnableCJSimpleRA("enable-cj-simple-ra", cl::Hidden,
                                       cl::init(true));
+static cl::opt<bool> EnableCJLoopBCVersion("enable-cj-loop-bc-version",
+                                           cl::Hidden, cl::init(true));
 
 constexpr unsigned BIT_WIDTH_64 = 64;
 
@@ -552,6 +560,432 @@ static bool removeDeadBlocks(Function &F, DominatorTree *DT) {
   return removeUnreachableBlocks(F, DT ? &DTU : nullptr);
 }
 
+namespace {
+struct UnitStepLoopInfo {
+  PHINode *LatchIV = nullptr;
+  Value *LatchInit = nullptr;
+  Value *LatchLimit = nullptr;
+  ICmpInst::Predicate ContinuePred = ICmpInst::BAD_ICMP_PREDICATE;
+  SmallVector<std::pair<PHINode *, Value *>, 4> UnitIVs; // (IV, Init)
+};
+
+struct GuardedBoundsCheck {
+  BranchInst *BI = nullptr;
+  BasicBlock *InLoopSucc = nullptr;
+  BasicBlock *ThrowSucc = nullptr;
+  Value *Init = nullptr;
+  Value *Len = nullptr;
+  Value *LatchInit = nullptr;
+  Value *LatchLimit = nullptr;
+  ICmpInst::Predicate ContinuePred = ICmpInst::BAD_ICMP_PREDICATE;
+};
+} // namespace
+
+static bool isLoopMarkedBCVersioned(const Loop *L) {
+  for (const Loop *Cur = L; Cur; Cur = Cur->getParentLoop()) {
+    if (findOptionMDForLoop(Cur, "llvm.loop.cj.bc.versioned"))
+      return true;
+  }
+  return false;
+}
+
+static bool matchUnitStepCountedLoop(Loop *L, UnitStepLoopInfo &Out) {
+  using namespace PatternMatch;
+  BasicBlock *Header = L->getHeader();
+  BasicBlock *Pre = L->getLoopPredecessor();
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Header || !Pre || !Latch || !L->isLoopExiting(Latch))
+    return false;
+  auto *LatchBr = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!LatchBr || !LatchBr->isConditional())
+    return false;
+  unsigned BackedgeIdx =
+      LatchBr->getSuccessor(0) == Header
+          ? 0
+          : (LatchBr->getSuccessor(1) == Header ? 1 : 2);
+  if (BackedgeIdx == 2)
+    return false;
+  auto *LatchCmp = dyn_cast<ICmpInst>(LatchBr->getCondition());
+  if (!LatchCmp || LatchCmp->getParent() != Latch)
+    return false;
+
+  // Collect all 32/64-bit unit-step (+1) induction variables in Header.
+  Out.UnitIVs.clear();
+  for (PHINode &PN : Header->phis()) {
+    if (PN.getNumIncomingValues() != 2 || PN.getBasicBlockIndex(Pre) < 0 ||
+        PN.getBasicBlockIndex(Latch) < 0)
+      continue;
+    if (!PN.getType()->isIntegerTy(32) && !PN.getType()->isIntegerTy(64))
+      continue;
+    Value *Next = PN.getIncomingValueForBlock(Latch);
+    if (match(Next, m_c_Add(m_Specific(&PN), m_One())))
+      Out.UnitIVs.push_back({&PN, PN.getIncomingValueForBlock(Pre)});
+  }
+  if (Out.UnitIVs.empty())
+    return false;
+
+  auto TryMatchLatch = [&](Value *LHS, Value *RHS,
+                           ICmpInst::Predicate Pred) -> bool {
+    if (!L->isLoopInvariant(RHS))
+      return false;
+    ICmpInst::Predicate ContPred =
+        BackedgeIdx == 1 ? ICmpInst::getInversePredicate(Pred) : Pred;
+    if (ContPred != ICmpInst::ICMP_NE && ContPred != ICmpInst::ICMP_SLT &&
+        ContPred != ICmpInst::ICMP_ULT)
+      return false;
+    for (const auto &Entry : Out.UnitIVs) {
+      PHINode *IV = Entry.first;
+      Value *Init = Entry.second;
+      if (IV->getIncomingValueForBlock(Latch) == LHS &&
+          IV->getType() == RHS->getType()) {
+        Out.LatchIV = IV;
+        Out.LatchInit = Init;
+        Out.LatchLimit = RHS;
+        Out.ContinuePred = ContPred;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (TryMatchLatch(LatchCmp->getOperand(0), LatchCmp->getOperand(1),
+                    LatchCmp->getPredicate()))
+    return true;
+  return TryMatchLatch(LatchCmp->getOperand(1), LatchCmp->getOperand(0),
+                       ICmpInst::getSwappedPredicate(LatchCmp->getPredicate()));
+}
+
+static Value *emitBoundsCheckGuard(IRBuilder<> &B, const GuardedBoundsCheck &C) {
+  using namespace PatternMatch;
+  Type *Ty = C.Len->getType();
+  Value *LatchInit = isa<ConstantInt>(C.LatchInit)
+                         ? C.LatchInit
+                         : B.CreateFreeze(C.LatchInit, "bc.linit");
+  Value *LatchLimit = isa<ConstantInt>(C.LatchLimit)
+                          ? C.LatchLimit
+                          : B.CreateFreeze(C.LatchLimit, "bc.llimit");
+  Value *Init =
+      isa<ConstantInt>(C.Init) ? C.Init : B.CreateFreeze(C.Init, "bc.init");
+  Value *Len =
+      isa<ConstantInt>(C.Len) ? C.Len : B.CreateFreeze(C.Len, "bc.len");
+
+  // Compute LastOffset = (TripCount - 1) mod 2^W.
+  // For ICMP_NE: if LatchLimit == LatchInit (full 2^W wrap), LastOffset =
+  // UINT_MAX, which unconditionally makes the guard false (slow path).
+  // For SLT/ULT: if !ContinuePred(LatchInit, LatchLimit), loop runs 1 iter
+  // (k = 0), so LastOffset = 0.
+  Value *One = ConstantInt::get(Ty, 1);
+  Value *Zero = ConstantInt::get(Ty, 0);
+  Value *RawTrips = B.CreateSub(LatchLimit, LatchInit, "bc.trips");
+  Value *RawLast = B.CreateSub(RawTrips, One, "bc.last");
+  Value *LastOffset = RawLast;
+  if (C.ContinuePred != ICmpInst::ICMP_NE) {
+    Value *InRange = B.CreateICmp(C.ContinuePred, LatchInit, LatchLimit);
+    LastOffset = B.CreateSelect(InRange, RawLast, Zero, "bc.lastoff");
+  }
+
+  // Prove Init + k <u Len for all 0 <= k <= LastOffset without wrap:
+  // !uadd.with.overflow(Init, LastOffset).ov && (Init + LastOffset) <u Len.
+  if (match(Init, m_Zero()))
+    return B.CreateICmpULT(LastOffset, Len, "bc.ok");
+
+  Function *UAddOv = Intrinsic::getDeclaration(
+      B.GetInsertBlock()->getModule(), Intrinsic::uadd_with_overflow, {Ty});
+  Value *Pair = B.CreateCall(UAddOv, {Init, LastOffset}, "bc.end.ov");
+  Value *End = B.CreateExtractValue(Pair, 0, "bc.end");
+  Value *Ov = B.CreateExtractValue(Pair, 1, "bc.ov");
+  Value *NoOv = B.CreateNot(Ov, "bc.noov");
+  Value *InBounds = B.CreateICmpULT(End, Len, "bc.inbounds");
+  return B.CreateAnd(NoOv, InBounds, "bc.ok");
+}
+
+// Sound loop bounds-check versioning: for small unit-step counted loops (up to
+// 2 levels) with cold unreachable-terminated bounds-check exits, emit an
+// overflow-safe runtime guard in the preheader and clone a fast-path loop with
+// all guarded bounds checks folded away while preserving the untouched original
+// loop as the slow-path fallback (exact exception & side-effect semantics).
+static bool versionLoopsForBoundsChecks(Function &F, LoopInfo &LI,
+                                        DominatorTree &DT) {
+  if (!EnableCJLoopBCVersion || !F.hasCangjieGC() || F.hasOptSize() ||
+      F.hasMinSize())
+    return false;
+
+  // Collect candidate loop headers in outer-to-inner BFS order so small 2-level
+  // loops (such as fasta generateDna's line loop + symbol search loop) are
+  // versioned as a single unit with one preheader guard.
+  SmallVector<BasicBlock *, 16> CandidateHeaders;
+  SmallVector<Loop *, 16> Worklist(LI.begin(), LI.end());
+  for (unsigned Idx = 0; Idx < Worklist.size(); ++Idx) {
+    Loop *L = Worklist[Idx];
+    CandidateHeaders.push_back(L->getHeader());
+    for (Loop *SubL : L->getSubLoops())
+      Worklist.push_back(SubL);
+  }
+
+  bool EverChanged = false;
+  for (BasicBlock *Header : CandidateHeaders) {
+    Loop *L = LI.getLoopFor(Header);
+    if (!L || L->getHeader() != Header || isLoopMarkedBCVersioned(L))
+      continue;
+    if (!L->isLoopSimplifyForm())
+      continue;
+    if (L->getSubLoops().size() > 1)
+      continue;
+    Loop *SubL = L->getSubLoops().empty() ? nullptr : L->getSubLoops().front();
+    if (SubL && !SubL->isInnermost())
+      continue;
+
+    // Tight code-size budget: prevent bloating large loops.
+    if (L->getNumBlocks() > 10)
+      continue;
+    unsigned NumInsts = 0;
+    bool Unsafe = false;
+    for (BasicBlock *BB : L->blocks()) {
+      if (BB->isEHPad() || isa<IndirectBrInst>(BB->getTerminator()) ||
+          isa<InvokeInst>(BB->getTerminator())) {
+        Unsafe = true;
+        break;
+      }
+      for (Instruction &I : *BB) {
+        if (isa<DbgInfoIntrinsic>(I))
+          continue;
+        if (++NumInsts > 64 || isa<AllocaInst>(I)) {
+          Unsafe = true;
+          break;
+        }
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          if (CB->cannotDuplicate() || CB->isConvergent()) {
+            Unsafe = true;
+            break;
+          }
+        }
+      }
+      if (Unsafe)
+        break;
+    }
+    if (Unsafe)
+      continue;
+
+    BasicBlock *Pre = L->getLoopPreheader();
+    BasicBlock *Latch = L->getLoopLatch();
+    if (!Pre || !Latch || !L->isLoopExiting(Latch))
+      continue;
+    auto *LatchBr = dyn_cast<BranchInst>(Latch->getTerminator());
+    if (!LatchBr || !LatchBr->isConditional())
+      continue;
+    BasicBlock *NormalExit = LatchBr->getSuccessor(0) == Header
+                                 ? LatchBr->getSuccessor(1)
+                                 : LatchBr->getSuccessor(0);
+    if (L->contains(NormalExit) || NormalExit->isEHPad())
+      continue;
+
+    UnitStepLoopInfo MainInfo;
+    if (!matchUnitStepCountedLoop(L, MainInfo))
+      continue;
+
+    UnitStepLoopInfo SubInfo;
+    bool HasUsableSubLoop = false;
+    if (SubL && matchUnitStepCountedLoop(SubL, SubInfo) &&
+        L->isLoopInvariant(SubInfo.LatchInit) &&
+        L->isLoopInvariant(SubInfo.LatchLimit))
+      HasUsableSubLoop = true;
+
+    // Helper to match a bounds-check branch exiting to an unreachable throw
+    // block.
+    auto MatchBoundsCheck = [&](BasicBlock *BB, BranchInst *BI,
+                                BasicBlock *InSucc, BasicBlock *ThrowSucc,
+                                const UnitStepLoopInfo &LInfo,
+                                bool IsSub) -> Optional<GuardedBoundsCheck> {
+      auto *Cmp = dyn_cast<ICmpInst>(BI->getCondition());
+      if (!Cmp)
+        return None;
+      bool InIsTrue = (BI->getSuccessor(0) == InSucc);
+      ICmpInst::Predicate StayPred =
+          InIsTrue ? Cmp->getPredicate() : Cmp->getInversePredicate();
+      Value *Op0 = Cmp->getOperand(0);
+      Value *Op1 = Cmp->getOperand(1);
+      auto TryPair = [&](Value *Idx, Value *Len,
+                         ICmpInst::Predicate P) -> Optional<GuardedBoundsCheck> {
+        if (P != ICmpInst::ICMP_ULT && P != ICmpInst::ICMP_NE)
+          return None;
+        if (!L->isLoopInvariant(Len))
+          return None;
+        for (const auto &Entry : LInfo.UnitIVs) {
+          PHINode *IV = Entry.first;
+          Value *Init = Entry.second;
+          if (IV == Idx && IV->getType() == Len->getType() &&
+              (!IsSub || L->isLoopInvariant(Init))) {
+            GuardedBoundsCheck C;
+            C.BI = BI;
+            C.InLoopSucc = InSucc;
+            C.ThrowSucc = ThrowSucc;
+            C.Init = Init;
+            C.Len = Len;
+            C.LatchInit = LInfo.LatchInit;
+            C.LatchLimit = LInfo.LatchLimit;
+            C.ContinuePred = LInfo.ContinuePred;
+            return C;
+          }
+        }
+        return None;
+      };
+      if (auto C = TryPair(Op0, Op1, StayPred))
+        return C;
+      return TryPair(Op1, Op0, ICmpInst::getSwappedPredicate(StayPred));
+    };
+
+    // Inspect every exiting block of L: Latch must be the sole exit to
+    // NormalExit, and every other exiting edge out of L must be a matched
+    // bounds-check branch targeting an unreachable throw block (so FastLoop
+    // has zero edges to any throw block and dominance of throw blocks stays
+    // strictly inside SlowLoop).
+    SmallVector<GuardedBoundsCheck, 4> Checks;
+    SmallPtrSet<BasicBlock *, 4> ThrowExits;
+    bool CanVersion = true;
+    for (BasicBlock *BB : L->blocks()) {
+      if (BB == Latch)
+        continue;
+      auto *Term = BB->getTerminator();
+      SmallVector<BasicBlock *, 2> OutsideSuccs;
+      for (BasicBlock *Succ : successors(BB)) {
+        if (!L->contains(Succ))
+          OutsideSuccs.push_back(Succ);
+      }
+      if (OutsideSuccs.empty())
+        continue;
+      auto *BI = dyn_cast<BranchInst>(Term);
+      if (!BI || !BI->isConditional() || OutsideSuccs.size() != 1) {
+        CanVersion = false;
+        break;
+      }
+      BasicBlock *ThrowSucc = OutsideSuccs.front();
+      BasicBlock *InSucc =
+          BI->getSuccessor(0) == ThrowSucc ? BI->getSuccessor(1)
+                                           : BI->getSuccessor(0);
+      if (!isa<UnreachableInst>(ThrowSucc->getTerminator())) {
+        CanVersion = false;
+        break;
+      }
+      bool InSub = (SubL && SubL->contains(BB));
+      Optional<GuardedBoundsCheck> Matched;
+      if (InSub) {
+        if (HasUsableSubLoop)
+          Matched = MatchBoundsCheck(BB, BI, InSucc, ThrowSucc, SubInfo, true);
+        if (!Matched)
+          Matched = MatchBoundsCheck(BB, BI, InSucc, ThrowSucc, MainInfo, false);
+      } else {
+        Matched = MatchBoundsCheck(BB, BI, InSucc, ThrowSucc, MainInfo, false);
+      }
+      if (!Matched) {
+        CanVersion = false;
+        break;
+      }
+      Checks.push_back(*Matched);
+      ThrowExits.insert(ThrowSucc);
+    }
+
+    if (!CanVersion || Checks.empty())
+      continue;
+
+    // Emit runtime guard in Pre (GuardBB) before splitting SlowPH.
+    BasicBlock *GuardBB = Pre;
+    IRBuilder<> B(GuardBB->getTerminator());
+    B.SetCurrentDebugLocation(LatchBr->getDebugLoc());
+    Value *AllOk = nullptr;
+    for (const GuardedBoundsCheck &C : Checks) {
+      Value *Ok = emitBoundsCheckGuard(B, C);
+      AllOk = AllOk ? B.CreateAnd(AllOk, Ok, "bc.all.ok") : Ok;
+    }
+
+    BasicBlock *SlowPH =
+        SplitBlock(GuardBB, GuardBB->getTerminator(), &DT, &LI, nullptr,
+                   Header->getName() + ".bc.slow.ph");
+
+    ValueToValueMapTy VMap;
+    SmallVector<BasicBlock *, 16> FastBlocks;
+    Loop *FastLoop = cloneLoopWithPreheader(SlowPH, GuardBB, L, VMap,
+                                            ".bc.fast", &LI, &DT, FastBlocks);
+    remapInstructionsInBlocks(FastBlocks, VMap);
+    BasicBlock *FastPH = FastLoop->getLoopPreheader();
+    BasicBlock *FastLatch = cast<BasicBlock>(VMap[Latch]);
+
+    // Branch from GuardBB to FastPH (hot) vs SlowPH (cold fallback).
+    Instruction *OrigGuardTerm = GuardBB->getTerminator();
+    B.SetInsertPoint(OrigGuardTerm);
+    MDBuilder MDB(F.getContext());
+    B.CreateCondBr(AllOk, FastPH, SlowPH, MDB.createBranchWeights(2000, 1));
+    OrigGuardTerm->eraseFromParent();
+
+    // Fold every guarded bounds check inside FastLoop to unconditional
+    // in-loop branches, severing all FastLoop -> ThrowSucc edges.
+    for (const GuardedBoundsCheck &C : Checks) {
+      auto *FastBI = cast<BranchInst>(VMap[C.BI]);
+      auto *FastInSucc = cast<BasicBlock>(VMap[C.InLoopSucc]);
+      BranchInst::Create(FastInSucc, FastBI);
+      FastBI->eraseFromParent();
+    }
+
+    // Update existing PHIs in NormalExit for the new edge FastLatch ->
+    // NormalExit, and rewrite any non-PHI external uses of values defined in L
+    // via SSAUpdater (skipping ThrowExits, which remain strictly dominated by
+    // SlowLoop).
+    SmallPtrSet<PHINode *, 8> UpdatedExitPhis;
+    for (PHINode &PN : NormalExit->phis()) {
+      int Idx = PN.getBasicBlockIndex(Latch);
+      if (Idx >= 0) {
+        Value *V = PN.getIncomingValue(Idx);
+        Value *FastV = VMap.count(V) ? static_cast<Value *>(VMap[V]) : V;
+        PN.addIncoming(FastV, FastLatch);
+        UpdatedExitPhis.insert(&PN);
+      }
+    }
+
+    for (BasicBlock *BB : L->blocks()) {
+      for (Instruction &Def : *BB) {
+        SmallVector<Use *, 8> ExternalUses;
+        for (Use &U : Def.uses()) {
+          auto *UserI = dyn_cast<Instruction>(U.getUser());
+          if (!UserI)
+            continue;
+          BasicBlock *UserBB = UserI->getParent();
+          if (L->contains(UserBB) || FastLoop->contains(UserBB) ||
+              ThrowExits.count(UserBB))
+            continue;
+          if (auto *PN = dyn_cast<PHINode>(UserI))
+            if (UpdatedExitPhis.count(PN))
+              continue;
+          ExternalUses.push_back(&U);
+        }
+        if (ExternalUses.empty())
+          continue;
+        SSAUpdater Updater;
+        Updater.Initialize(Def.getType(), Def.getName());
+        Updater.AddAvailableValue(Latch, &Def);
+        Updater.AddAvailableValue(FastLatch, cast<Instruction>(VMap[&Def]));
+        for (Use *U : ExternalUses)
+          Updater.RewriteUse(*U);
+      }
+    }
+
+    // Mark both loops (and any subloops) so they are never versioned again.
+    auto MarkLoopAndSubs = [](Loop *Root) {
+      addStringMetadataToLoop(Root, "llvm.loop.cj.bc.versioned", 1);
+      for (Loop *Sub : Root->getSubLoops())
+        addStringMetadataToLoop(Sub, "llvm.loop.cj.bc.versioned", 1);
+    };
+    MarkLoopAndSubs(L);
+    MarkLoopAndSubs(FastLoop);
+
+    // Refresh DT and LI cleanly for subsequent candidate loops.
+    DT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+    EverChanged = true;
+  }
+
+  return EverChanged;
+}
+
 bool CJSimpleRangeAnalysisPass::runImpl(Function &F, LoopInfo &LI,
                                         DominatorTree &DT) {
   if (!EnableCJSimpleRA)
@@ -568,6 +1002,12 @@ bool CJSimpleRangeAnalysisPass::runImpl(Function &F, LoopInfo &LI,
     EverChanged |= Changed;
   } while (Changed);
   BBValueCRs.clear(); // Must clear it.
+  if (EverChanged) {
+    DT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+  }
+  EverChanged |= versionLoopsForBoundsChecks(F, LI, DT);
   return EverChanged;
 }
 

@@ -71,6 +71,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar.h"
@@ -1885,6 +1886,208 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
   return Changed;
 }
 
+// Eliminate bounds checks in the second phase of a canonical 0-based unit-step
+// loop (e.g. SHA-256 rounds i < 16 vs i >= 16): if IV starts at 0 and steps by
+// +1, and on every iteration with IV < K (K > 0) reaching the latch requires
+// passing an in-loop guard (IV <u Len) for loop-invariant Len, then reaching
+// the IV >= K phase mathematically proves Len >=u K. Any dominated unsigned
+// bounds check against Len whose index is provably <u K (e.g. (i + c) & 15)
+// can then be folded without cloning the loop.
+static bool eliminatePhaseDominatedBoundsChecks(
+    Loop *L, ScalarEvolution *SE, DominatorTree *DT, const DataLayout &DL,
+    SmallVectorImpl<WeakTrackingVH> &DeadInsts) {
+  BasicBlock *Header = L->getHeader();
+  if (!CJPipeline || !Header->getParent()->hasCangjieGC())
+    return false;
+  BasicBlock *Pre = L->getLoopPreheader();
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Pre || !Latch)
+    return false;
+
+  auto *HeaderBr = dyn_cast<BranchInst>(Header->getTerminator());
+  if (!HeaderBr || !HeaderBr->isConditional())
+    return false;
+  BasicBlock *S0 = HeaderBr->getSuccessor(0);
+  BasicBlock *S1 = HeaderBr->getSuccessor(1);
+  if (!L->contains(S0) || !L->contains(S1) || S0 == S1)
+    return false;
+
+  auto *PhaseCmp = dyn_cast<ICmpInst>(HeaderBr->getCondition());
+  if (!PhaseCmp)
+    return false;
+
+  ICmpInst::Predicate Pred = PhaseCmp->getPredicate();
+  Value *Op0 = PhaseCmp->getOperand(0);
+  Value *Op1 = PhaseCmp->getOperand(1);
+  if (isa<ConstantInt>(Op0) && !isa<ConstantInt>(Op1)) {
+    std::swap(Op0, Op1);
+    Pred = ICmpInst::getSwappedPredicate(Pred);
+  }
+  auto *IV = dyn_cast<PHINode>(Op0);
+  auto *KCI = dyn_cast<ConstantInt>(Op1);
+  if (!IV || !KCI || IV->getParent() != Header ||
+      IV->getNumIncomingValues() != 2 || IV->getBasicBlockIndex(Pre) < 0 ||
+      IV->getBasicBlockIndex(Latch) < 0)
+    return false;
+  if (!match(IV->getIncomingValueForBlock(Pre), m_Zero()) ||
+      !match(IV->getIncomingValueForBlock(Latch),
+             m_c_Add(m_Specific(IV), m_One())))
+    return false;
+
+  APInt KVal = KCI->getValue();
+  unsigned BitWidth = KVal.getBitWidth();
+  APInt Thresh(BitWidth, 0);
+  BasicBlock *LowBB = nullptr;
+  BasicBlock *HighBB = nullptr;
+  switch (Pred) {
+  case ICmpInst::ICMP_ULT:
+    if (KVal.isZero())
+      return false;
+    Thresh = KVal;
+    LowBB = S0;
+    HighBB = S1;
+    break;
+  case ICmpInst::ICMP_UGE:
+    if (KVal.isZero())
+      return false;
+    Thresh = KVal;
+    LowBB = S1;
+    HighBB = S0;
+    break;
+  case ICmpInst::ICMP_ULE:
+    if (KVal.isMaxValue())
+      return false;
+    Thresh = KVal + 1;
+    LowBB = S0;
+    HighBB = S1;
+    break;
+  case ICmpInst::ICMP_UGT:
+    if (KVal.isMaxValue())
+      return false;
+    Thresh = KVal + 1;
+    LowBB = S1;
+    HighBB = S0;
+    break;
+  case ICmpInst::ICMP_SLT:
+    if (!KVal.isStrictlyPositive())
+      return false;
+    Thresh = KVal;
+    LowBB = S0;
+    HighBB = S1;
+    break;
+  case ICmpInst::ICMP_SGE:
+    if (!KVal.isStrictlyPositive())
+      return false;
+    Thresh = KVal;
+    LowBB = S1;
+    HighBB = S0;
+    break;
+  default:
+    return false;
+  }
+
+  if (HighBB->getSinglePredecessor() != Header ||
+      LowBB->getSinglePredecessor() != Header)
+    return false;
+
+  // Walk the linear entry chain of LowBB to collect all loop-invariant lengths
+  // Len for which every path from LowBB to Latch must satisfy IV <u Len.
+  SmallPtrSet<Value *, 4> ProvenMinLen;
+  BasicBlock *Cur = LowBB;
+  SmallPtrSet<BasicBlock *, 8> Visited;
+  while (Cur && L->contains(Cur) && Visited.insert(Cur).second) {
+    auto *Br = dyn_cast<BranchInst>(Cur->getTerminator());
+    if (!Br)
+      break;
+    if (Br->isUnconditional()) {
+      BasicBlock *Next = Br->getSuccessor(0);
+      if (Next->getSinglePredecessor() != Cur)
+        break;
+      Cur = Next;
+      continue;
+    }
+    BasicBlock *T = Br->getSuccessor(0);
+    BasicBlock *F = Br->getSuccessor(1);
+    bool TIn = L->contains(T);
+    bool FIn = L->contains(F);
+    if (TIn == FIn)
+      break;
+    BasicBlock *InSucc = TIn ? T : F;
+    if (auto *GCmp = dyn_cast<ICmpInst>(Br->getCondition())) {
+      ICmpInst::Predicate InPred =
+          TIn ? GCmp->getPredicate() : GCmp->getInversePredicate();
+      Value *G0 = GCmp->getOperand(0);
+      Value *G1 = GCmp->getOperand(1);
+      if (G1 == IV) {
+        std::swap(G0, G1);
+        InPred = ICmpInst::getSwappedPredicate(InPred);
+      }
+      if (G0 == IV && InPred == ICmpInst::ICMP_ULT && L->isLoopInvariant(G1))
+        ProvenMinLen.insert(G1);
+    }
+    if (InSucc->getSinglePredecessor() != Cur)
+      break;
+    Cur = InSucc;
+  }
+
+  if (ProvenMinLen.empty())
+    return false;
+
+  bool Changed = false;
+  for (BasicBlock *BB : L->blocks()) {
+    if (!DT->dominates(HighBB, BB))
+      continue;
+    for (Instruction &I : *BB) {
+      auto *Cmp = dyn_cast<ICmpInst>(&I);
+      if (!Cmp)
+        continue;
+      ICmpInst::Predicate CPred = Cmp->getPredicate();
+      Value *Idx = Cmp->getOperand(0);
+      Value *Len = Cmp->getOperand(1);
+      if (!ProvenMinLen.count(Len)) {
+        if (!ProvenMinLen.count(Idx))
+          continue;
+        std::swap(Idx, Len);
+        CPred = ICmpInst::getSwappedPredicate(CPred);
+      }
+      if (Idx->getType() != IV->getType())
+        continue;
+
+      APInt MaxIdx =
+          computeKnownBits(Idx, DL, 0, nullptr, Cmp, DT).getMaxValue();
+      if (SE && SE->isSCEVable(Idx->getType())) {
+        APInt SEMax = SE->getUnsignedRange(SE->getSCEV(Idx)).getUnsignedMax();
+        if (SEMax.ult(MaxIdx))
+          MaxIdx = SEMax;
+      }
+      if (!MaxIdx.ult(Thresh))
+        continue;
+
+      Constant *Replacement = nullptr;
+      switch (CPred) {
+      case ICmpInst::ICMP_ULT:
+      case ICmpInst::ICMP_ULE:
+      case ICmpInst::ICMP_NE:
+        Replacement = ConstantInt::getTrue(Cmp->getType());
+        break;
+      case ICmpInst::ICMP_UGE:
+      case ICmpInst::ICMP_UGT:
+      case ICmpInst::ICMP_EQ:
+        Replacement = ConstantInt::getFalse(Cmp->getType());
+        break;
+      default:
+        break;
+      }
+      if (!Replacement)
+        continue;
+      Cmp->replaceAllUsesWith(Replacement);
+      DeadInsts.emplace_back(Cmp);
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 // After dead stores disappear, a loop may do nothing but check a unit-stride
 // index against several array lengths. Start at the first failing index (or
 // the last iteration). Keep the original tests in order, including their
@@ -1963,12 +2166,20 @@ static bool interleaveModularIV(Loop *L, ScalarEvolution &SE) {
     if (!IV.getType()->isIntegerTy(32) || !IV.hasOneUse())
       continue;
     Value *Next = IV.getIncomingValueForBlock(Latch);
-    uint64_t A, B, M;
-    auto Mul = m_ExtractValue<0>(m_Intrinsic<Intrinsic::umul_with_overflow>(
-        m_Specific(&IV), m_ConstantInt(A)));
-    auto Add = m_ExtractValue<0>(m_Intrinsic<Intrinsic::uadd_with_overflow>(
-        Mul, m_ConstantInt(B)));
-    if (!match(Next, m_URem(Add, m_ConstantInt(M))) || M < 2 ||
+    uint64_t A = 0, B = 0, M = 0;
+    auto MatchChecked = [&]() -> bool {
+      auto Mul = m_ExtractValue<0>(m_Intrinsic<Intrinsic::umul_with_overflow>(
+          m_Specific(&IV), m_ConstantInt(A)));
+      auto Add = m_ExtractValue<0>(m_Intrinsic<Intrinsic::uadd_with_overflow>(
+          Mul, m_ConstantInt(B)));
+      return match(Next, m_URem(Add, m_ConstantInt(M)));
+    };
+    auto MatchWrapping = [&]() -> bool {
+      auto Mul = m_c_Mul(m_Specific(&IV), m_ConstantInt(A));
+      auto Add = m_c_Add(Mul, m_ConstantInt(B));
+      return match(Next, m_URem(Add, m_ConstantInt(M)));
+    };
+    if ((!MatchChecked() && !MatchWrapping()) || M < 2 ||
         isPowerOf2_64(M) || A < 2 || !isUInt<32>(A * (M - 1) + B))
       continue;
 
@@ -2090,6 +2301,13 @@ bool IndVarSimplify::run(Loop *L) {
   // Try to convert exit conditions to unsigned and rotate computation
   // out of the loop.  Note: Handles invalidation internally if needed.
   Changed |= canonicalizeExitCondition(L);
+
+  // Eliminate phase-dominated bounds checks (e.g. i < 16 checked vs i >= 16
+  // masked indexing (i + c) & 15) without cloning the loop.
+  if (eliminatePhaseDominatedBoundsChecks(L, SE, DT, DL, DeadInsts)) {
+    Changed = true;
+    SE->forgetLoop(L);
+  }
 
   // Try to eliminate loop exits based on analyzeable exit counts
   if (optimizeLoopExits(L, Rewriter))  {
