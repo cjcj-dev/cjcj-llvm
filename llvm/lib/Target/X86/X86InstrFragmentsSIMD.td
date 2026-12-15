@@ -853,12 +853,20 @@ def extloadv16f16 : PatFrag<(ops node:$ptr), (extloadvf16 node:$ptr)>;
 def alignedstore : PatFrag<(ops node:$val, node:$ptr),
                            (store node:$val, node:$ptr), [{
   auto *St = cast<StoreSDNode>(N);
+  if (!Subtarget->getRegisterInfo()->canRealignStack(*MF) &&
+      St->getMemoryVT().getStoreSize() >
+          Subtarget->getFrameLowering()->getStackAlign().value())
+    return false;
   return St->getAlignment() >= St->getMemoryVT().getStoreSize();
 }]>;
 
 // Like 'load', but always requires vector size alignment.
 def alignedload : PatFrag<(ops node:$ptr), (load node:$ptr), [{
   auto *Ld = cast<LoadSDNode>(N);
+  if (!Subtarget->getRegisterInfo()->canRealignStack(*MF) &&
+      Ld->getMemoryVT().getStoreSize() >
+          Subtarget->getFrameLowering()->getStackAlign().value())
+    return false;
   return Ld->getAlignment() >= Ld->getMemoryVT().getStoreSize();
 }]>;
 
@@ -1114,6 +1122,10 @@ def masked_load_aligned : PatFrag<(ops node:$src1, node:$src2, node:$src3),
   // We can't use memory VT because type widening changes the node VT, but
   // not the memory VT.
   auto *Ld = cast<MaskedLoadSDNode>(N);
+  if (!Subtarget->getRegisterInfo()->canRealignStack(*MF) &&
+      Ld->getValueType(0).getStoreSize() >
+          Subtarget->getFrameLowering()->getStackAlign().value())
+    return false;
   return Ld->getAlignment() >= Ld->getValueType(0).getStoreSize();
 }]>;
 
@@ -1139,6 +1151,10 @@ def masked_store_aligned : PatFrag<(ops node:$src1, node:$src2, node:$src3),
   // We can't use memory VT because type widening changes the node VT, but
   // not the memory VT.
   auto *St = cast<MaskedStoreSDNode>(N);
+  if (!Subtarget->getRegisterInfo()->canRealignStack(*MF) &&
+      St->getOperand(1).getValueType().getStoreSize() >
+          Subtarget->getFrameLowering()->getStackAlign().value())
+    return false;
   return St->getAlignment() >= St->getOperand(1).getValueType().getStoreSize();
 }]>;
 

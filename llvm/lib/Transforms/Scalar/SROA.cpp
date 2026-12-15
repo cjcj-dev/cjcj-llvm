@@ -4549,9 +4549,16 @@ AllocaInst *SROAPass::rewritePartition(AllocaInst &AI, AllocaSlices &AS,
     // If we will get at least this much alignment from the type alone, leave
     // the alloca's alignment unconstrained.
     const bool IsUnconstrained = Alignment <= DL.getABITypeAlign(SliceTy);
+    Align NewAlign = IsUnconstrained ? DL.getPrefTypeAlign(SliceTy) : Alignment;
+    // Do not promote stack alloca alignment above natural stack alignment when
+    // dynamic stack realignment is disallowed (e.g. no-realign-stack / CangjieGC).
+    const Function *F = AI.getFunction();
+    if (F && (F->hasFnAttribute("no-realign-stack") || F->hasCangjieGC()) &&
+        DL.exceedsNaturalStackAlignment(NewAlign)) {
+      NewAlign = DL.getStackAlignment();
+    }
     NewAI = new AllocaInst(
-        SliceTy, AI.getType()->getAddressSpace(), nullptr,
-        IsUnconstrained ? DL.getPrefTypeAlign(SliceTy) : Alignment,
+        SliceTy, AI.getType()->getAddressSpace(), nullptr, NewAlign,
         AI.getName() + ".sroa." + Twine(P.begin() - AS.begin()), &AI);
     // Copy the old AI debug location over to the new one.
     NewAI->setDebugLoc(AI.getDebugLoc());

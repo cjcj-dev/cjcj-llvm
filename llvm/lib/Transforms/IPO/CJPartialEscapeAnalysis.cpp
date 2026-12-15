@@ -544,6 +544,11 @@ private:
     const DebugLoc &CurDbg = OldInst->getDebugLoc();
     const DataLayout &DL = M->getDataLayout();
     Align ObjAlign = std::max(Align(8), DL.getPrefTypeAlign(AllocaType));
+    const Function *F = I->getFunction();
+    if (F && (F->hasFnAttribute("no-realign-stack") || F->hasCangjieGC()) &&
+        DL.exceedsNaturalStackAlignment(ObjAlign)) {
+      ObjAlign = std::max(Align(8), DL.getStackAlignment());
+    }
     NewInst = new AllocaInst(getObjAllocaType(AllocaType), 0, nullptr,
                              ObjAlign, "", InsertPos);
     uint32_t MemSetSize = AllocaSize - getObjectHeadSize(*M);
