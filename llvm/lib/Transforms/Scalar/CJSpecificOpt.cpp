@@ -1234,8 +1234,8 @@ static bool isTIMetadataGlobal(const GlobalVariable &gv) {
 // A global is worth aliasing iff references to it would otherwise become
 // preemptible dynamic relocations in a -shared link: it must be defined in
 // this module, exported with default visibility, and not already dso_local.
-// Weak/LinkOnceODR definitions (static generic instances) are included: an
-// alias keeps the local definition alive, which is harmless in a
+// Non-COMDAT Weak/LinkOnceODR definitions (static generic instances) are
+// included: an alias keeps the local definition alive, which is harmless in a
 // single-package dylib link. This drops the runtime interposition dedup of
 // identical weak ti across DSOs (first-loaded-wins); type identity stays
 // UUID-based, so this is semantically safe.
@@ -1243,6 +1243,10 @@ static bool isAliasableTIMetadata(const GlobalVariable &gv) {
   if (gv.isDeclarationForLinker() || !gv.hasInitializer())
     return false;
   if (gv.isDSOLocal())
+    return false;
+  // When an ELF or COFF linker discards a COMDAT group, relocations to a
+  // local alias in that group cannot resolve to the prevailing definition.
+  if (gv.hasComdat())
     return false;
   // Hidden/protected symbols are already non-preemptible; aliasing them
   // would be harmless but pointless.
@@ -1276,8 +1280,9 @@ static bool generateAliasForStaticGI(Module &M) {
 
         // Skip ExternalLinkage symbols to preserve the original declaration in
         // ThinLTO where non-prevailing linkonce_odr symbols are downgraded by
-        // the 'ElimAvailExtern' pass.
-        if (TI->hasExternalLinkage()) {
+        // the 'ElimAvailExtern' pass. Skip COMDAT globals to avoid local
+        // relocations to discarded sections.
+        if (TI->hasExternalLinkage() || TI->hasComdat()) {
           NewOperands.push_back(TI);
           continue;
         }
