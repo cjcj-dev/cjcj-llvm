@@ -560,29 +560,42 @@ int64_t getExpectedNumberOfCompare(int NumCaseCluster) {
   return 3 * static_cast<int64_t>(NumCaseCluster) / 2 - 1;
 }
 
-// Recognize a terminal language exception, including the older frontend's
-// unprofiled bounds checks. Explicit profile evidence takes precedence.
+// Recognize a terminal cold exception block from semantic attributes/intrinsics
+// and branch-profile evidence. Explicit profile evidence takes precedence.
 static bool isCJColdExceptionBlock(const BasicBlock &BB) {
   if (!isa<UnreachableInst>(BB.getTerminator()) || pred_empty(&BB))
     return false;
   auto *Raise = dyn_cast_or_null<CallBase>(
       BB.getTerminator()->getPrevNonDebugInstruction());
-  if (!Raise || !Raise->getCalledFunction())
+  if (!Raise)
     return false;
-  StringRef Name = Raise->getCalledFunction()->getName();
-  if (Name == "CJ_MCC_ThrowException" && Raise->arg_size() == 1 &&
-      Raise->getArgOperand(0)->getType()->isPointerTy()) {
-    auto *Ctor = dyn_cast<CallBase>(Raise->getArgOperand(0)->stripPointerCasts());
-    if (!Ctor || !Ctor->getCalledFunction())
-      return false;
-    Name = Ctor->getCalledFunction()->getName();
-    if (!Name.startswith("_CNat25IndexOutOfBoundsException6<init>H") &&
-        !Name.startswith("_CNat17OverflowException6<init>H"))
-      return false;
-  } else if (!Name.startswith("rt$CreateOverflowException_msg.cold.") &&
-             !Name.startswith("rt$CreateIndexOutOfBoundsException_msg.cold.")) {
+  const Function *Callee = Raise->getCalledFunction();
+  if (!Callee)
     return false;
-  }
+
+  auto IsColdExceptionRaise = [&]() -> bool {
+    if (Raise->getIntrinsicID() == Intrinsic::cj_throw_exception ||
+        Callee->isCangjieThrowException()) {
+      if (Raise->hasFnAttr(Attribute::Cold))
+        return true;
+      if (Raise->arg_size() >= 1 &&
+          Raise->getArgOperand(0)->getType()->isPointerTy()) {
+        if (auto *Ctor = dyn_cast<CallBase>(
+                Raise->getArgOperand(0)->stripPointerCasts()))
+          if (Ctor->hasFnAttr(Attribute::Cold) ||
+              Ctor->hasFnAttr("cj.exception.factory"))
+            return true;
+      }
+      return false;
+    }
+    if (Callee->hasFnAttribute("cj.exception.tail") ||
+        Callee->hasFnAttribute("cj.exception.factory"))
+      return true;
+    return Raise->hasFnAttr(Attribute::Cold) &&
+           Raise->hasFnAttr(Attribute::NoReturn);
+  };
+  if (!IsColdExceptionRaise())
+    return false;
 
   SmallPtrSet<const BasicBlock *, 4> Seen;
   for (const BasicBlock *Pred : predecessors(&BB)) {
@@ -2916,8 +2929,6 @@ InlineResult CallAnalyzer::analyze() {
   BBSetVector BBWorklist;
   BBWorklist.insert(&F.getEntryBlock());
 
-  SmallSetVector<StringRef, 8> ExecptionBB;
-
   // Note that we *must not* cache the size, this loop grows the worklist.
   for (unsigned Idx = 0; Idx != BBWorklist.size(); ++Idx) {
     if (shouldStop())
@@ -2976,40 +2987,9 @@ InlineResult CallAnalyzer::analyze() {
       }
     }
 
-    if (CJPipeline) {
-      for (unsigned TIdx = 0, TSize = TI->getNumSuccessors(); TIdx != TSize;
-           ++TIdx) {
-        BasicBlock *BB = TI->getSuccessor(TIdx);
-        if (!isa<UnreachableInst>(BB->getTerminator())) {
-          BBWorklist.insert(TI->getSuccessor(TIdx));
-          continue;
-        }
-
-        // Each type of unreachable BB is combined into one in the llc phase.
-        // Therefore, InlineCost can calculate only once.
-        for (auto &I : *BB) {
-          if (auto *CI = dyn_cast<CallInst>(&I)) {
-            auto *Func = CI->getCalledFunction();
-            if (!Func)
-              continue;
-            const auto &FuncName = Func->getName();
-            // TODO Currently, only the following implicit exceptions are
-            // considered
-            if (FuncName.contains("IndexOutOfBoundsException") ||
-                FuncName.contains("NegativeArraySizeException") ||
-                FuncName.contains("OverflowException")) {
-              if (!ExecptionBB.insert(FuncName)) break;
-              BBWorklist.insert(TI->getSuccessor(TIdx));
-              break;
-            }
-          }
-        }
-      }
-    } else {
-      for (unsigned TIdx = 0, TSize = TI->getNumSuccessors(); TIdx != TSize;
-           ++TIdx)
-        BBWorklist.insert(TI->getSuccessor(TIdx));
-    }
+    for (unsigned TIdx = 0, TSize = TI->getNumSuccessors(); TIdx != TSize;
+         ++TIdx)
+      BBWorklist.insert(TI->getSuccessor(TIdx));
 
     onBlockAnalyzed(BB);
   }

@@ -1,5 +1,8 @@
 ; RUN: opt -cj-loop-float-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-loop-float-opt -S < %s | FileCheck %s
+;
+; loopFPInfinityOpt was retired: doubling loops must not be synthetically
+; folded to +Inf.
 
 declare void @"_ZN8std$core7printlnEd"(double) gc "cangjie"
 
@@ -19,7 +22,8 @@ bb64:                                             ; preds = %bb59, %bb64
   br i1 %exitcond.not, label %bb63, label %bb64
 
 bb63:                                           ; preds = %bb64
-  ; CHECK:  call void @"_ZN8std$core7printlnEd"(double 0x7FF0000000000000)
+  ; CHECK-NOT: double 0x7FF0000000000000
+  ; CHECK: call void @"_ZN8std$core7printlnEd"(double %f3.1)
   call void @"_ZN8std$core7printlnEd"(double %f3.1)
   ret void
 }

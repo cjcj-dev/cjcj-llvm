@@ -16,7 +16,6 @@
 #include "llvm/Transforms/Scalar/CJLoopFloatOpt.h"
 
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/IRBuilder.h"
@@ -428,236 +427,12 @@ bool loopFPComputationOpt(Function &F, LoopInfo &LI, ScalarEvolution &SE) {
   return Changed;
 }
 
-static bool checkLoopEarlyOut(Loop *L) {
-  for (BasicBlock *BB : L->getBlocks()) {
-    for (Instruction &I : *BB) {
-      if (I.mayThrow() || !I.willReturn()) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// Main optimization concept: fadd(PHI, >=PHI) >= fmul(PHI, 2)
-// Locate the fadd instruction and examine its operands:
-// If the first operand is the PHI node and the second operand is greater than
-// or equal to the PHI node, the minimum value of fadd is equivalent to
-// fmul(PHI, 2).
-static bool checkLatchInst(Instruction *LatchInst, PHINode *PHI) {
-  // Only support FAdd Inst.
-  if (LatchInst->getOpcode() != Instruction::FAdd) {
-    return false;
-  }
-
-  Value *LatchInstOp = nullptr;
-  // One of FAdd operands must be PHI.
-  if (LatchInst->getOperand(0) == PHI) {
-    LatchInstOp = LatchInst->getOperand(1);
-  } else if (LatchInst->getOperand(1) == PHI) {
-    LatchInstOp = LatchInst->getOperand(0);
-  } else {
-    return false;
-  }
-
-  // One of FAdd operands must be SelectInst or FpInst.
-  Instruction *OpInst = nullptr;
-  auto *SelectI = dyn_cast<SelectInst>(LatchInstOp);
-  if (SelectI) {
-    // One of SelectInst operands must be PHI.
-    Value *SelectOp = nullptr;
-    if (SelectI->getTrueValue() == PHI) {
-      SelectOp = SelectI->getFalseValue();
-    } else if (SelectI->getFalseValue() == PHI) {
-      SelectOp = SelectI->getTrueValue();
-    } else {
-      return false;
-    }
-
-    OpInst = dyn_cast<BinaryOperator>(SelectOp);
-  } else {
-    OpInst = dyn_cast<BinaryOperator>(LatchInstOp);
-  }
-
-  if (!OpInst) {
-    return false;
-  }
-
-  // One of OpInst operands must be PHI.
-  Value *InstOp = nullptr;
-  if (OpInst->getOperand(0) == PHI) {
-    InstOp = OpInst->getOperand(1);
-  } else if (OpInst->getOperand(1) == PHI) {
-    InstOp = OpInst->getOperand(0);
-  } else {
-    return false;
-  }
-
-  if (!isConstantDouble(InstOp)) {
-    return false;
-  }
-
-  double doubleVal = convertToDouble(InstOp);
-
-  // Make sure the result of OpInst is greater than or equal to PHI.
-  switch (OpInst->getOpcode()) {
-  case Instruction::FAdd:
-    return doubleVal >= 0;
-  case Instruction::FSub:
-    return OpInst->getOperand(0) == PHI && doubleVal <= 0;
-  case Instruction::FMul:
-    return doubleVal >= 1;
-  case Instruction::FDiv:
-    return OpInst->getOperand(0) == PHI && doubleVal > 0 && doubleVal <= 1;
-  default:
-    return false;
-  }
-}
-
-static bool checkFPInfinity(uint64_t LoopCount, Value *InitialVal) {
-  double Val = convertToDouble(InitialVal);
-  if (!(Val > 0.0))
-    return false;
-  for (uint64_t I = 0; I < LoopCount; I++) {
-    Val = Val * 2.0; // 2: multiplier
-    if (std::isinf(Val))
-      return true;
-  }
-  return std::isinf(Val);
-}
-
-static void replaceResultToInf(Instruction *LatchInst, Loop *L) {
-  auto *New = ConstantFP::getInfinity(
-      Type::getDoubleTy(LatchInst->getContext()), false);
-  LatchInst->replaceUsesWithIf(New, [L](Use &U) {
-    auto *I = dyn_cast<Instruction>(U.getUser());
-    return !L->contains(I->getParent());
-  });
-}
-
-/**
- * If the result of a floating-point computation is infinity, we replace it
- * with infinity immediately after the loop.
- *
- * for example:
- *
- * before opt:
- * ===========================================================
- * loop.header:
- * %f3.04 = phi double [ 1.000000e+00, %bb59 ], [ %f3.1, %bb64 ]
- * ...
- *
- * loop.body:
- * %2 = fmul double %f3.04, 2.000000e+00
- * %f3.0.pn = select i1 %icmpeq, double %f3.04, double %2
- * %f3.1 = fadd double %f3.04, %f3.0.pn
- * ...
- *
- * loop.exit:
- * call void @"_ZN8std.core7printlnEd"(double %f3.1)
- *
- * after opt:
- * ===========================================================
- * loop.header:
- * same as before
- *
- * loop.body:
- * same as before
- *
- * loop.exit:
- * call void @"_ZN8std.core7printlnEd"(double 0x7FF0000000000000) // infinity
- */
-bool loopFPInfinityOpt(Function &F, LoopInfo &LI, PostDominatorTree &PDT,
-                       ScalarEvolution &SE) {
-  bool Changed = false;
-  for (Loop *L : LI) {
-    if (!L->getSubLoops().empty())
-      continue;
-
-    if (checkLoopEarlyOut(L))
-      continue;
-
-    if (!L->getExitingBlock())
-      continue;
-
-    const auto *ExactTrips =
-        dyn_cast<SCEVConstant>(SE.getBackedgeTakenCount(L));
-    if (!ExactTrips)
-      continue;
-    const APInt &ExactCount = ExactTrips->getAPInt();
-    if (ExactCount.getActiveBits() > 64 ||
-        ExactCount.getZExtValue() == UINT64_MAX)
-      continue;
-    uint64_t ExactTripCount = ExactCount.getZExtValue() + 1;
-
-    BasicBlock *HeaderBB = L->getHeader();
-    for (Instruction &Inst : *HeaderBB) {
-      if (auto *PHI = dyn_cast<PHINode>(&Inst)) {
-        // 2: only support two coming BB
-        if (PHI->getNumIncomingValues() != 2)
-          continue;
-
-        Value *LatchVal = nullptr;
-        Value *InitialVal = nullptr;
-        BasicBlock *LatchBB = nullptr;
-        BasicBlock *Pred0 = PHI->getIncomingBlock(0);
-        BasicBlock *Pred1 = PHI->getIncomingBlock(1);
-        // Firstly: match the scene.
-        if (isConstantDouble(PHI->getIncomingValue(0)) && !L->contains(Pred0) &&
-            L->contains(Pred1)) {
-          InitialVal = PHI->getIncomingValue(0);
-          LatchVal = PHI->getIncomingValue(1);
-          LatchBB = PHI->getIncomingBlock(1);
-        } else if (isConstantDouble(PHI->getIncomingValue(1)) &&
-                   !L->contains(Pred1) && L->contains(Pred0)) {
-          InitialVal = PHI->getIncomingValue(1);
-          LatchVal = PHI->getIncomingValue(0);
-          LatchBB = PHI->getIncomingBlock(0);
-        } else {
-          continue;
-        }
-
-        if (!(convertToDouble(InitialVal) > 0.0))
-          continue;
-
-        auto *LatchInst = dyn_cast<Instruction>(LatchVal);
-        if (!LatchInst)
-          continue;
-
-        // Make sure LatchInst will be executed in every iteration.
-        if (!PDT.dominates(LatchInst->getParent(), HeaderBB))
-          continue;
-
-        if (!PDT.dominates(LatchBB, LatchInst->getParent()))
-          continue;
-
-        // Check if LatchInst is equal to fmul(PHI, 2).
-        if (!checkLatchInst(LatchInst, PHI))
-          continue;
-
-        // Secondly: check fp is Infinity.
-        if (!checkFPInfinity(ExactTripCount, InitialVal))
-          continue;
-
-        // Thirdly: replace result of FAdd to Infinity.
-        replaceResultToInf(LatchInst, L);
-        Changed = true;
-      }
-    }
-  }
-  return Changed;
-}
-
 PreservedAnalyses CJLoopFloatOpt::run(Function &F,
                                       FunctionAnalysisManager &FAM) const {
   LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
   ScalarEvolution &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
-  PostDominatorTree &PDT = FAM.getResult<PostDominatorTreeAnalysis>(F);
 
-  bool Changed = false;
-  Changed |= loopFPComputationOpt(F, LI, SE);
-  Changed |= loopFPInfinityOpt(F, LI, PDT, SE);
-  if (Changed)
+  if (loopFPComputationOpt(F, LI, SE))
     return PreservedAnalyses::none();
 
   return PreservedAnalyses::all();
@@ -676,17 +451,12 @@ public:
   bool runOnFunction(Function &F) override {
     auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
     auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
-    auto &PDT = getAnalysis<PostDominatorTreeWrapperPass>().getPostDomTree();
 
-    bool Changed = false;
-    Changed |= loopFPComputationOpt(F, LI, SE);
-    Changed |= loopFPInfinityOpt(F, LI, PDT, SE);
-    return Changed;
+    return loopFPComputationOpt(F, LI, SE);
   }
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<LoopInfoWrapperPass>();
-    AU.addRequired<PostDominatorTreeWrapperPass>();
     AU.addRequired<ScalarEvolutionWrapperPass>();
     AU.addPreserved<ScalarEvolutionWrapperPass>();
   }
@@ -701,7 +471,6 @@ FunctionPass *llvm::createCJLoopFloatOptLegacyPass() {
 
 INITIALIZE_PASS_BEGIN(CJLoopFloatOptLegacyPass, "cj-loop-float-opt",
                       "Cangjie Loop Float Optimize", false, false)
-INITIALIZE_PASS_DEPENDENCY(PostDominatorTreeWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
 INITIALIZE_PASS_END(CJLoopFloatOptLegacyPass, "cj-loop-float-opt",

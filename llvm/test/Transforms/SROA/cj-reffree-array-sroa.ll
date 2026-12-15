@@ -1,9 +1,10 @@
-; RUN: opt --opaque-pointers -cangjie-pipeline -passes=sroa -S < %s | FileCheck %s
+; RUN: opt --opaque-pointers -cangjie-pipeline -passes='sroa,verify' -S < %s | FileCheck %s
 ;
-; Under the Cangjie pipeline SROA used to skip every stack struct holding an
-; array. Structs whose arrays are sized and ref-free are now sliced/promoted;
-; arrays that may carry GC refs (addrspace(1) elements, or the erased [N x i8]
-; generic carrier) still keep the whole alloca.
+; Under the Cangjie pipeline, SROA recurses through ArrayType in
+; extractGCPtrOffsets, getInnerTys, and constructPackedSubStruct so structs
+; holding primitive arrays, byte arrays, GC-pointer arrays, or mixed
+; array + GC-pointer fields can all be sliced/promoted while preserving valid
+; GC pointer types.
 
 %Prim = type { i64, [4 x i32] }
 %Nested = type { double, [2 x [2 x i64]] }
@@ -35,8 +36,8 @@ entry:
 }
 
 ; CHECK-LABEL: @ref_array(
-; CHECK: alloca %RefArr
-; CHECK: ret ptr addrspace(1)
+; CHECK-NOT: alloca
+; CHECK: ret ptr addrspace(1) %x
 define ptr addrspace(1) @ref_array(ptr addrspace(1) %x) {
 entry:
   %a = alloca %RefArr, align 8
@@ -47,8 +48,8 @@ entry:
 }
 
 ; CHECK-LABEL: @i8_carrier(
-; CHECK: alloca %Carrier
-; CHECK: ret i64
+; CHECK-NOT: alloca
+; CHECK: ret i64 %x
 define i64 @i8_carrier(i64 %x) {
 entry:
   %a = alloca %Carrier, align 8
@@ -58,17 +59,17 @@ entry:
   ret i64 %v
 }
 
-; Mixed structs: a ref-free array next to a GC pointer. getInnerTys does not
-; look inside ArrayType, so a partition spanning the array and the pointer
-; cannot be rebuilt as a packed sub-struct. The whole alloca must stay intact.
+; Mixed structs: a ref-free array next to a GC pointer. getInnerTys recurses
+; through ArrayType to build exact packed sub-structs with preserved GC refs.
 %MixedA = type { [4 x i32], ptr addrspace(1) }
 %MixedB = type { ptr addrspace(1), [4 x i32] }
 
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
-; Slice [8, 24): array tail + GC pointer.
+; Slice [8, 24): array tail + GC pointer -> packed sub-struct <{ [2 x i32], ptr addrspace(1) }>.
 ; CHECK-LABEL: @mixed_a(
-; CHECK: alloca %MixedA
+; CHECK-NOT: alloca %MixedA
+; CHECK: load ptr addrspace(1),
 ; CHECK: ret ptr addrspace(1)
 define ptr addrspace(1) @mixed_a(ptr %src, ptr addrspace(1) %x) {
 entry:
@@ -82,9 +83,10 @@ entry:
   ret ptr addrspace(1) %v
 }
 
-; Slice [0, 12): GC pointer + array head.
+; Slice [0, 12): GC pointer + array head -> packed sub-struct <{ ptr addrspace(1), i32 }>.
 ; CHECK-LABEL: @mixed_b(
-; CHECK: alloca %MixedB
+; CHECK-NOT: alloca %MixedB
+; CHECK: load ptr addrspace(1),
 ; CHECK: ret ptr addrspace(1)
 define ptr addrspace(1) @mixed_b(ptr %src) {
 entry:

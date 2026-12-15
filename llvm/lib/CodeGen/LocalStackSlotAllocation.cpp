@@ -27,6 +27,9 @@
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Debug.h"
@@ -50,6 +53,26 @@ extern cl::opt<bool> CJPipeline;
 }
 
 namespace {
+
+  /// Return true if \p Ty contains a GC pointer or any pointer slot tracked by
+  /// Cangjie's stack-pointer liveness map (CJStackPointerInserter). Pure
+  /// non-pointer scalar/aggregate allocas can safely use FrameBaseReg reuse.
+  static bool mayContainTrackedPointer(Type *Ty) {
+    if (!Ty)
+      return true;
+    if (containsGCPtrType(Ty) || Ty->isPointerTy())
+      return true;
+    if (auto *ST = dyn_cast<StructType>(Ty)) {
+      if (ST->isOpaque())
+        return true;
+      return llvm::any_of(ST->elements(), mayContainTrackedPointer);
+    }
+    if (auto *AT = dyn_cast<ArrayType>(Ty))
+      return mayContainTrackedPointer(AT->getElementType());
+    if (auto *VT = dyn_cast<VectorType>(Ty))
+      return mayContainTrackedPointer(VT->getElementType());
+    return false;
+  }
 
   class FrameRef {
     MachineBasicBlock::iterator MI; // Instr referencing the frame
@@ -331,13 +354,15 @@ bool LocalStackSlotPass::insertFrameReferenceRegisters(MachineFunction &Fn) {
           if (!MFI.isObjectPreAllocated(MO.getIndex()))
             break;
           int Idx = MO.getIndex();
-          auto AI = Fn.getFrameInfo().getObjectAllocation(Idx);
-          // The FrameBaseReg will make a new spill operation
-          // in the entry, which cannot be identified in the rewrite-statepoint-
-          // for-cangjie-gc. Therefore, we do not perform it temporarily.
-          if (AI && CJPipeline &&
-              Fn.getFunction().hasCangjieGC())
-            break;
+          if (CJPipeline && Fn.getFunction().hasCangjieGC()) {
+            const AllocaInst *AI = MFI.getObjectAllocation(Idx);
+            // Skip FrameBaseReg indirection only for statepoint spill slots
+            // and allocas that may hold GC/stack pointers tracked by
+            // Cangjie GC and CJStackPointerInserter.
+            if (MFI.isStatepointSpillSlotObjectIndex(Idx) ||
+                (AI && mayContainTrackedPointer(AI->getAllocatedType())))
+              break;
+          }
 
           int64_t LocalOffset = LocalOffsets[Idx];
           if (!TRI->needsFrameBaseReg(&MI, LocalOffset))

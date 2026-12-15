@@ -263,7 +263,7 @@ public:
 
   bool containsGCPtr(uint64_t BeginOffset, uint64_t EndOffset) const;
   Type *getTypePartition(const DataLayout &DL, Type *Ty, uint64_t Offset,
-                         uint64_t Size) const;
+                         uint64_t Size, uint64_t BaseOffset = 0) const;
 
   // Forward declare the iterator and range accessor for walking the
   // partitions.
@@ -319,10 +319,11 @@ private:
   // Cangjie partition boundaries depend on the layout of this alloca.
   const uint64_t PointerSize;
   SmallVector<uint64_t, 8> GCPtrOffsets;
-  void extractGCPtrOffsets(const DataLayout &DL, StructType *STy,
+  void extractGCPtrOffsets(const DataLayout &DL, Type *Ty,
                            uint64_t BaseOffset);
-  Type *constructPackedSubStruct(const DataLayout &DL, StructType *STy,
-                                 uint64_t Offset, uint64_t Size) const;
+  Type *constructPackedSubStruct(const DataLayout &DL, Type *Ty,
+                                 uint64_t Offset, uint64_t Size,
+                                 uint64_t BaseOffset = 0) const;
 
   /// The slices of the alloca.
   ///
@@ -486,9 +487,9 @@ class AllocaSlices::partition_iterator
       advance();
   }
 
-  /// If the start offset of partition is not alignment,
+  /// If the start offset of partition is not aligned,
   /// we need to split it for record stackmaps.
-  void splitUnAlginment() {
+  void splitUnAlignment() {
     const uint64_t PointerSize = AS->PointerSize;
     assert(PointerSize > 0 && "Unexpected PointerSize!");
     if (!CJPipeline ||                                // Only for Cangjie
@@ -525,7 +526,7 @@ class AllocaSlices::partition_iterator
       P.BeginOffset = P.EndOffset;
       P.EndOffset = NextEndOffset;
       // If SJ == NextSJ, it means that SI, SJ have not changed in
-      // splitUnAlginment(), so there is no need to modify the value
+      // splitUnAlignment(), so there is no need to modify the value
       // of SI and SJ.
       if (P.SJ != NextSJ) {
         P.SI = P.SJ;
@@ -591,7 +592,7 @@ class AllocaSlices::partition_iterator
       if (P.SI == SE) {
         P.BeginOffset = P.EndOffset;
         P.EndOffset = MaxSplitSliceEndOffset;
-        splitUnAlginment();
+        splitUnAlignment();
         return;
       }
 
@@ -602,7 +603,7 @@ class AllocaSlices::partition_iterator
           !P.SI->isSplittable()) {
         P.BeginOffset = P.EndOffset;
         P.EndOffset = P.SI->beginOffset();
-        splitUnAlginment();
+        splitUnAlignment();
         return;
       }
     }
@@ -656,7 +657,7 @@ class AllocaSlices::partition_iterator
       P.EndOffset = P.SJ->beginOffset();
     }
 
-    splitUnAlginment();
+    splitUnAlignment();
   }
 
 public:
@@ -1181,8 +1182,7 @@ AllocaSlices::AllocaSlices(const DataLayout &DL, AllocaInst &AI)
   llvm::stable_sort(Slices);
 
   if (CJPipeline && !Slices.empty())
-    if (auto *STy = dyn_cast<StructType>(AI.getAllocatedType()))
-      extractGCPtrOffsets(DL, STy, 0);
+    extractGCPtrOffsets(DL, AI.getAllocatedType(), 0);
 }
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
@@ -3787,64 +3787,122 @@ static Type *stripAggregateTypeWrapping(const DataLayout &DL, Type *Ty) {
   return stripAggregateTypeWrapping(DL, InnerTy);
 }
 
-// Do recursively down through the last element in the sub-struct to find
-// all elements.
-static void getInnerTys(const DataLayout &DL, StructType *STy,
+// Recursively collect the inner element types covering [Offset, EndOffset) of
+// Ty (recursing through both StructType and ArrayType), inserting byte-array
+// padding for gaps or partial non-GC scalar slices. Returns false if the slice
+// would split through the middle of a GC pointer.
+static bool getInnerTys(const DataLayout &DL, Type *Ty,
                         SmallVectorImpl<Type *> &InnerTys, uint64_t Offset,
                         uint64_t EndOffset) {
-  const StructLayout *SL = DL.getStructLayout(STy);
-  while (Offset < EndOffset) {
-    unsigned Index = SL->getElementContainingOffset(Offset);
-    Type *ElementTy = STy->getElementType(Index);
+  assert(Offset < EndOffset && "Expected non-empty range!");
+  uint64_t TySize = DL.getTypeAllocSize(Ty).getFixedSize();
+  if (Offset == 0 && EndOffset == TySize) {
+    InnerTys.push_back(Ty);
+    return true;
+  }
+
+  if (auto *ATy = dyn_cast<ArrayType>(Ty)) {
+    Type *ElementTy = ATy->getElementType();
     uint64_t ElementSize = DL.getTypeAllocSize(ElementTy).getFixedSize();
-    // Insert alignment paddings.
-    if (Offset - SL->getElementOffset(Index) >= ElementSize) {
-      uint64_t NextOffset = (Index + 1 == STy->getNumElements())
-                                ? EndOffset
-                                : SL->getElementOffset(Index + 1);
-      InnerTys.push_back(ArrayType::get(Type::getInt8Ty(STy->getContext()),
-                                        NextOffset - Offset));
-      Offset = NextOffset;
-      continue;
-    }
-    if (isa<StructType>(ElementTy)) {
-      uint64_t ElementBegin = SL->getElementOffset(Index);
-      uint64_t ElementEnd = SL->getElementOffset(Index) + ElementSize;
-      if (ElementEnd > EndOffset) {
-        assert(Offset == ElementBegin);
-        getInnerTys(DL, dyn_cast<StructType>(ElementTy), InnerTys,
-                    Offset - ElementBegin, EndOffset - ElementBegin);
-        Offset = EndOffset;
-      } else if (ElementBegin < Offset) {
-        assert(ElementEnd <= EndOffset);
-        getInnerTys(DL, dyn_cast<StructType>(ElementTy), InnerTys,
-                    Offset - ElementBegin, ElementEnd - ElementBegin);
-        Offset = ElementEnd;
+    if (ElementSize == 0)
+      return false;
+    while (Offset < EndOffset) {
+      uint64_t ElemIdx = Offset / ElementSize;
+      uint64_t ElemStart = ElemIdx * ElementSize;
+      uint64_t ElemEnd = ElemStart + ElementSize;
+      if (Offset > ElemStart) {
+        uint64_t SubEnd = std::min(ElemEnd, EndOffset);
+        if (!getInnerTys(DL, ElementTy, InnerTys, Offset - ElemStart,
+                         SubEnd - ElemStart))
+          return false;
+        Offset = SubEnd;
+      } else if (EndOffset >= ElemEnd) {
+        uint64_t FullElems = (EndOffset - Offset) / ElementSize;
+        if (FullElems == 1)
+          InnerTys.push_back(ElementTy);
+        else
+          InnerTys.push_back(ArrayType::get(ElementTy, FullElems));
+        Offset += FullElems * ElementSize;
       } else {
+        if (!getInnerTys(DL, ElementTy, InnerTys, 0, EndOffset - ElemStart))
+          return false;
+        Offset = EndOffset;
+      }
+    }
+    return true;
+  }
+
+  if (auto *STy = dyn_cast<StructType>(Ty)) {
+    const StructLayout *SL = DL.getStructLayout(STy);
+    while (Offset < EndOffset) {
+      unsigned Index = SL->getElementContainingOffset(Offset);
+      // Skip zero-sized alignment members placed at Offset.
+      while (Index + 1 < STy->getNumElements() &&
+             SL->getElementOffset(Index) == Offset &&
+             DL.getTypeAllocSize(STy->getElementType(Index)).getFixedSize() == 0 &&
+             SL->getElementOffset(Index + 1) == Offset)
+        ++Index;
+
+      uint64_t ElementBegin = SL->getElementOffset(Index);
+      Type *ElementTy = STy->getElementType(Index);
+      uint64_t ElementSize = DL.getTypeAllocSize(ElementTy).getFixedSize();
+      uint64_t ElementEnd = ElementBegin + ElementSize;
+
+      // Insert alignment padding if Offset lies past the end of this element.
+      if (Offset >= ElementEnd) {
+        uint64_t NextOffset =
+            (Index + 1 == STy->getNumElements())
+                ? EndOffset
+                : std::min(EndOffset, SL->getElementOffset(Index + 1));
+        if (NextOffset <= Offset)
+          return false;
+        InnerTys.push_back(ArrayType::get(Type::getInt8Ty(STy->getContext()),
+                                          NextOffset - Offset));
+        Offset = NextOffset;
+        continue;
+      }
+
+      if (Offset == ElementBegin && ElementEnd <= EndOffset) {
         InnerTys.push_back(ElementTy);
         Offset = ElementEnd;
+      } else {
+        uint64_t SubEnd = std::min(ElementEnd, EndOffset);
+        if (!getInnerTys(DL, ElementTy, InnerTys, Offset - ElementBegin,
+                         SubEnd - ElementBegin))
+          return false;
+        Offset = SubEnd;
       }
-    } else {
-      InnerTys.push_back(ElementTy);
-      Offset += ElementSize;
     }
+    return true;
   }
+
+  // Leaf type partially sliced: never split through a GC pointer.
+  if (containsGCPtrType(Ty))
+    return false;
+  uint64_t PartialSize = EndOffset - Offset;
+  Type *I8Ty = Type::getInt8Ty(Ty->getContext());
+  InnerTys.push_back(PartialSize == 1 ? I8Ty
+                                      : static_cast<Type *>(
+                                            ArrayType::get(I8Ty, PartialSize)));
+  return true;
 }
 
-Type *AllocaSlices::constructPackedSubStruct(const DataLayout &DL,
-                                              StructType *STy, uint64_t Offset,
-                                              uint64_t Size) const {
-  if (!CJPipeline) {
+Type *AllocaSlices::constructPackedSubStruct(const DataLayout &DL, Type *Ty,
+                                             uint64_t Offset, uint64_t Size,
+                                             uint64_t BaseOffset) const {
+  if (!CJPipeline || Size == 0) {
     return nullptr;
   }
   uint64_t EndOffset = Offset + Size;
-  if (!containsGCPtr(Offset, EndOffset)) {
+  if (!containsGCPtr(BaseOffset + Offset, BaseOffset + EndOffset)) {
     return nullptr;
   }
   // 8: default vector size.
   SmallVector<Type *, 8> InnerTys;
-  getInnerTys(DL, STy, InnerTys, Offset, EndOffset);
-  StructType *SubTy = StructType::get(STy->getContext(), InnerTys, true);
+  if (!getInnerTys(DL, Ty, InnerTys, Offset, EndOffset)) {
+    return nullptr;
+  }
+  StructType *SubTy = StructType::get(Ty->getContext(), InnerTys, true);
   assert(Size == DL.getStructLayout(SubTy)->getSizeInBytes() &&
          "Size must be equal!");
   return SubTy;
@@ -3864,7 +3922,8 @@ Type *AllocaSlices::constructPackedSubStruct(const DataLayout &DL,
 /// Also, this is a best-effort routine. It is reasonable to give up and not
 /// return a type if necessary.
 Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
-                                     uint64_t Offset, uint64_t Size) const {
+                                     uint64_t Offset, uint64_t Size,
+                                     uint64_t BaseOffset) const {
   if (Offset == 0 && DL.getTypeAllocSize(Ty).getFixedSize() == Size)
     return stripAggregateTypeWrapping(DL, Ty);
   if (Offset > DL.getTypeAllocSize(Ty).getFixedSize() ||
@@ -3872,6 +3931,7 @@ Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
     return nullptr;
 
   if (isa<ArrayType>(Ty) || isa<VectorType>(Ty)) {
+    uint64_t OrigOffset = Offset;
     Type *ElementTy;
     uint64_t TyNumElements;
     if (auto *AT = dyn_cast<ArrayType>(Ty)) {
@@ -3885,6 +3945,8 @@ Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
       TyNumElements = VT->getNumElements();
     }
     uint64_t ElementSize = DL.getTypeAllocSize(ElementTy).getFixedSize();
+    if (ElementSize == 0)
+      return nullptr;
     uint64_t NumSkippedElements = Offset / ElementSize;
     if (NumSkippedElements >= TyNumElements)
       return nullptr;
@@ -3892,11 +3954,16 @@ Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
 
     // First check if we need to recurse.
     if (Offset > 0 || Size < ElementSize) {
-      // Bail if the partition ends in a different array element.
+      // If the partition crosses array element boundaries, try building a
+      // packed sub-struct for Cangjie GC pointer preservation.
       if ((Offset + Size) > ElementSize)
-        return nullptr;
+        return isa<ArrayType>(Ty)
+                   ? constructPackedSubStruct(DL, Ty, OrigOffset, Size,
+                                              BaseOffset)
+                   : nullptr;
       // Recurse through the element type trying to peel off offset bytes.
-      return getTypePartition(DL, ElementTy, Offset, Size);
+      return getTypePartition(DL, ElementTy, Offset, Size,
+                              BaseOffset + NumSkippedElements * ElementSize);
     }
     assert(Offset == 0);
 
@@ -3905,7 +3972,10 @@ Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
     assert(Size > ElementSize);
     uint64_t NumElements = Size / ElementSize;
     if (NumElements * ElementSize != Size)
-      return nullptr;
+      return isa<ArrayType>(Ty)
+                 ? constructPackedSubStruct(DL, Ty, OrigOffset, Size,
+                                            BaseOffset)
+                 : nullptr;
     return ArrayType::get(ElementTy, NumElements);
   }
 
@@ -3939,9 +4009,10 @@ Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
     // 2. Part of element(struct or padding)
     if ((Offset + Size) > ElementSize)
       return constructPackedSubStruct(
-          DL, STy, Offset + SL->getElementOffset(Index), Size);
+          DL, STy, Offset + SL->getElementOffset(Index), Size, BaseOffset);
     // Part of element(struct)
-    return getTypePartition(DL, ElementTy, Offset, Size);
+    return getTypePartition(DL, ElementTy, Offset, Size,
+                            BaseOffset + SL->getElementOffset(Index));
   }
   assert(Offset == 0);
 
@@ -3965,7 +4036,7 @@ Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
     // It's means that the EndOffset is in the middle of this element
     if (SL->getElementOffset(EndIndex) != EndOffset)
       return constructPackedSubStruct(
-          DL, STy, Offset + SL->getElementOffset(Index), Size);
+          DL, STy, Offset + SL->getElementOffset(Index), Size, BaseOffset);
 
     assert(Index < EndIndex);
     EE = STy->element_begin() + EndIndex;
@@ -3978,8 +4049,8 @@ Type *AllocaSlices::getTypePartition(const DataLayout &DL, Type *Ty,
   if (Size != SubSL->getSizeInBytes()) {
     // The sub-struct doesn't have quite the size needed. Construct the
     // sub-struct with padding.
-    return constructPackedSubStruct(DL, STy,
-                                    Offset + SL->getElementOffset(Index), Size);
+    return constructPackedSubStruct(
+        DL, STy, Offset + SL->getElementOffset(Index), Size, BaseOffset);
   }
 
   return SubTy;
@@ -4651,17 +4722,42 @@ AllocaInst *SROAPass::rewritePartition(AllocaInst &AI, AllocaSlices &AS,
   return NewAI;
 }
 
-void AllocaSlices::extractGCPtrOffsets(const DataLayout &DL, StructType *STy,
+void AllocaSlices::extractGCPtrOffsets(const DataLayout &DL, Type *Ty,
                                        uint64_t BaseOffset) {
-  uint32_t Idx = 0;
-  for (auto ElementTy : STy->elements()) {
-    uint64_t Offset = DL.getStructLayout(STy)->getElementOffset(Idx);
-    if (isGCPointerType(ElementTy)) {
-      GCPtrOffsets.push_back(BaseOffset + Offset);
-    } else if (isa<StructType>(ElementTy)) {
-      extractGCPtrOffsets(DL, cast<StructType>(ElementTy), BaseOffset + Offset);
+  if (isGCPointerType(Ty)) {
+    GCPtrOffsets.push_back(BaseOffset);
+    return;
+  }
+  if (auto *STy = dyn_cast<StructType>(Ty)) {
+    const StructLayout *SL = DL.getStructLayout(STy);
+    uint32_t Idx = 0;
+    for (Type *ElementTy : STy->elements()) {
+      uint64_t Offset = SL->getElementOffset(Idx);
+      extractGCPtrOffsets(DL, ElementTy, BaseOffset + Offset);
+      ++Idx;
     }
-    Idx++;
+    return;
+  }
+  if (auto *ATy = dyn_cast<ArrayType>(Ty)) {
+    Type *ElementTy = ATy->getElementType();
+    if (!containsGCPtrType(ElementTy))
+      return;
+    uint64_t ElementSize = DL.getTypeAllocSize(ElementTy).getFixedSize();
+    for (uint64_t Idx = 0, NumElems = ATy->getNumElements(); Idx < NumElems;
+         ++Idx) {
+      extractGCPtrOffsets(DL, ElementTy, BaseOffset + Idx * ElementSize);
+    }
+    return;
+  }
+  if (auto *VTy = dyn_cast<FixedVectorType>(Ty)) {
+    Type *ElementTy = VTy->getElementType();
+    if (!containsGCPtrType(ElementTy))
+      return;
+    uint64_t ElementSize = DL.getTypeAllocSize(ElementTy).getFixedSize();
+    for (uint64_t Idx = 0, NumElems = VTy->getNumElements(); Idx < NumElems;
+         ++Idx) {
+      extractGCPtrOffsets(DL, ElementTy, BaseOffset + Idx * ElementSize);
+    }
   }
 }
 
@@ -4852,40 +4948,54 @@ void SROAPass::clobberUse(Use &U) {
     }
 }
 
-/// Cangjie: extractGCPtrOffsets does not look inside ArrayType, so a struct
-/// that holds an array which may carry GC pointers must not be sliced. Arrays
-/// whose element type is sized and (recursively) ref-free are safe, except
-/// [N x i8], which is the erased generic carrier that may hold references.
-static bool isStructContainRefArray(Type *Ty) {
+/// Cangjie: bound per-alloca GC pointer offset tracking so huge arrays of
+/// GC pointers (e.g. [100000 x ptr addrspace(1)]) do not blow up compile time
+/// when extracting GCPtrOffsets. Ref-free arrays short-circuit in O(1).
+static constexpr uint64_t MaxCJGCPtrOffsets = 1024;
+
+static bool exceedsMaxCJGCPtrOffsets(Type *Ty, uint64_t &Count) {
+  if (Count > MaxCJGCPtrOffsets)
+    return true;
+  if (isGCPointerType(Ty)) {
+    ++Count;
+    return Count > MaxCJGCPtrOffsets;
+  }
+  if (auto *ST = dyn_cast<StructType>(Ty)) {
+    for (Type *ElemTy : ST->elements())
+      if (exceedsMaxCJGCPtrOffsets(ElemTy, Count))
+        return true;
+    return false;
+  }
   if (auto *AT = dyn_cast<ArrayType>(Ty)) {
     Type *ElemTy = AT->getElementType();
-    if (!ElemTy->isSized() || ElemTy->isIntegerTy(8) ||
-        containsGCPtrType(ElemTy))
+    if (!containsGCPtrType(ElemTy))
+      return false;
+    uint64_t ElemCount = 0;
+    if (exceedsMaxCJGCPtrOffsets(ElemTy, ElemCount))
       return true;
-    return isStructContainRefArray(ElemTy);
-  }
-  auto ST = dyn_cast<StructType>(Ty);
-  if (ST == nullptr) {
-    return false;
-  }
-  for (unsigned Index = 0; Index < ST->getNumElements(); Index++) {
-    if (isStructContainRefArray(ST->getStructElementType(Index))) {
+    uint64_t NumElems = AT->getNumElements();
+    if (ElemCount != 0 &&
+        (NumElems > MaxCJGCPtrOffsets ||
+         ElemCount > (MaxCJGCPtrOffsets - Count) / NumElems))
       return true;
-    }
+    Count += ElemCount * NumElems;
+    return Count > MaxCJGCPtrOffsets;
   }
-  return false;
-}
-
-/// Cangjie: true if \p Ty is, or (recursively) holds, any ArrayType.
-static bool isStructContainArray(Type *Ty) {
-  if (isa<ArrayType>(Ty))
-    return true;
-  auto *ST = dyn_cast<StructType>(Ty);
-  if (ST == nullptr)
-    return false;
-  for (Type *ElemTy : ST->elements())
-    if (isStructContainArray(ElemTy))
+  if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
+    Type *ElemTy = VT->getElementType();
+    if (!containsGCPtrType(ElemTy))
+      return false;
+    uint64_t ElemCount = 0;
+    if (exceedsMaxCJGCPtrOffsets(ElemTy, ElemCount))
       return true;
+    uint64_t NumElems = VT->getNumElements();
+    if (ElemCount != 0 &&
+        (NumElems > MaxCJGCPtrOffsets ||
+         ElemCount > (MaxCJGCPtrOffsets - Count) / NumElems))
+      return true;
+    Count += ElemCount * NumElems;
+    return Count > MaxCJGCPtrOffsets;
+  }
   return false;
 }
 
@@ -4911,16 +5021,10 @@ bool SROAPass::runOnAlloca(AllocaInst &AI) {
       DL.getTypeAllocSize(AT).getFixedSize() == 0)
     return false;
 
-  // Cangjie: getInnerTys/constructPackedSubStruct and splitUnAlginment do not
-  // look inside ArrayType, so a sliced partition of a struct that mixes an
-  // array with a GC pointer (e.g. { [4 x i32], ptr addrspace(1) }) can drop the
-  // pointer or trip the packed-size assert. Only slice array-bearing structs
-  // when the whole struct is GC-pointer-free, so GCPtrOffsets is always empty
-  // for them in splitAlloca.
-  if (CJPipeline && isa<StructType>(AT) &&
-      (isStructContainRefArray(AT) ||
-       (containsGCPtrType(AT) && isStructContainArray(AT)))) {
-    return false;
+  if (CJPipeline) {
+    uint64_t GCPtrCount = 0;
+    if (exceedsMaxCJGCPtrOffsets(AT, GCPtrCount))
+      return false;
   }
 
   bool Changed = false;
