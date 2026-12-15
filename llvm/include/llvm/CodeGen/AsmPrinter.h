@@ -708,9 +708,6 @@ public:
   /// Desc is a string saying what the encoding is specifying (e.g. "LSDA").
   void emitEncodingByte(unsigned Val, const char *Desc = nullptr) const;
 
-  /// Emit a magic number in EH table header when no callsites in function.
-  void EmitNoCallsiteEHHeader() const;
-
   /// Return the size of the encoding in bytes.
   unsigned GetSizeOfEncodedValue(unsigned Encoding) const;
 

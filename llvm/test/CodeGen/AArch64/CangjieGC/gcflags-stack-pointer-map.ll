@@ -21,8 +21,8 @@
 ; MACH: Contents of section __DATA_CONST,__cjgcflags:
 ; ELF: Contents of section cjmeta_gcflags:
 ; COFF: Contents of section .cjgcflg$m:
-; OFF-NEXT: {{[0-9a-f]+}} 01010101 434a4253 01000000 01000000
-; ON-NEXT: {{[0-9a-f]+}} 01010102 434a4253 01000000 01000000
+; OFF-NEXT: {{[0-9a-f]+}} 01010100 434a4253 01000000 01000000
+; ON-NEXT: {{[0-9a-f]+}} 01010101 434a4253 01000000 01000000
 
 define i8 addrspace(1)* @ref_ret(i8 addrspace(1)* %p) gc "cangjie" {
   ret i8 addrspace(1)* %p

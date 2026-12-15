@@ -760,8 +760,8 @@ void CJMetadataInfo::emitGCFlags() {
 
   // StackMaps always emits the stack-pointer columns.
   OS.emitIntValue(1, 1);
-  // Zero is reserved for legacy objects that infer the mode from byte 2.
-  OS.emitIntValue(EnableStackGrow ? 2 : 1, 1);
+  // V2 boolean stackGrowConfig: 0 = off, 1 = on.
+  OS.emitIntValue(EnableStackGrow ? 1 : 0, 1);
   OS.emitIntValue(0x53424A43, 4);
   OS.emitIntValue(1, 4);
   OS.emitIntValue(1, 4);

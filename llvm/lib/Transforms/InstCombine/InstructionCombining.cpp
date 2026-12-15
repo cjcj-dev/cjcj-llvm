@@ -3432,6 +3432,7 @@ static bool isCatchAll(EHPersonality Personality, Constant *TypeInfo) {
   case EHPersonality::GNU_C:
   case EHPersonality::GNU_C_SjLj:
   case EHPersonality::Rust:
+  case EHPersonality::Cangjie:
   case EHPersonality::Unknown:
     return false;
   case EHPersonality::GNU_Ada:
