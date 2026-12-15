@@ -47,19 +47,19 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 
 private:
-  void doObfuscation(GlobalVariable &G);
-  void doObfuscation(Function &F);
+  bool doObfuscation(GlobalVariable &G);
+  bool doObfuscation(Function &F);
   bool isPublicGlobal(const GlobalVariable &G);
   bool isPublicFunction(const Function &F);
   bool isStdFunction(const Function &F);
   bool needObfuse(const Function &F);
   bool needObfuse(const GlobalVariable &G);
-  void reorderFunctions(Module &M);
+  bool reorderFunctions(Module &M);
   void recordDebugInfo(const Module &M);
   void recordAllSymbols(const Module &M);
   void getCurrentPackage(const Module &M);
   std::string generateUniqueName(void);
-  void obfuscateDebugInfo(Module &M);
+  bool obfuscateDebugInfo(Module &M);
 
   const static int LIST_LENGTH = 'z' - 'a' + 1;
   int IndexList[LIST_LENGTH];

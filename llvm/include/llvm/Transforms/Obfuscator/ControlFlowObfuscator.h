@@ -31,9 +31,9 @@ private:
   std::vector<uint32_t> BlockFlagVec;
   std::vector<bool> PredisFlagVec;
 
-  void doBcfObfuse(Module &M);
+  bool doBcfObfuse(Module &M);
   void doIndBrObfuse(Module &M);
-  void doFltObfuse(Module &M);
+  bool doFltObfuse(Module &M);
 
   unsigned int getRandNum() const;
   void renameOperand(ValueToValueMapTy &TV, BasicBlock &TB);

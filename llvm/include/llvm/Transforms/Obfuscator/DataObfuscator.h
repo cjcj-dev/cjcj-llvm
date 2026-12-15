@@ -32,13 +32,13 @@ public:
 
 private:
   bool needObfuseString(GlobalVariable &G);
-  void stripGlobalString(Module &M);
+  bool stripGlobalString(Module &M);
   static StringRef getGlobalString(GlobalVariable &G);
   static bool cmpGlb(GlobalVariable *&FG, GlobalVariable *&SG);
   char *getGlobalStringData(GlobalVariable &G, unsigned int &Len);
   void replaceGlobalVariable(Module &M, GlobalVariable &G,
                              std::vector<std::unique_ptr<ObfVar>> &ObfGVec);
-  void doObfuseString(Module &M);
+  bool doObfuseString(Module &M);
   void addDecodeFunction(Module &M,
                          std::vector<std::unique_ptr<ObfVar>> &ObfGVec);
   void insertDecodeBlock(Module &M, Function &DecodeFunc, IRBuilder<> &Builder,
@@ -61,7 +61,7 @@ private:
                      std::vector<Value *> &CandidateValues);
   bool isImmCallArg(Instruction &I, unsigned int Index);
   void doObfuseConst(Function &F);
-  void doObfuseConst(Module &M);
+  bool doObfuseConst(Module &M);
   void recordInst(Value *V, std::vector<Value *> &CandidateValues);
   bool needObfuse(Instruction &I);
   bool isDominateValue(Instruction &I, Value &V);

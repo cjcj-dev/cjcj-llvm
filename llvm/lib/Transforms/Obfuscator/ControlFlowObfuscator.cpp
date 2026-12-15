@@ -564,7 +564,8 @@ void ControlFlowObfuscator::applyFema(Function &F) {
   return;
 }
 
-void ControlFlowObfuscator::doBcfObfuse(Module &M) {
+bool ControlFlowObfuscator::doBcfObfuse(Module &M) {
+  bool Changed = false;
   for (auto &F : M) {
     if (!needObfuse(F, "obf-cf-bogus")) {
       continue;
@@ -575,7 +576,9 @@ void ControlFlowObfuscator::doBcfObfuse(Module &M) {
     sortBasicBlock(F);
     // apply fema to the condition of indirect branchs
     applyFema(F);
+    Changed = true;
   }
+  return Changed;
 }
 
 void ControlFlowObfuscator::swapBlockSet(std::vector<uint32_t> &BV) {
@@ -1036,14 +1039,16 @@ void ControlFlowObfuscator::doFltObfuse(Function &F) {
   handleRegStack(F);
 }
 
-void ControlFlowObfuscator::doFltObfuse(Module &M) {
-  initializeLowerSwitchLegacyPassPass(*PassRegistry::getPassRegistry());
+bool ControlFlowObfuscator::doFltObfuse(Module &M) {
+  bool Changed = false;
   for (auto &F : M) {
     if (!needObfuse(F, "obf-cf-flatten")) {
       continue;
     }
     doFltObfuse(F);
+    Changed = true;
   }
+  return Changed;
 }
 
 bool ControlFlowObfuscator::needObfuse(Function &F, std::string Owner) {
@@ -1058,11 +1063,12 @@ bool ControlFlowObfuscator::needObfuse(Function &F, std::string Owner) {
 PreservedAnalyses ControlFlowObfuscator::run(Module &M,
                                              ModuleAnalysisManager &AM) {
   this->ObfConfig = AM.getResult<ObfConfigAnalysis>(M);
+  bool Changed = false;
   if (EnableConfigBcf)
-    doBcfObfuse(M);
+    Changed |= doBcfObfuse(M);
 
   if (EnableConfigFlatten)
-    doFltObfuse(M);
+    Changed |= doFltObfuse(M);
 
-  return PreservedAnalyses::all();
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

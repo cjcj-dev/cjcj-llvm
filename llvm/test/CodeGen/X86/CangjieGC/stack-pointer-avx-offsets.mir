@@ -1,0 +1,82 @@
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -mattr=+avx2 --cangjie-pipeline \
+# RUN:   -run-pass=cangjie-stack-pointer-inserter -verify-machineinstrs -o - %s \
+# RUN:   | FileCheck %s
+#
+# Verify CJStackPointerInserter handles AVX2 VMOV* stack loads and stores at
+# both zero and non-zero offsets via register-class / MMO width queries:
+# - Non-zero-offset VMOVUPSYmr (32B) at +0 clears tracked SP at +8 AND +24
+#   while preserving a disjoint tracked SP at +32.
+# - Non-zero-offset VMOVDQUYrm (32B) at +32 does not push %stack.1 into
+#   UnknownLoadFIs or falsely keep an overwritten slot at +0 live.
+
+--- |
+  target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+  target triple = "x86_64-unknown-linux-gnu"
+
+  declare void @CJ_MCC_NewObjectFast() #0
+
+  define i64 @avx2_vmovupsy_clears_32b_preserves_disjoint(i64* %p, <4 x i64> %v) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  define i64 @avx2_nonzero_vmovdquy_load_not_unknown(i64* %p) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
+  attributes #0 = { "cj-runtime" }
+...
+---
+name:            avx2_vmovupsy_clears_32b_preserves_disjoint
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+  - { reg: '$ymm0', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 64, alignment: 32 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi, $ymm0
+
+    ; Tracked SP at +8, +24, +32. VMOVUPSYmr writes 32B [0, 32) -> clears +8
+    ; and +24, preserves +32.
+    ; CHECK-LABEL: name: avx2_vmovupsy_clears_32b_preserves_disjoint
+    ; CHECK: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 64, %stack.0, 32, csr_64
+    MOV64mr %stack.0, 1, $noreg, 8, $noreg, $rdi :: (store (s64) into %stack.0 + 8)
+    MOV64mr %stack.0, 1, $noreg, 24, $noreg, $rdi :: (store (s64) into %stack.0 + 24)
+    MOV64mr %stack.0, 1, $noreg, 32, $noreg, killed renamable $rdi :: (store (s64) into %stack.0 + 32)
+    VMOVUPSYmr %stack.0, 1, $noreg, 0, $noreg, killed renamable $ymm0 :: (store (s256) into %stack.0)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    renamable $rax = MOV64rm %stack.0, 1, $noreg, 8, $noreg :: (load (s64) from %stack.0 + 8)
+    renamable $rcx = MOV64rm %stack.0, 1, $noreg, 24, $noreg :: (load (s64) from %stack.0 + 24)
+    renamable $rdx = MOV64rm %stack.0, 1, $noreg, 32, $noreg :: (load (s64) from %stack.0 + 32)
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rcx, implicit-def dead $eflags
+    renamable $rax = ADD64rr killed renamable $rax, killed renamable $rdx, implicit-def dead $eflags
+    RET 0, $rax
+...
+---
+name:            avx2_nonzero_vmovdquy_load_not_unknown
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 64, alignment: 32 }
+  - { id: 1, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+
+    ; %stack.0 holds a dead SP at +0; after STATEPOINT only a non-zero-offset
+    ; VMOVDQUYrm at +32 reads %stack.0. Because VMOVDQUYrm is recognized as a
+    ; non-pointer load, %stack.0 is NOT added to UnknownLoadFIs and only the
+    ; control slot %stack.1 is recorded at STATEPOINT.
+    ; CHECK-LABEL: name: avx2_nonzero_vmovdquy_load_not_unknown
+    ; CHECK: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 8, %stack.1, 0, csr_64
+    MOV64mr %stack.0, 1, $noreg, 0, $noreg, $rdi :: (store (s64) into %stack.0)
+    MOV64mr %stack.1, 1, $noreg, 0, $noreg, killed renamable $rdi :: (store (s64) into %stack.1)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+    dead renamable $ymm0 = VMOVDQUYrm %stack.0, 1, $noreg, 32, $noreg :: (load (s256) from %stack.0 + 32)
+    renamable $rax = MOV64rm %stack.1, 1, $noreg, 0, $noreg :: (load (s64) from %stack.1)
+    RET 0, $rax
+...

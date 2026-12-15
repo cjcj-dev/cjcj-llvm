@@ -2282,7 +2282,7 @@ unsigned AArch64InstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
       MemBytes = 4;
       break;
     case AArch64::LDRXui:
-    case AArch64::LDRQui:
+    case AArch64::LDRDui:
       MemBytes = 8;
       break;
     case AArch64::LDRBui:
@@ -2291,7 +2291,7 @@ unsigned AArch64InstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
     case AArch64::LDRHui:
       MemBytes = 2;
       break;
-    case AArch64::LDRDui:
+    case AArch64::LDRQui:
       MemBytes = 16;
       break;
     }
@@ -2336,7 +2336,7 @@ unsigned AArch64InstrInfo::isStoreToStackSlot(const MachineInstr &MI,
       MemBytes = 4;
       break;
     case AArch64::STRXui:
-    case AArch64::STRQui:
+    case AArch64::STRDui:
     case AArch64::LDR_PXI:
     case AArch64::STR_PXI:
       MemBytes = 8;
@@ -2347,7 +2347,7 @@ unsigned AArch64InstrInfo::isStoreToStackSlot(const MachineInstr &MI,
     case AArch64::STRHui:
       MemBytes = 2;
       break;
-    case AArch64::STRDui:
+    case AArch64::STRQui:
       MemBytes = 16;
       break;
     }

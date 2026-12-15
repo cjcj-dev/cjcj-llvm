@@ -309,38 +309,177 @@ public:
     return -1;
   }
 
-  unsigned getCorrectedStackSlotBytes(const TargetInstrInfo *TII,
-                                      const MachineInstr &MI,
-                                      unsigned ReportedBytes) const {
-    if (Target.isAArch64()) {
-      // AArch64InstrInfo swaps Q (16B) and D (8B) widths in isStoreToStackSlot
-      // and isLoadFromStackSlot; normalize to true architectural widths here.
-      StringRef OpcName = TII->getName(MI.getOpcode());
-      if (OpcName == "STRQui" || OpcName == "LDRQui")
-        return 16;
-      if (OpcName == "STRDui" || OpcName == "LDRDui")
-        return 8;
+  static bool isNonPointerLoad(const MachineInstr &MI,
+                               const MachineFunction &MF,
+                               const TargetRegisterInfo *TRI) {
+    if (MI.mayStore() || MI.isCall() || MI.isInlineAsm())
+      return false;
+    // A sub-8-byte load (including sign/zero-extending loads into 64-bit GPRs)
+    // cannot load an 8-byte pointer.
+    if (MI.hasOneMemOperand()) {
+      const MachineMemOperand *MMO = *MI.memoperands_begin();
+      if (MMO->getMemoryType().isValid() && MMO->getSize() < 8)
+        return true;
     }
-    return ReportedBytes;
+    // Any load whose explicit defs lie strictly outside the pointer register
+    // class (e.g. XMM/YMM/ZMM, scalar FP, mask regs, sub-64-bit GPRs, or
+    // AArch64 W/B/H/S/D/Q) is a non-pointer load.
+    const TargetRegisterClass *PointerRC = TRI->getPointerRegClass(MF);
+    bool HasExplicitRegDef = false;
+    for (const MachineOperand &MO : MI.defs()) {
+      if (MO.isImplicit() || !MO.isReg() || !MO.getReg())
+        continue;
+      HasExplicitRegDef = true;
+      if (PointerRC->contains(MO.getReg()))
+        return false;
+    }
+    return HasExplicitRegDef;
   }
 
-  static bool isKnownNonPointerX86Load(StringRef OpcName) {
-    return OpcName.startswith("MOV8rm") || OpcName.startswith("MOV16rm") ||
-           OpcName.startswith("MOV32rm") || OpcName.startswith("MOVZX") ||
-           OpcName.startswith("MOVSX") || OpcName.startswith("MOVSSrm") ||
-           OpcName.startswith("MOVAPSrm") || OpcName.startswith("MOVUPSrm") ||
-           OpcName.startswith("MOVAPDrm") || OpcName.startswith("MOVUPDrm") ||
-           OpcName.startswith("MOVDQArm") || OpcName.startswith("MOVDQUrm");
+  static bool findConstantX86FIAddr(const MachineInstr &MI, unsigned &BaseIdx,
+                                    int &FI, int64_t &Offset) {
+    for (unsigned Idx = 0; Idx + 4 < MI.getNumOperands(); ++Idx) {
+      if (MI.getOperand(Idx).isFI() && MI.getOperand(Idx + 1).isImm() &&
+          MI.getOperand(Idx + 1).getImm() == 1 &&
+          MI.getOperand(Idx + 2).isReg() && !MI.getOperand(Idx + 2).getReg() &&
+          MI.getOperand(Idx + 3).isImm() && MI.getOperand(Idx + 4).isReg() &&
+          !MI.getOperand(Idx + 4).getReg()) {
+        BaseIdx = Idx;
+        FI = MI.getOperand(Idx).getIndex();
+        Offset = MI.getOperand(Idx + 3).getImm();
+        return true;
+      }
+    }
+    return false;
   }
 
-  static bool isKnownNonPointerAArch64Load(StringRef OpcName) {
-    return OpcName == "LDPWi" || OpcName == "LDNPWi" || OpcName == "LDPQi" ||
-           OpcName == "LDNPQi" || OpcName == "LDPDi" || OpcName == "LDNPDi" ||
-           OpcName == "LDPSi" || OpcName == "LDNPSi" || OpcName == "LDRWui" ||
-           OpcName == "LDRHui" || OpcName == "LDRBui" || OpcName == "LDRQui" ||
-           OpcName == "LDRSui" || OpcName == "LDRDui" || OpcName == "LDURWi" ||
-           OpcName == "LDURHi" || OpcName == "LDURBi" || OpcName == "LDURQi" ||
-           OpcName == "LDURSi" || OpcName == "LDURDi";
+  bool extractConstantFIStackAccess(const MachineFunction &MF,
+                                    const TargetInstrInfo *TII,
+                                    const TargetRegisterInfo *TRI,
+                                    const MachineInstr &MI, int &FI,
+                                    int64_t &Offset, unsigned &Width) const {
+    if (MI.mayLoad() && !MI.mayStore() &&
+        TII->isLoadFromStackSlot(MI, FI, Width) && Width > 0) {
+      Offset = 0;
+      return true;
+    }
+    if (MI.mayStore() && !MI.mayLoad() &&
+        TII->isStoreToStackSlot(MI, FI, Width) && Width > 0) {
+      Offset = 0;
+      return true;
+    }
+    if (Target.isAArch64()) {
+      SmallVector<const MachineOperand *, 1> Bases;
+      bool Scalable = false;
+      if (TII->getMemOperandsWithOffsetWidth(MI, Bases, Offset, Scalable, Width,
+                                             TRI) &&
+          !Scalable && Bases.size() == 1 && Bases[0]->isFI() && Width > 0) {
+        FI = Bases[0]->getIndex();
+        return true;
+      }
+      return false;
+    }
+    if (Target.isX86()) {
+      unsigned BaseIdx = 0;
+      if (!findConstantX86FIAddr(MI, BaseIdx, FI, Offset))
+        return false;
+      if (MI.hasOneMemOperand()) {
+        const MachineMemOperand *MMO = *MI.memoperands_begin();
+        if (MMO->getMemoryType().isValid() && MMO->getSize() > 0) {
+          Width = static_cast<unsigned>(MMO->getSize());
+          return true;
+        }
+      }
+      auto InferRegOpWidth = [&](unsigned OpIdx) -> unsigned {
+        if (OpIdx >= MI.getNumExplicitOperands() ||
+            !MI.getOperand(OpIdx).isReg() || !MI.getOperand(OpIdx).getReg())
+          return 0;
+        if (const TargetRegisterClass *RC =
+                TII->getRegClass(MI.getDesc(), OpIdx, TRI, MF))
+          return TRI->getSpillSize(*RC);
+        const TargetRegisterClass *MinRC =
+            TRI->getMinimalPhysRegClass(MI.getOperand(OpIdx).getReg());
+        return MinRC ? TRI->getRegSizeInBits(*MinRC) / 8 : 0;
+      };
+      if (MI.mayStore() && !MI.mayLoad() && BaseIdx == 0) {
+        Width = InferRegOpWidth(5);
+        if (Width > 0)
+          return true;
+        if (MI.getNumExplicitOperands() >= 6 && MI.getOperand(5).isImm()) {
+          StringRef Op = TII->getName(MI.getOpcode());
+          Width = StringSwitch<unsigned>(Op)
+                      .Case("MOV8mi", 1)
+                      .Case("MOV16mi", 2)
+                      .Case("MOV32mi", 4)
+                      .Case("MOV64mi32", 8)
+                      .Default(0);
+          return Width > 0;
+        }
+      } else if (MI.mayLoad() && !MI.mayStore() && BaseIdx >= 1) {
+        Width = InferRegOpWidth(0);
+        return Width > 0;
+      }
+    }
+    return false;
+  }
+
+  bool isKnownNonPointerStore(const MachineFunction &MF,
+                              const TargetInstrInfo *TII,
+                              const TargetRegisterInfo *TRI,
+                              const MachineInstr &MI, StringRef Op) const {
+    if (!MI.mayStore() || MI.mayLoad() || MI.isCall() || MI.isInlineAsm() ||
+        MI.getNumExplicitDefs() != 0)
+      return false;
+    const TargetRegisterClass *PointerRC = TRI->getPointerRegClass(MF);
+    int FI = 0;
+    unsigned MemBytes = 0;
+    if (unsigned SrcReg = TII->isStoreToStackSlot(MI, FI, MemBytes))
+      return !PointerRC->contains(SrcReg);
+    if (Target.isX86()) {
+      unsigned BaseIdx = 0;
+      int64_t Offset = 0;
+      if (findConstantX86FIAddr(MI, BaseIdx, FI, Offset) && BaseIdx == 0 &&
+          MI.getNumExplicitOperands() >= 6) {
+        bool AllNonPtr = true;
+        for (unsigned I = 5, E = MI.getNumExplicitOperands(); I < E; ++I) {
+          const MachineOperand &MO = MI.getOperand(I);
+          if (MO.isImm())
+            continue;
+          if (!MO.isReg() || (MO.getReg() && PointerRC->contains(MO.getReg()))) {
+            AllNonPtr = false;
+            break;
+          }
+        }
+        if (AllNonPtr)
+          return true;
+      }
+    } else if (Target.isAArch64()) {
+      SmallVector<const MachineOperand *, 1> Bases;
+      int64_t Offset = 0;
+      unsigned Width = 0;
+      bool Scalable = false;
+      if (TII->getMemOperandsWithOffsetWidth(MI, Bases, Offset, Scalable, Width,
+                                             TRI) &&
+          !Scalable && Bases.size() == 1 && Bases[0]->isFI() && Width > 0) {
+        bool AllNonPtr = true;
+        for (unsigned I = 0, E = MI.getNumExplicitOperands(); I < E; ++I) {
+          const MachineOperand &MO = MI.getOperand(I);
+          if (&MO == Bases[0])
+            break;
+          if (!MO.isReg() || (MO.getReg() && PointerRC->contains(MO.getReg()))) {
+            AllNonPtr = false;
+            break;
+          }
+        }
+        if (AllNonPtr)
+          return true;
+      }
+    }
+    return StringSwitch<bool>(Op)
+        .Cases("MOV8mr", "MOV16mr", "MOV32mr", "MOV8mi", "MOV16mi", "MOV32mi",
+               true)
+        .Cases("STRBBui", "STRHHui", "STRWui", "STPWi", "STNPWi", true)
+        .Default(false);
   }
 
   // Decode 8-byte stack-slot loads uniformly for both forward SP propagation
@@ -348,7 +487,8 @@ public:
   // non-zero offset MOV64rm / CMOV64rm / LDRXui / LDURXi, AArch64 pair loads
   // LDPXi / LDNPXi (both lanes), and records any unrecognized FI load in
   // UnknownLoadFIs so backward liveness conservatively preserves active slots.
-  void decodeStackLoads(const TargetInstrInfo *TII, const MachineInstr &MI,
+  void decodeStackLoads(const MachineFunction &MF, const TargetInstrInfo *TII,
+                        const TargetRegisterInfo *TRI, const MachineInstr &MI,
                         SmallVectorImpl<StackSlotAccess> &Loads,
                         SmallVectorImpl<int> &UnknownLoadFIs) const {
     if (!MI.mayLoad() || MI.isDebugOrPseudoInstr() ||
@@ -358,7 +498,8 @@ public:
     int FI = 0;
     unsigned MemBytes = 0;
     if (TII->isLoadFromStackSlot(MI, FI, MemBytes)) {
-      if (getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
+      if (MemBytes == 8 &&
+          TRI->getPointerRegClass(MF)->contains(getLoadReg(MI))) {
         Loads.push_back({FI, getLoadStackOffset(MI), getLoadReg(MI),
                          MI.getOperand(0).isDead()});
       }
@@ -413,23 +554,12 @@ public:
                            MI.getOperand(0).isDead()});
           continue;
         }
-        if (isKnownNonPointerX86Load(OpcName)) {
-          bool MatchedConst = false;
-          for (unsigned Idx = 0; Idx + 4 < MI.getNumOperands(); ++Idx) {
-            if (MI.getOperand(Idx).isFI() &&
-                MI.getOperand(Idx).getIndex() == LoadFI &&
-                MI.getOperand(Idx + 1).isImm() &&
-                MI.getOperand(Idx + 1).getImm() == 1 &&
-                MI.getOperand(Idx + 2).isReg() &&
-                MI.getOperand(Idx + 2).getReg() == 0 &&
-                MI.getOperand(Idx + 3).isImm() &&
-                MI.getOperand(Idx + 4).isReg() &&
-                MI.getOperand(Idx + 4).getReg() == 0) {
-              MatchedConst = true;
-              break;
-            }
-          }
-          if (MatchedConst)
+        if (isNonPointerLoad(MI, MF, TRI)) {
+          unsigned BaseIdx = 0;
+          int AddrFI = 0;
+          int64_t Offset = 0;
+          if (findConstantX86FIAddr(MI, BaseIdx, AddrFI, Offset) &&
+              AddrFI == LoadFI)
             continue;
         }
       } else if (Target.isAArch64()) {
@@ -461,7 +591,7 @@ public:
                            MI.getOperand(0).isDead()});
           continue;
         }
-        if (isKnownNonPointerAArch64Load(OpcName))
+        if (isNonPointerLoad(MI, MF, TRI))
           continue;
       }
       UnknownLoadFIs.push_back(LoadFI);
@@ -480,7 +610,7 @@ public:
     int FI = 0;
     unsigned MemBytes = 0;
     if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
-      if (getCorrectedStackSlotBytes(TII, MI, MemBytes) == 8) {
+      if (MemBytes == 8) {
         Stores.push_back({FI, getStoreStackOffset(MI), getStoreReg(MI), false});
       }
       return;
@@ -832,6 +962,19 @@ private:
     return true;
   }
 
+  static bool overlapsTrackedSlot(int FI, int64_t AccessByteOff,
+                                  unsigned MemBytes,
+                                  const SetVector<SPType *> &Tmp) {
+    return any_of(Tmp, [FI, AccessByteOff, MemBytes](SPType *SP) {
+      auto *Slot = dyn_cast<SlotSPType>(SP);
+      if (!Slot || Slot->getSlot().first != FI)
+        return false;
+      int64_t SlotByteOff = Slot->getSlot().second;
+      return SlotByteOff < AccessByteOff + static_cast<int64_t>(MemBytes) &&
+             SlotByteOff + 8 > AccessByteOff;
+    });
+  }
+
   void transferLoad(const MachineInstr &MI, StringRef Op,
                     const SetVector<SPType *> &Tmp, bool ReadsReg,
                     SmallSet<Register, 2> &Produced) {
@@ -841,15 +984,27 @@ private:
     bool Word = Folded || Op == "MOV64rm" || Op == "LDRXui" || Op == "LDURXi";
     bool Pair = Op == "LDPXi" || Op == "LDNPXi";
     if (!Word && !Pair) {
-      // This includes loads into SIMD registers, even when the target calls
-      // them stack-slot reloads or their MMO happens to be pointer-sized.
-      if (ReadsReg || touchesTrackedFI(MI, Tmp))
+      // Loads into non-pointer registers (including SSE/AVX/AVX-512/NEON) are
+      // precise when they neither dereference a tracked register nor overlap a
+      // tracked stack-pointer slot.
+      if (ReadsReg) {
         Precise = false;
+        return;
+      }
+      int FI = 0;
+      int64_t Offset = 0;
+      unsigned Width = 0;
+      if (extractConstantFIStackAccess(MF, TII, TRI, MI, FI, Offset, Width)) {
+        if (overlapsTrackedSlot(FI, Offset, Width, Tmp))
+          Precise = false;
+      } else if (touchesTrackedFI(MI, Tmp)) {
+        Precise = false;
+      }
       return;
     }
     SmallVector<StackSlotAccess, 2> Loads;
     SmallVector<int, 2> UnknownLoadFIs;
-    decodeStackLoads(TII, MI, Loads, UnknownLoadFIs);
+    decodeStackLoads(MF, TII, TRI, MI, Loads, UnknownLoadFIs);
     for (int FI : UnknownLoadFIs)
       if (hasTrackedFI(FI, Tmp))
         Precise = false;
@@ -903,24 +1058,19 @@ private:
         Precise = false;
     } else {
       // An opaque write (including a read-modify-write) can copy or
-      // transform a pointer. Only a known scalar overwrite is harmless.
-      bool Narrow =
-          StringSwitch<bool>(Op)
-              .Cases("MOV8mr", "MOV16mr", "MOV32mr", "MOV8mi", "MOV16mi",
-                     "MOV32mi", true)
-              .Cases("STRBBui", "STRHHui", "STRWui", "STPWi", "STNPWi", true)
-              .Default(false);
-      if (!Narrow || ReadsReg)
+      // transform a pointer. Non-pointer stack stores (SSE/AVX/AVX-512/NEON/FP
+      // and narrow scalars) without tracked register inputs remain precise.
+      if (ReadsReg || !isKnownNonPointerStore(MF, TII, TRI, MI, Op))
         Precise = false;
     }
 
     int FI = 0;
+    int64_t Offset = 0;
     unsigned MemBytes = 0;
-    if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
-      eraseOverlappingSlots(FI, getStoreStackOffset(MI),
-                            getCorrectedStackSlotBytes(TII, MI, MemBytes), Tmp);
+    if (extractConstantFIStackAccess(MF, TII, TRI, MI, FI, Offset, MemBytes)) {
+      eraseOverlappingSlots(FI, Offset, MemBytes, Tmp);
     } else {
-      invalidateStoredSlots(MI, Op, Tmp);
+      invalidateStoredSlots(MI, Tmp);
     }
   }
 
@@ -1002,43 +1152,13 @@ private:
   }
 
   // Maintain the legacy statepoint locations even after precision was lost.
-  // Kill only the fields covered by a constant-address overwrite.
-  void invalidateStoredSlots(const MachineInstr &MI, StringRef Op,
-                             SetVector<SPType *> &Tmp) {
+  // Any constant-address FI store is already handled by
+  // extractConstantFIStackAccess; remaining FI stores have dynamic offsets.
+  void invalidateStoredSlots(const MachineInstr &MI, SetVector<SPType *> &Tmp) {
     for (const MachineOperand &MO : MI.operands()) {
       if (!MO.isFI())
         continue;
       int FI = MO.getIndex();
-      if (Target.isX86() && MI.getOperand(0).isFI() &&
-          MI.getNumOperands() >= 5 && MI.getOperand(1).isImm() &&
-          MI.getOperand(1).getImm() == 1 && MI.getOperand(2).isReg() &&
-          !MI.getOperand(2).getReg() && MI.getOperand(3).isImm() &&
-          MI.getOperand(4).isReg() && !MI.getOperand(4).getReg()) {
-        unsigned Width =
-            StringSwitch<unsigned>(Op)
-                .Cases("MOV8mi", "MOV8mr", 1)
-                .Cases("MOV16mi", "MOV16mr", 2)
-                .Cases("MOV32mi", "MOV32mr", "MOVSSmr", 4)
-                .Cases("MOVSDmr", "MOV64mr", "MOV64mi32", 8)
-                .Cases("MOVAPSmr", "MOVUPSmr", "MOVAPDmr", "MOVUPDmr", 16)
-                .Cases("MOVDQAmr", "MOVDQUmr", 16)
-                .Default(0);
-        if (Width) {
-          eraseOverlappingSlots(FI, MI.getOperand(3).getImm(), Width, Tmp);
-          continue;
-        }
-      } else if (Target.isAArch64()) {
-        SmallVector<const MachineOperand *, 1> Bases;
-        int64_t Offset;
-        unsigned Width;
-        bool Scalable;
-        if (TII->getMemOperandsWithOffsetWidth(MI, Bases, Offset, Scalable,
-                                               Width, TRI) &&
-            !Scalable && Bases.size() == 1 && Bases[0] == &MO && Width) {
-          eraseOverlappingSlots(FI, Offset, Width, Tmp);
-          continue;
-        }
-      }
       // With a dynamic offset an apparent overwrite might miss a live slot.
       if (hasTrackedFI(FI, Tmp)) {
         Precise = false;
@@ -1183,7 +1303,7 @@ public:
     if (MI.mayLoad()) {
       SmallVector<StackSlotAccess, 2> Loads;
       SmallVector<int, 2> UnknownLoadFIs;
-      decodeStackLoads(TII, MI, Loads, UnknownLoadFIs);
+      decodeStackLoads(MF, TII, TRI, MI, Loads, UnknownLoadFIs);
       for (const StackSlotAccess &L : Loads) {
         int FI = L.FI;
         int ByteOff = L.ByteOffset;

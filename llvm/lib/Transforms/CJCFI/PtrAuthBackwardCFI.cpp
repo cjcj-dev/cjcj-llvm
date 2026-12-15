@@ -25,5 +25,5 @@ PreservedAnalyses PtrAuthBackwardCFI::run(Module &M,
                                           ModuleAnalysisManager &AM) {
   M.setModuleFlag(Module::ModFlagBehavior::Override, "sign-return-address",
                   ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(M.getContext()), 1)));
-  return PreservedAnalyses::all();
+  return PreservedAnalyses::none();
 }

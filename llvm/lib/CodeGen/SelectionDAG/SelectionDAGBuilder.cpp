@@ -10315,6 +10315,18 @@ findArgumentCopyElisionCandidates(const DataLayout &DL,
   }
 }
 
+static bool containsGCPtrType(const Type *Ty) {
+  if (const auto *PT = dyn_cast<PointerType>(Ty))
+    return PT->getAddressSpace() == 1;
+  if (const auto *ST = dyn_cast<StructType>(Ty))
+    return any_of(ST->elements(), containsGCPtrType);
+  if (const auto *AT = dyn_cast<ArrayType>(Ty))
+    return containsGCPtrType(AT->getElementType());
+  if (const auto *VT = dyn_cast<VectorType>(Ty))
+    return containsGCPtrType(VT->getElementType());
+  return false;
+}
+
 /// Try to elide argument copies from memory into a local alloca. Succeeds if
 /// ArgVal is a load from a suitable fixed stack object.
 static void tryToElideArgumentCopy(
@@ -10355,9 +10367,9 @@ static void tryToElideArgumentCopy(
                       << DebugStr(MFI.getObjectAlign(FixedIndex)) << ")\n");
     return;
   }
-  if (CJPipeline && AI->getAllocatedType()->isStructTy()) {
-    LLVM_DEBUG(dbgs() << "  argument copy elision failed: alloca type is a "
-                         "struct\n");
+  if (CJPipeline && containsGCPtrType(AI->getAllocatedType())) {
+    LLVM_DEBUG(dbgs() << "  argument copy elision failed: alloca type contains "
+                         "a GC pointer\n");
     return;
   }
 

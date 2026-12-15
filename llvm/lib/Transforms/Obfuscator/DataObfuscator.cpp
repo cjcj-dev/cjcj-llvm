@@ -117,7 +117,8 @@ bool DataObfuscator::cmpGlb(GlobalVariable *&FG, GlobalVariable *&SG) {
   return F.compare(S) < 0;
 }
 
-void DataObfuscator::stripGlobalString(Module &M) {
+bool DataObfuscator::stripGlobalString(Module &M) {
+  bool Changed = false;
   std::list<GlobalVariable *> GvList;
   for (auto &G : M.globals()) {
     if (needObfuseString(G))
@@ -137,8 +138,10 @@ void DataObfuscator::stripGlobalString(Module &M) {
           ConstantExpr::getPointerCast(GV1, GV2->getType()));
       IG = GvList.erase(IG);
       GV2->eraseFromParent();
+      Changed = true;
     }
   }
+  return Changed;
 }
 
 void DataObfuscator::replaceGlobalVariable(
@@ -181,7 +184,7 @@ void DataObfuscator::replaceGlobalVariable(
   G.replaceAllUsesWith(Replace);
 }
 
-void DataObfuscator::doObfuseString(Module &M) {
+bool DataObfuscator::doObfuseString(Module &M) {
   std::vector<GlobalVariable *> GVec;
   std::vector<std::unique_ptr<ObfVar>> ObfGVec;
   for (auto &G : M.globals()) {
@@ -198,8 +201,11 @@ void DataObfuscator::doObfuseString(Module &M) {
     OV->ObfVar->setName(OV->ReplaceName);
   }
 
-  if (ObfGVec.size() != 0)
+  if (ObfGVec.size() != 0) {
     addDecodeFunction(M, ObfGVec);
+    return true;
+  }
+  return false;
 }
 
 void DataObfuscator::doDecode(LLVMContext &CTX, Value &V, IRBuilder<> &Builder,
@@ -736,7 +742,8 @@ void DataObfuscator::doObfuseConst(Function &F) {
   FunctionLocalVariables.clear();
 }
 
-void DataObfuscator::doObfuseConst(Module &M) {
+bool DataObfuscator::doObfuseConst(Module &M) {
+  bool Changed = false;
   for (auto &F : M) {
     if (F.isDeclaration() || F.hasAvailableExternallyLinkage() != 0)
       continue;
@@ -744,17 +751,20 @@ void DataObfuscator::doObfuseConst(Module &M) {
     if (!this->ObfConfig->needObfuse(FName, "obf-const"))
       continue;
     doObfuseConst(F);
+    Changed = true;
   }
+  return Changed;
 }
 
 PreservedAnalyses DataObfuscator::run(Module &M, ModuleAnalysisManager &AM) {
   this->ObfConfig = AM.getResult<ObfConfigAnalysis>(M);
+  bool Changed = false;
   if (EnableConfigObfString) {
-    stripGlobalString(M);
-    doObfuseString(M);
+    Changed |= stripGlobalString(M);
+    Changed |= doObfuseString(M);
   }
   if (EnableConfigObfConst) {
-    doObfuseConst(M);
+    Changed |= doObfuseConst(M);
   }
-  return PreservedAnalyses::all();
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

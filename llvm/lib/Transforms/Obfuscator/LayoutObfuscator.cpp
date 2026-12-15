@@ -252,9 +252,9 @@ std::string LayoutObfuscator::generateUniqueName(void) {
   }
 }
 
-void LayoutObfuscator::doObfuscation(GlobalVariable &G) {
+bool LayoutObfuscator::doObfuscation(GlobalVariable &G) {
   if (!needObfuse(G)) {
-    return;
+    return false;
   }
 
   std::string NewName;
@@ -272,6 +272,7 @@ void LayoutObfuscator::doObfuscation(GlobalVariable &G) {
   }
   AllSymbols.erase(OldName);
   AllSymbols.insert(NewName);
+  return true;
 }
 
 bool LayoutObfuscator::isPublicGlobal(const GlobalVariable &G) {
@@ -409,9 +410,9 @@ bool isNeedFilt(std::string MangleName) {
   return false;
 }
 
-void LayoutObfuscator::doObfuscation(Function &F) {
+bool LayoutObfuscator::doObfuscation(Function &F) {
   if (!needObfuse(F))
-    return;
+    return false;
   std::string NewName;
   std::string OldName = F.getName().str();
   std::string MappedName = SymbolMap.getMappedName(OldName);
@@ -426,9 +427,10 @@ void LayoutObfuscator::doObfuscation(Function &F) {
   SymbolMap.addToOutputMapping(OldName, NewName);
   AllSymbols.erase(OldName);
   AllSymbols.insert(NewName);
+  return true;
 }
 
-void LayoutObfuscator::reorderFunctions(Module &M) {
+bool LayoutObfuscator::reorderFunctions(Module &M) {
   std::vector<Function *> FuncVec;
   std::vector<int> IndexVec;
   int FuncNum = 0;
@@ -450,6 +452,7 @@ void LayoutObfuscator::reorderFunctions(Module &M) {
     M.getFunctionList().push_back(F);
     IndexVec.erase(IndexVec.begin() + Index);
   }
+  return FuncNum > 1;
 }
 
 void LayoutObfuscator::recordDebugInfo(const Module &M) {
@@ -481,7 +484,8 @@ void LayoutObfuscator::recordDebugInfo(const Module &M) {
   }
 }
 
-void LayoutObfuscator::obfuscateDebugInfo(Module &M) {
+bool LayoutObfuscator::obfuscateDebugInfo(Module &M) {
+  bool Changed = false;
   for (auto &F : M) {
     for (auto I = inst_begin(F); I != inst_end(F); I++) {
       MDNode *N = I->getMetadata("dbg");
@@ -492,9 +496,11 @@ void LayoutObfuscator::obfuscateDebugInfo(Module &M) {
 
       if (EnableObfSourcePath && DL->getFile()->getDirectory() != OBF_DEBUG_DIR_NAME) {
         DL->getFile()->replaceOperandWith(1, MDString::get(M.getContext(), OBF_DEBUG_DIR_NAME));
+        Changed = true;
       }
       if (EnableObfSourcePath && DL->getFile()->getFilename() != OBF_DEBUG_FILE_NAME) {
         DL->getFile()->replaceOperandWith(0, MDString::get(M.getContext(), OBF_DEBUG_FILE_NAME));
+        Changed = true;
       }
 
       if (EnableObfLineNumber) {
@@ -502,9 +508,11 @@ void LayoutObfuscator::obfuscateDebugInfo(Module &M) {
         auto NewDL = DILocation::get(
             DL->getContext(), NewNo, NewNo, DL->getScope(), DL->getInlinedAt(), DL->isImplicitCode());
         I->setMetadata("dbg", NewDL);
+        Changed = true;
       }
     }
   }
+  return Changed;
 }
 
 void LayoutObfuscator::recordAllSymbols(const Module &M) {
@@ -572,13 +580,14 @@ PreservedAnalyses LayoutObfuscator::run(Module &M, ModuleAnalysisManager &AM) {
   for (auto I = 0; I < LIST_LENGTH; I++) {
     IndexList[I] = -1;
   }
+  bool Changed = false;
   for (auto &F : M)
-    doObfuscation(F);
+    Changed |= doObfuscation(F);
   for (auto &G : M.globals())
-    doObfuscation(G);
+    Changed |= doObfuscation(G);
   recordDebugInfo(M);
-  obfuscateDebugInfo(M);
-  reorderFunctions(M);
+  Changed |= obfuscateDebugInfo(M);
+  Changed |= reorderFunctions(M);
   SymbolMap.saveOutputMappingFile(OutputFile);
-  return PreservedAnalyses::all();
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

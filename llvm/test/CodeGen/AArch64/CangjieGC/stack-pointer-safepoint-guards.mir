@@ -50,6 +50,11 @@
     ret i64 0
   }
 
+  define i64 @qd_width_disjoint_offset_eight(i64* %p, <2 x i64> %qv, double %dv) gc "cangjie" {
+  entry:
+    ret i64 0
+  }
+
   attributes #0 = { "cj-runtime" }
   attributes #1 = { "gc-safepoint" }
 ...
@@ -246,5 +251,34 @@ body:             |
     renamable $x4 = LDRXui %stack.0, 1 :: (load (s64) from %stack.0 + 8)
     STATEPOINT 3, 0, 0, @CJ_MCC_HandleSafepoint, 2, 102, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_cangjiegc, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
     renamable $x0 = LDRXui killed renamable $x4, 0
+    RET_ReallyLR implicit $x0
+...
+---
+name:            qd_width_disjoint_offset_eight
+tracksRegLiveness: true
+liveins:
+  - { reg: '$x0', virtual-reg: '' }
+  - { reg: '$q0', virtual-reg: '' }
+  - { reg: '$d1', virtual-reg: '' }
+stack:
+  - { id: 0, type: spill-slot, size: 16, alignment: 16 }
+  - { id: 1, type: spill-slot, size: 16, alignment: 16 }
+body:             |
+  bb.0.entry:
+    liveins: $x0, $q0, $d1
+
+    ; Both %stack.0 and %stack.1 hold a tracked SP at byte offset +8:
+    ; - STRQui at %stack.0+0 writes 16 bytes [0, 16) -> MUST clear (%stack.0, 8).
+    ; - STRDui at %stack.1+0 writes 8 bytes [0, 8) -> MUST preserve (%stack.1, 8).
+    ; CHECK-LABEL: name: qd_width_disjoint_offset_eight
+    ; CHECK: STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, 1, 16, %stack.1, 8, csr_aarch64_aapcs
+    STRXui $x0, %stack.0, 1 :: (store (s64) into %stack.0 + 8)
+    STRXui killed renamable $x0, %stack.1, 1 :: (store (s64) into %stack.1 + 8)
+    STRQui killed renamable $q0, %stack.0, 0 :: (store (s128) into %stack.0)
+    STRDui killed renamable $d1, %stack.1, 0 :: (store (s64) into %stack.1)
+    STATEPOINT 0, 0, 0, @CJ_MCC_NewObjectFast, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_aarch64_aapcs, implicit-def dead $lr, implicit-def $sp, implicit-def dead early-clobber $lr
+    renamable $x1 = LDRXui %stack.0, 1 :: (load (s64) from %stack.0 + 8)
+    renamable $x2 = LDRXui %stack.1, 1 :: (load (s64) from %stack.1 + 8)
+    renamable $x0 = ADDXrr killed renamable $x1, killed renamable $x2
     RET_ReallyLR implicit $x0
 ...
