@@ -62,6 +62,9 @@ static cl::opt<bool> CJFixedLoadShift(
 static cl::opt<bool> CJBarrierDomainReuse(
     "cj-barrier-domain-reuse", cl::init(true), cl::Hidden,
     cl::desc("Reuse a dominating slot-domain decision for the same object"));
+static cl::opt<bool> CJUntrustedNonNullHeap(
+    "cj-untrusted-nonnull-heap", cl::init(true), cl::Hidden,
+    cl::desc("Allow heap-domain propagation through !untrusted_ref reads after dominating non-null checks"));
 static cl::opt<bool> CJOutlineStoreBarrierMedium(
     "cj-outline-store-barrier-medium", cl::init(true), cl::Hidden,
     cl::desc("Outline ZGC write-barrier buffer append + slow call into one module helper"));
@@ -993,6 +996,101 @@ static bool isAlwaysHeapAllocatorName(StringRef Name) {
          Name == "CJ_MCC_NewArrayGeneric";
 }
 
+// Strip only null-preserving casts and same-object GC relocations.
+// Never strip GEPs, AddrSpaceCasts, Freeze, PHIs, or Selects here.
+static Value *stripRelocsAndBitCasts(Value *V) {
+  for (unsigned Depth = 0; Depth != 32 && V; ++Depth) {
+    if (auto *Cast = dyn_cast<BitCastOperator>(V)) {
+      V = Cast->getOperand(0);
+    } else if (auto *Reloc = dyn_cast<GCRelocateInst>(V)) {
+      if (Reloc->getIntrinsicID() != Intrinsic::cj_gc_relocate ||
+          Reloc->getBasePtr() != Reloc->getDerivedPtr())
+        break;
+      V = Reloc->getDerivedPtr();
+    } else {
+      break;
+    }
+  }
+  return V;
+}
+
+static bool condImpliesNonNull(Value *Cond, bool NeedTrue, Value *CanonVal,
+                               unsigned Depth = 0) {
+  if (!Cond || Depth > 4)
+    return false;
+  if (auto *IC = dyn_cast<ICmpInst>(Cond)) {
+    auto Pred = IC->getPredicate();
+    if ((NeedTrue && Pred != ICmpInst::ICMP_NE) ||
+        (!NeedTrue && Pred != ICmpInst::ICMP_EQ))
+      return false;
+    Value *Op0 = IC->getOperand(0);
+    Value *Op1 = IC->getOperand(1);
+    if (isa<ConstantPointerNull>(Op1) &&
+        stripRelocsAndBitCasts(Op0) == CanonVal)
+      return true;
+    if (isa<ConstantPointerNull>(Op0) &&
+        stripRelocsAndBitCasts(Op1) == CanonVal)
+      return true;
+    return false;
+  }
+  if (auto *BO = dyn_cast<BinaryOperator>(Cond)) {
+    if (NeedTrue && BO->getOpcode() == Instruction::And)
+      return condImpliesNonNull(BO->getOperand(0), true, CanonVal, Depth + 1) ||
+             condImpliesNonNull(BO->getOperand(1), true, CanonVal, Depth + 1);
+    if (!NeedTrue && BO->getOpcode() == Instruction::Or)
+      return condImpliesNonNull(BO->getOperand(0), false, CanonVal,
+                                Depth + 1) ||
+             condImpliesNonNull(BO->getOperand(1), false, CanonVal, Depth + 1);
+  }
+  return false;
+}
+
+static bool edgeProvesNonNull(BasicBlock *Pred, BasicBlock *Succ,
+                              Value *CanonVal) {
+  if (!Pred || !Succ)
+    return false;
+  auto *BI = dyn_cast<BranchInst>(Pred->getTerminator());
+  if (!BI || !BI->isConditional() || BI->getSuccessor(0) == BI->getSuccessor(1))
+    return false;
+  if (BI->getSuccessor(0) == Succ)
+    return condImpliesNonNull(BI->getCondition(), /*NeedTrue=*/true, CanonVal);
+  if (BI->getSuccessor(1) == Succ)
+    return condImpliesNonNull(BI->getCondition(), /*NeedTrue=*/false, CanonVal);
+  return false;
+}
+
+// Prove V != null at block AtBB (or specifically on the incoming edge
+// FromPred -> AtBB when checking a PHI incoming value). Because Cangjie emits
+// !untrusted_ref exclusively on Enum/Option<Ref> loads (IRBuilder.cj:594-596,
+// IRBuilderAggregate.cj:182-185, IRBuilderArray.cj:326-328,
+// CJBarrierSplit.cpp:375-378), a non-null !untrusted_ref value loaded from a
+// heap or global static slot cannot be None (null) and cannot be a @local/stack
+// object.
+static bool isProvenNonNullAt(Value *V, BasicBlock *AtBB, BasicBlock *FromPred,
+                              const DominatorTree &DT) {
+  if (!V || !AtBB)
+    return false;
+  Value *Canon = stripRelocsAndBitCasts(V);
+  if (auto *I = dyn_cast<Instruction>(V))
+    if (I->getMetadata(LLVMContext::MD_nonnull))
+      return true;
+  if (auto *I = dyn_cast<Instruction>(Canon))
+    if (I->getMetadata(LLVMContext::MD_nonnull))
+      return true;
+  if (FromPred && edgeProvesNonNull(FromPred, AtBB, Canon))
+    return true;
+  BasicBlock *StartBB = FromPred ? FromPred : AtBB;
+  DomTreeNode *Node = DT.getNode(StartBB);
+  for (unsigned Depth = 0; Depth != 16 && Node && Node->getIDom();
+       ++Depth, Node = Node->getIDom()) {
+    BasicBlock *CurBB = Node->getBlock();
+    BasicBlock *SinglePred = CurBB->getSinglePredecessor();
+    if (SinglePred && edgeProvesNonNull(SinglePred, CurBB, Canon))
+      return true;
+  }
+  return false;
+}
+
 // ZBarrierSetC2::set_barrier_data (zBarrierSetC2.cpp:341-364) determines
 // the storage domain before emitting the barrier. Cangjie also has stack
 // objects and headerless value storage in AS1: AS1 alone is not a proof.
@@ -1002,23 +1100,62 @@ static bool isAlwaysHeapAllocatorName(StringRef Name) {
 // FieldOffsets admits isAllocatedObjectField for the domain test only; the
 // dominance elision admits non-inbounds slots only through
 // isAllocationSlotStore, which also requires the allocation dominator.
-static bool hasHeapAllocationOrigin(Value *Root, bool FieldOffsets) {
-  SmallVector<Value *, 16> Worklist{Root};
-  SmallPtrSet<Value *, 32> Seen;
+static bool hasHeapAllocationOrigin(Value *Root, bool FieldOffsets,
+                                    BasicBlock *AtBB = nullptr,
+                                    const DominatorTree *DT = nullptr) {
+  struct OriginItem {
+    Value *Ptr;
+    BasicBlock *CtxBB;
+    BasicBlock *CtxPred;
+    bool ProvenNonNull;
+  };
+  SmallVector<OriginItem, 16> Worklist{{Root, AtBB, nullptr, false}};
+  // Map each visited Value* to whether it was only checked under a stronger
+  // ProvenNonNull assumption (true) or already passed without it (false).
+  DenseMap<Value *, bool> SeenNonNull;
   bool SawHeapLeaf = false;
   while (!Worklist.empty()) {
-    Value *Ptr = Worklist.pop_back_val();
-    if (!Seen.insert(Ptr).second)
-      continue;
-    if (Seen.size() > 64 || !Ptr->getType()->isPointerTy() ||
+    OriginItem Item = Worklist.pop_back_val();
+    Value *Ptr = Item.Ptr;
+    if (!Ptr->getType()->isPointerTy() ||
         Ptr->getType()->getPointerAddressSpace() != 1)
       return false;
 
-    // PEA may store one stack object in another. A heap or global
-    // source slot excludes stack-promoted referents.
-    if (auto *Read = dyn_cast<IntrinsicInst>(Ptr)) {
-      if (Read->getMetadata(LLVMContext::MD_untrusted_ref))
+    bool NonNullHere = Item.ProvenNonNull;
+    if (!NonNullHere && CJUntrustedNonNullHeap && DT && Item.CtxBB &&
+        isProvenNonNullAt(Ptr, Item.CtxBB, Item.CtxPred, *DT))
+      NonNullHere = true;
+
+    auto SeenIt = SeenNonNull.find(Ptr);
+    if (SeenIt != SeenNonNull.end()) {
+      // Skip only if we already verified Ptr under an equal or weaker
+      // (more demanding) non-null assumption.
+      if (!SeenIt->second || NonNullHere)
+        continue;
+      SeenIt->second = false;
+    } else {
+      if (SeenNonNull.size() >= 64)
         return false;
+      SeenNonNull[Ptr] = NonNullHere;
+    }
+
+    // A proven-non-null merge (e.g. Option<Class> phi [heap, some], [null, none]
+    // guarded by icmp ne %p, null) excludes the null arm at runtime; still
+    // require at least one concrete heap leaf (SawHeapLeaf).
+    if (isa<ConstantPointerNull>(Ptr)) {
+      if (CJUntrustedNonNullHeap && NonNullHere)
+        continue;
+      return false;
+    }
+
+    // PEA may store one stack object in another. A heap or global
+    // source slot excludes stack-promoted referents. An !untrusted_ref enum or
+    // Option<Ref> read is admitted only when proven non-null at this use/edge.
+    if (auto *Read = dyn_cast<IntrinsicInst>(Ptr)) {
+      if (Read->getMetadata(LLVMContext::MD_untrusted_ref)) {
+        if (!CJUntrustedNonNullHeap || !NonNullHere)
+          return false;
+      }
       switch (Read->getIntrinsicID()) {
       case Intrinsic::cj_gcread_static_ref:
         if (!isa<GlobalVariable>(
@@ -1033,7 +1170,7 @@ static bool hasHeapAllocationOrigin(Value *Root, bool FieldOffsets) {
           SawHeapLeaf = true;
           continue;
         }
-        Worklist.push_back(Slot);
+        Worklist.push_back({Slot, Read->getParent(), nullptr, false});
         continue;
       }
       default:
@@ -1055,12 +1192,16 @@ static bool hasHeapAllocationOrigin(Value *Root, bool FieldOffsets) {
       continue;
     }
     if (auto *Relocate = dyn_cast<GCRelocateInst>(Ptr)) {
-      Worklist.push_back(Relocate->getDerivedPtr());
+      bool KeepNN =
+          NonNullHere && Relocate->getBasePtr() == Relocate->getDerivedPtr();
+      Worklist.push_back(
+          {Relocate->getDerivedPtr(), Item.CtxBB, Item.CtxPred, KeepNN});
       continue;
     }
     if (auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
       if (GEP->isInBounds()) {
-        Worklist.push_back(GEP->getPointerOperand());
+        Worklist.push_back(
+            {GEP->getPointerOperand(), Item.CtxBB, Item.CtxPred, false});
         continue;
       }
       if (FieldOffsets && isAllocatedObjectField(GEP)) {
@@ -1073,19 +1214,35 @@ static bool hasHeapAllocationOrigin(Value *Root, bool FieldOffsets) {
       if (Op->getOpcode() == Instruction::BitCast ||
           Op->getOpcode() == Instruction::AddrSpaceCast ||
           Op->getOpcode() == Instruction::Freeze) {
-        Worklist.push_back(Op->getOperand(0));
+        bool KeepNN = NonNullHere && Op->getOpcode() == Instruction::BitCast;
+        Worklist.push_back(
+            {Op->getOperand(0), Item.CtxBB, Item.CtxPred, KeepNN});
         continue;
       }
     }
     if (auto *Phi = dyn_cast<PHINode>(Ptr)) {
       if (Phi->getNumIncomingValues() == 0)
         return false;
-      append_range(Worklist, Phi->incoming_values());
+      for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I)
+        Worklist.push_back({Phi->getIncomingValue(I), Phi->getParent(),
+                            Phi->getIncomingBlock(I), NonNullHere});
       continue;
     }
     if (auto *Select = dyn_cast<SelectInst>(Ptr)) {
-      Worklist.push_back(Select->getTrueValue());
-      Worklist.push_back(Select->getFalseValue());
+      bool TrueNN = NonNullHere;
+      bool FalseNN = NonNullHere;
+      if (CJUntrustedNonNullHeap && !TrueNN &&
+          condImpliesNonNull(Select->getCondition(), /*NeedTrue=*/true,
+                             stripRelocsAndBitCasts(Select->getTrueValue())))
+        TrueNN = true;
+      if (CJUntrustedNonNullHeap && !FalseNN &&
+          condImpliesNonNull(Select->getCondition(), /*NeedTrue=*/false,
+                             stripRelocsAndBitCasts(Select->getFalseValue())))
+        FalseNN = true;
+      Worklist.push_back(
+          {Select->getTrueValue(), Item.CtxBB, Item.CtxPred, TrueNN});
+      Worklist.push_back(
+          {Select->getFalseValue(), Item.CtxBB, Item.CtxPred, FalseNN});
       continue;
     }
     return false;
@@ -1093,8 +1250,10 @@ static bool hasHeapAllocationOrigin(Value *Root, bool FieldOffsets) {
   return SawHeapLeaf;
 }
 
-static bool hasProvenHeapDestination(Value *Dst, bool FieldOffsets = false) {
-  bool Proven = hasHeapAllocationOrigin(Dst, FieldOffsets);
+static bool hasProvenHeapDestination(Value *Dst, bool FieldOffsets = false,
+                                     BasicBlock *AtBB = nullptr,
+                                     const DominatorTree *DT = nullptr) {
+  bool Proven = hasHeapAllocationOrigin(Dst, FieldOffsets, AtBB, DT);
   if (Proven && isPlainStorage(Dst))
     report_fatal_error("conflicting heap and non-heap destination proofs");
   return Proven;
@@ -1146,13 +1305,15 @@ static bool hasProvenNonHeapDestination(Value *Slot) {
 }
 
 // This metadata describes the slot, not its owner or the loaded value.
-static bool isHeapFieldSlot(CallInst *CI, Value *Slot) {
+static bool isHeapFieldSlot(CallInst *CI, Value *Slot,
+                            const DominatorTree *DT = nullptr) {
   if (CI->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
       CI->getIntrinsicID() == Intrinsic::cj_gcread_weakref ||
       CI->getIntrinsicID() == Intrinsic::cj_gcwrite_ref)
     if (hasHeapSlotMetadata(CI, Slot))
       return true;
-  return hasProvenHeapDestination(Slot, /*FieldOffsets=*/true);
+  return hasProvenHeapDestination(Slot, /*FieldOffsets=*/true, CI->getParent(),
+                                  DT);
 }
 
 // ZGC barrierSetC2.cpp:973-999. Unknown (including dynamic) offsets must not
@@ -1425,6 +1586,7 @@ static bool isAllocationSlotStore(CallInst *Access) {
 // ZGC zBarrierSetC2.cpp:480-552: first collect three access/dominator lists,
 // then apply the common proof. Allocations only join load/store dominators.
 static void analyzeDominatingBarriers(Function &F) {
+  DominatorTree DT(F);
   SmallVector<CallInst *, 16> Loads, LoadDominators;
   SmallVector<CallInst *, 16> Stores, StoreDominators;
   SmallVector<CallInst *, 16> Atomics, AtomicDominators;
@@ -1441,14 +1603,16 @@ static void analyzeDominatingBarriers(Function &F) {
     switch (CI->getIntrinsicID()) {
     case Intrinsic::cj_gcread_ref:
     case Intrinsic::cj_atomic_load:
-      if (hasProvenHeapDestination(getAccessAddress(CI))) {
+      if (hasProvenHeapDestination(getAccessAddress(CI), /*FieldOffsets=*/false,
+                                   CI->getParent(), &DT)) {
         Loads.push_back(CI);
         LoadDominators.push_back(CI);
       }
       break;
     case Intrinsic::cj_gcwrite_ref:
     case Intrinsic::cj_atomic_store:
-      if (hasProvenHeapDestination(getAccessAddress(CI))) {
+      if (hasProvenHeapDestination(getAccessAddress(CI), /*FieldOffsets=*/false,
+                                   CI->getParent(), &DT)) {
         Stores.push_back(CI);
         LoadDominators.push_back(CI);
         StoreDominators.push_back(CI);
@@ -1460,7 +1624,8 @@ static void analyzeDominatingBarriers(Function &F) {
       break;
     case Intrinsic::cj_atomic_swap:
     case Intrinsic::cj_atomic_compare_swap:
-      if (hasProvenHeapDestination(getAccessAddress(CI))) {
+      if (hasProvenHeapDestination(getAccessAddress(CI), /*FieldOffsets=*/false,
+                                   CI->getParent(), &DT)) {
         Atomics.push_back(CI);
         LoadDominators.push_back(CI);
         StoreDominators.push_back(CI);
@@ -1471,7 +1636,6 @@ static void analyzeDominatingBarriers(Function &F) {
       break;
     }
   }
-  DominatorTree DT(F);
   elideDominatedBarriers(Loads, LoadDominators, DT);
   elideDominatedBarriers(Stores, StoreDominators, DT);
   elideDominatedBarriers(Atomics, AtomicDominators, DT);
@@ -2211,7 +2375,8 @@ static void analyzeSlotDomainLeaders(
     if (!isa<Instruction>(Key) && !isa<Argument>(Key))
       continue;
     if (!HeapSlots.count(CI) && Key != Slot &&
-        hasProvenHeapDestination(Key, /*FieldOffsets=*/true))
+        hasProvenHeapDestination(Key, /*FieldOffsets=*/true, CI->getParent(),
+                                 DT ? &*DT : nullptr))
       HeapSlots.insert(CI);
     // Only these accesses receive a domain branch from the fast-path lowering.
     const bool Elided = CI->getMetadata(BarrierElidedMD) != nullptr;
@@ -2294,17 +2459,22 @@ static void analyzeSlotDomainLeaders(
     } else if (!HeapSlots.count(CI) && Checked &&
                isa<GEPOperator>(Slot->stripPointerCasts()) &&
                DT->isReachableFromEntry(CI->getParent())) {
-      // A reference loaded from a heap slot (without !untrusted_ref) cannot
-      // point to a stack-promoted or @local object. Propagate the dominating
-      // producer's run-time heap-domain decision along in-object chains:
-      // true -> fast heap barrier; false -> general runtime accessor fallback
-      // (which handles both stack and heap slots soundly).
+      // A reference loaded from a heap slot (without !untrusted_ref, or with
+      // !untrusted_ref proven non-null at CI) cannot point to a stack-promoted
+      // or @local object. Propagate the dominating producer's run-time
+      // heap-domain decision along in-object chains: true -> fast heap barrier;
+      // false -> general runtime accessor fallback (which handles both stack
+      // and heap slots soundly).
       Value *Origin = stripRelocsAndCasts(Key);
       if (auto *Prod = dyn_cast<CallInst>(Origin)) {
         unsigned ProdID = Prod->getIntrinsicID();
         if ((ProdID == Intrinsic::cj_gcread_ref ||
              ProdID == Intrinsic::cj_gcread_weakref) &&
-            Prod != CI && !Prod->getMetadata(LLVMContext::MD_untrusted_ref) &&
+            Prod != CI &&
+            (!Prod->getMetadata(LLVMContext::MD_untrusted_ref) ||
+             (CJUntrustedNonNullHeap &&
+              isProvenNonNullAt(Key, CI->getParent(), /*FromPred=*/nullptr,
+                                *DT))) &&
             !CompactBarriers.contains(Prod) && DT->dominates(Prod, CI)) {
           Value *ProdSlot = ProdID == Intrinsic::cj_gcread_weakref
                                 ? Prod->getArgOperand(GCReadRef::FieldPtr)
@@ -4378,7 +4548,8 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   // both analyses (and any domain-reuse loop cloning) when no non-elided fast
   // paths remain active.
   SmallPtrSet<CallInst *, 16> HeapSlots;
-  if (HasActiveFastPath)
+  if (HasActiveFastPath) {
+    DominatorTree DT(F);
     for (CallInst *CI : Barriers) {
       if (CompactBarriers.contains(CI))
         continue;
@@ -4389,9 +4560,10 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
       Value *Slot = ID == Intrinsic::cj_gcread_weakref
                         ? CI->getArgOperand(GCReadRef::FieldPtr)
                         : getPointerArg(CI);
-      if (isHeapFieldSlot(CI, Slot))
+      if (isHeapFieldSlot(CI, Slot, &DT))
         HeapSlots.insert(CI);
     }
+  }
 
   SlotDomainCache Domains;
   if (HasActiveFastPath && CJBarrierDomainReuse)
