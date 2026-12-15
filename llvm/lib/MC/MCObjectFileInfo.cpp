@@ -345,62 +345,63 @@ void MCObjectFileInfo::initMachOMCObjectFileInfo(const Triple &T) {
   // vtables, and the .packageInfo chain built by CJFillMetadata), so the
   // linker keeps them alive via relocations, and marking them no_dead_strip
   // would keep dead type and reflection data alive and defeat -dead_strip.
-  // RW section
+  // Mutable runtime-patched tables stay in __CJ_METADATA (RW); read-only and
+  // load-time-relocated tables go in __DATA_CONST (RO after dyld rebase).
   CJTypeTemplateSection = Ctx->getMachOSection("__CJ_METADATA", "__cjtemplate",
                                                0, SectionKind::getReadOnly());
   CJStaticGenericTISection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjstatic_gi", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjstatic_gi", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
   CJTypeInfoSection = Ctx->getMachOSection("__CJ_METADATA", "__cjtypeinfo", 0,
                                            SectionKind::getReadOnly());
-  CJTypeFieldsSection = Ctx->getMachOSection("__CJ_METADATA", "__cj_fields", 0,
+  CJTypeFieldsSection = Ctx->getMachOSection("__DATA_CONST", "__cj_fields", 0,
                                              SectionKind::getReadOnly());
-  CJTypeExtSection = Ctx->getMachOSection("__CJ_METADATA", "__cjtype_ext", 0,
+  CJTypeExtSection = Ctx->getMachOSection("__DATA_CONST", "__cjtype_ext", 0,
                                           SectionKind::getReadOnly());
   CJMtableSection = Ctx->getMachOSection("__CJ_METADATA", "__cjmtable", 0,
                                          SectionKind::getReadOnly());
   CJInnerTypeExtensionsSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjinnerty_eds", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjinnerty_eds", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
   CJOuterTypeExtensionsSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjouterty_eds", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjouterty_eds", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
 
   CJReflectPkgInfoSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjref_pkginfo", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjref_pkginfo", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
   CJReflectGVSection = Ctx->getMachOSection("__CJ_METADATA", "__cjref_gv", 0,
                                             SectionKind::getReadOnly());
   CJReflectGenericTISection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjref_gi", 0, SectionKind::getReadOnly());
+      "__DATA_CONST", "__cjref_gi", 0, SectionKind::getReadOnly());
 
   CJMethodInfoSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjmethodinfo", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjmethodinfo", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
   CJStackMapSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjstackmap", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjstackmap", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
   CJGCTibSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjgctib", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjgctib", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
-  CJGCRootSection = Ctx->getMachOSection("__CJ_METADATA", "__cjgcroots",
+  CJGCRootSection = Ctx->getMachOSection("__DATA_CONST", "__cjgcroots",
                                          MachO::S_ATTR_NO_DEAD_STRIP,
                                          SectionKind::getReadOnly());
-  CJGCFlagsSection = Ctx->getMachOSection("__CJ_METADATA", "__cjgcflags",
+  CJGCFlagsSection = Ctx->getMachOSection("__DATA_CONST", "__cjgcflags",
                                           MachO::S_ATTR_NO_DEAD_STRIP,
                                           SectionKind::getReadOnly());
 
-  CJSDKVersionSection = Ctx->getMachOSection("__CJ_METADATA", "__cjsdkversion",
+  CJSDKVersionSection = Ctx->getMachOSection("__DATA_CONST", "__cjsdkversion",
                                              MachO::S_ATTR_NO_DEAD_STRIP,
                                              SectionKind::getReadOnly());
   CJStringPoolDictSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjstrpooldict", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjstrpooldict", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
   CJStringPoolSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjstrpool", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjstrpool", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
   CJGlobalInitFuncSection = Ctx->getMachOSection(
-      "__CJ_METADATA", "__cjglobalFunc", MachO::S_ATTR_NO_DEAD_STRIP,
+      "__DATA_CONST", "__cjglobalFunc", MachO::S_ATTR_NO_DEAD_STRIP,
       SectionKind::getReadOnly());
 
   TLSExtraDataSection = TLSTLVSection;
@@ -608,71 +609,76 @@ void MCObjectFileInfo::initELFMCObjectFileInfo(const Triple &T, bool Large) {
   PseudoProbeDescSection =
       Ctx->getELFSection(".pseudo_probe_desc", DebugSecType, 0);
 
-  // Cangjie File(CFile) specific sections
-  // TypeInfo information
+  // Cangjie File(CFile) specific sections.
+  // Use C-identifier names (cjmeta_<name>) so ELF linkers synthesize
+  // __start_<sec> / __stop_<sec> natively without a custom linker script.
+  // Pure read-only tables (no runtime writes, no dynamic relocations) omit
+  // SHF_WRITE so they land in the read-only PT_LOAD segment; root tables
+  // scanned directly by the runtime carry SHF_GNU_RETAIN for --gc-sections.
   CJTypeTemplateSection =
-      Ctx->getELFSection(".cjmetadata.typetemplate", ELF::SHT_PROGBITS,
+      Ctx->getELFSection("cjmeta_typetemplate", ELF::SHT_PROGBITS,
                          ELF::SHF_ALLOC | ELF::SHF_WRITE);
   CJStaticGenericTISection =
-      Ctx->getELFSection(".cjmetadata.static.generic.ti", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
-  CJTypeInfoSection =
-      Ctx->getELFSection(".cjmetadata.typeinfo", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      Ctx->getELFSection("cjmeta_static_generic_ti", ELF::SHT_PROGBITS,
+                         ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
+  CJTypeInfoSection = Ctx->getELFSection(
+      "cjmeta_typeinfo", ELF::SHT_PROGBITS,
+      ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
   CJTypeFieldsSection =
-      Ctx->getELFSection(".cjmetadata.type.fields", ELF::SHT_PROGBITS,
+      Ctx->getELFSection("cjmeta_type_fields", ELF::SHT_PROGBITS,
                          ELF::SHF_ALLOC | ELF::SHF_WRITE);
-  CJTypeExtSection = Ctx->getELFSection(".cjmetadata.type.ext", ELF::SHT_PROGBITS,
-                                       ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJTypeExtSection = Ctx->getELFSection(
+      "cjmeta_type_ext", ELF::SHT_PROGBITS,
+      ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
   // VTable/ITable
-  CJMtableSection = Ctx->getELFSection(".cjmetadata.mtable", ELF::SHT_PROGBITS,
+  CJMtableSection = Ctx->getELFSection("cjmeta_mtable", ELF::SHT_PROGBITS,
                                        ELF::SHF_ALLOC | ELF::SHF_WRITE);
   CJInnerTypeExtensionsSection =
-      Ctx->getELFSection(".cjmetadata.innerty.eds", ELF::SHT_PROGBITS,
+      Ctx->getELFSection("cjmeta_innerty_eds", ELF::SHT_PROGBITS,
                          ELF::SHF_ALLOC | ELF::SHF_WRITE);
   CJOuterTypeExtensionsSection =
-      Ctx->getELFSection(".cjmetadata.outerty.eds", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      Ctx->getELFSection("cjmeta_outerty_eds", ELF::SHT_PROGBITS,
+                         ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
 
   // Reflect
-  CJReflectPkgInfoSection =
-      Ctx->getELFSection(".cjmetadata.reflect.pkginfo", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJReflectPkgInfoSection = Ctx->getELFSection(
+      "cjmeta_reflect_pkginfo", ELF::SHT_PROGBITS,
+      ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
   CJReflectGVSection =
-      Ctx->getELFSection(".cjmetadata.reflect.gv", ELF::SHT_PROGBITS,
+      Ctx->getELFSection("cjmeta_reflect_gv", ELF::SHT_PROGBITS,
                          ELF::SHF_ALLOC | ELF::SHF_WRITE);
   CJReflectGenericTISection =
-      Ctx->getELFSection(".cjmetadata.reflect.generic.ti", ELF::SHT_PROGBITS,
+      Ctx->getELFSection("cjmeta_reflect_generic_ti", ELF::SHT_PROGBITS,
                          ELF::SHF_ALLOC | ELF::SHF_WRITE);
 
-  // GC
+  // GC (read-only: methodinfo, stackmap, gctib, gcflags; RW-reloc: gcroots)
   CJMethodInfoSection =
-      Ctx->getELFSection(".cjmetadata.methodinfo", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      Ctx->getELFSection("cjmeta_methodinfo", ELF::SHT_PROGBITS,
+                         ELF::SHF_ALLOC);
   CJStackMapSection =
-      Ctx->getELFSection(".cjmetadata.stackmap", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
-  CJGCTibSection = Ctx->getELFSection(".cjmetadata.gctib", ELF::SHT_PROGBITS,
-                                      ELF::SHF_ALLOC | ELF::SHF_WRITE);
-  CJGCRootSection = Ctx->getELFSection(".cjmetadata.gcroots", ELF::SHT_PROGBITS,
-                                       ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      Ctx->getELFSection("cjmeta_stackmap", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  CJGCTibSection =
+      Ctx->getELFSection("cjmeta_gctib", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  CJGCRootSection = Ctx->getELFSection(
+      "cjmeta_gcroots", ELF::SHT_PROGBITS,
+      ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
   CJGCFlagsSection =
-      Ctx->getELFSection(".cjmetadata.gcflags", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      Ctx->getELFSection("cjmeta_gcflags", ELF::SHT_PROGBITS,
+                         ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
 
   // Others
-  CJSDKVersionSection =
-      Ctx->getELFSection(".cjmetadata.sdk.version", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJSDKVersionSection = Ctx->getELFSection(
+      "cjmeta_sdk_version", ELF::SHT_PROGBITS,
+      ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
   CJStringPoolDictSection =
-      Ctx->getELFSection(".cjmetadata.stringpooldict", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      Ctx->getELFSection("cjmeta_stringpooldict", ELF::SHT_PROGBITS,
+                         ELF::SHF_ALLOC);
   CJStringPoolSection =
-      Ctx->getELFSection(".cjmetadata.stringpool", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
-  CJGlobalInitFuncSection =
-      Ctx->getELFSection(".cjmetadata.globalInitFunc", ELF::SHT_PROGBITS,
-                         ELF::SHF_ALLOC | ELF::SHF_WRITE);
+      Ctx->getELFSection("cjmeta_stringpool", ELF::SHT_PROGBITS,
+                         ELF::SHF_ALLOC);
+  CJGlobalInitFuncSection = Ctx->getELFSection(
+      "cjmeta_globalinitfunc", ELF::SHT_PROGBITS,
+      ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
 }
 
 void MCObjectFileInfo::initGOFFMCObjectFileInfo(const Triple &T) {
@@ -961,112 +967,106 @@ void MCObjectFileInfo::initCOFFMCObjectFileInfo(const Triple &T) {
                    COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
 
-  // Cangjie File(CFile) specific sections
-  // TypeInfo information
+  // Cangjie File(CFile) specific sections.
+  // Use COFF grouped section ordering (<sec>$m) so Cjstart.S brackets each
+  // table natively with <sec>$a and <sec>$z without a startup PE header walk.
+  // Pure read-only tables omit IMAGE_SCN_MEM_WRITE.
   CJTypeTemplateSection = Ctx->getCOFFSection(
-      ".cjtt",
+      ".cjtt$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
   CJStaticGenericTISection = Ctx->getCOFFSection(
-      ".cjsgt",
-      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-          COFF::IMAGE_SCN_MEM_WRITE,
-      SectionKind::getData());
-  CJTypeInfoSection = Ctx->getCOFFSection(".cjti",
+      ".cjsgt$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
+  CJTypeInfoSection = Ctx->getCOFFSection(".cjti$m",
                                           COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                                               COFF::IMAGE_SCN_MEM_READ |
                                               COFF::IMAGE_SCN_MEM_WRITE,
                                           SectionKind::getCJTypeInfo());
   CJTypeFieldsSection = Ctx->getCOFFSection(
-      ".cjfield",
+      ".cjfield$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
-  CJTypeExtSection = Ctx->getCOFFSection(".cjtpe",
+  CJTypeExtSection = Ctx->getCOFFSection(".cjtpe$m",
                                         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                                             COFF::IMAGE_SCN_MEM_READ |
                                             COFF::IMAGE_SCN_MEM_WRITE,
                                         SectionKind::getCJTypeExt());
   // VTable/ITable
-  CJMtableSection = Ctx->getCOFFSection(".cjmtbl",
+  CJMtableSection = Ctx->getCOFFSection(".cjmtbl$m",
                                         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                                             COFF::IMAGE_SCN_MEM_READ |
                                             COFF::IMAGE_SCN_MEM_WRITE,
                                         SectionKind::getCJMTable());
   CJInnerTypeExtensionsSection = Ctx->getCOFFSection(
-      ".cjinty",
+      ".cjinty$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
   CJOuterTypeExtensionsSection = Ctx->getCOFFSection(
-      ".cjouty",
-      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-          COFF::IMAGE_SCN_MEM_WRITE,
-      SectionKind::getData());
+      ".cjouty$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
 
   // Reflect
   CJReflectPkgInfoSection = Ctx->getCOFFSection(
-      ".cjrflp",
+      ".cjrflp$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
   CJReflectGVSection = Ctx->getCOFFSection(
-      ".cjrflv",
+      ".cjrflv$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
   CJReflectGenericTISection = Ctx->getCOFFSection(
-      ".cjrflg",
+      ".cjrflg$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
 
   // GC
   CJMethodInfoSection = Ctx->getCOFFSection(
-      ".cjmthd",
-      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-          COFF::IMAGE_SCN_MEM_WRITE,
-      SectionKind::getData());
-  CJStackMapSection = Ctx->getCOFFSection(".cjsm",
-                                          COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
-                                              COFF::IMAGE_SCN_MEM_READ |
-                                              COFF::IMAGE_SCN_MEM_WRITE,
-                                          SectionKind::getData());
-  CJGCTibSection = Ctx->getCOFFSection(".cjgctib",
-                                       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
-                                           COFF::IMAGE_SCN_MEM_READ |
-                                           COFF::IMAGE_SCN_MEM_WRITE,
-                                       SectionKind::getData());
-  CJGCRootSection = Ctx->getCOFFSection(".cjgcrts",
+      ".cjmthd$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
+  CJStackMapSection = Ctx->getCOFFSection(
+      ".cjsm$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
+  CJGCTibSection = Ctx->getCOFFSection(
+      ".cjgctib$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
+  CJGCRootSection = Ctx->getCOFFSection(".cjgcrts$m",
                                         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                                             COFF::IMAGE_SCN_MEM_READ |
                                             COFF::IMAGE_SCN_MEM_WRITE,
                                         SectionKind::getData());
-  CJGCFlagsSection = Ctx->getCOFFSection(".cjgcflg",
-                                         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
-                                             COFF::IMAGE_SCN_MEM_READ |
-                                             COFF::IMAGE_SCN_MEM_WRITE,
-                                         SectionKind::getData());
+  CJGCFlagsSection = Ctx->getCOFFSection(
+      ".cjgcflg$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
 
   // Others
   CJSDKVersionSection = Ctx->getCOFFSection(
-      ".cjsdkv",
+      ".cjsdkv$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());
   CJStringPoolDictSection = Ctx->getCOFFSection(
-      ".cjspdct",
-      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-          COFF::IMAGE_SCN_MEM_WRITE,
-      SectionKind::getData());
+      ".cjspdct$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
   CJStringPoolSection = Ctx->getCOFFSection(
-      ".cjsp",
-      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-          COFF::IMAGE_SCN_MEM_WRITE,
-      SectionKind::getData());
+      ".cjsp$m",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+      SectionKind::getReadOnly());
   CJGlobalInitFuncSection = Ctx->getCOFFSection(
-      ".cjinitF",
+      ".cjinitF$m",
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
           COFF::IMAGE_SCN_MEM_WRITE,
       SectionKind::getData());

@@ -160,6 +160,7 @@ void CJMetadataInfo::init() {
   SplitedMangledStr.Items.clear();
   StrPoolDictOffsetsSym = Context.getOrCreateSymbol(".Lstr_pool_dict_offsets");
   StrPoolIdx = 0;
+  NextUniqueSecID = 1;
   FuncPtrSize = (SM.isARM() || AP.TM.getTargetTriple().isArch32Bit()) ? 4 : 8; // method pc size, arm: 4 byte, other: 8 byte
 }
 
@@ -645,8 +646,8 @@ void CJMetadataInfo::emitMethodInfoTable() {
     const MCSymbol *FuncSym = std::get<0>(Method);
     if (PerFuncELF) {
       MCSection *MethodSec = Context.getELFSection(
-          ".cjmetadata.methodinfo." + FuncSym->getName(), ELF::SHT_PROGBITS,
-          ELF::SHF_ALLOC | ELF::SHF_WRITE);
+          "cjmeta_methodinfo", ELF::SHT_PROGBITS, ELF::SHF_ALLOC, 0, "", false,
+          NextUniqueSecID++, nullptr);
       OS.switchSection(MethodSec);
       OS.emitValueToAlignment(4);
     }
@@ -675,17 +676,17 @@ void CJMetadataInfo::emitMethodInfoTable() {
     if (TT.isOSBinFormatELF()) {
       bool IsComdat = F->getComdat()->getSelectionKind() == Comdat::Any;
       CJComdatMethodInfoSection = Context.getELFSection(
-          ".cjmetadata.methodinfo." + Group, ELF::SHT_PROGBITS,
-          ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GROUP, 0, Group, IsComdat);
+          "cjmeta_methodinfo", ELF::SHT_PROGBITS,
+          ELF::SHF_ALLOC | ELF::SHF_GROUP, 0, Group, IsComdat,
+          NextUniqueSecID++, nullptr);
     } else if (TT.isOSBinFormatCOFF()) {
       CJComdatMethodInfoSection = Context.getCOFFSection(
-          ".cjmthd.",
-          COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-              COFF::IMAGE_SCN_MEM_WRITE,
+          ".cjmthd$m",
+          COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
           SectionKind::getReadOnly());
     } else if (TT.isOSBinFormatMachO()) {
       CJComdatMethodInfoSection = Context.getMachOSection(
-          "__CJ_METADATA", "__cjmethodinfo_", 0, SectionKind::getReadOnly());
+          "__DATA_CONST", "__cjmethodinfo", 0, SectionKind::getReadOnly());
     } else {
       report_fatal_error("unsupport object format!");
     }
@@ -969,13 +970,9 @@ void CJMetadataInfo::emitStringPoolTable() {
   for (auto Itr = String2Symbol.begin(), ItrEnd = String2Symbol.end();
        Itr != ItrEnd; ++Itr) {
     if (PerFuncELF) {
-      StringRef SymName = Itr->second->getName();
-      StringRef Idx = SymName.startswith(StrPool)
-                          ? SymName.drop_front(StrPool.size())
-                          : SymName;
       MCSection *StrSec = Context.getELFSection(
-          ".cjmetadata.stringpool." + Idx, ELF::SHT_PROGBITS,
-          ELF::SHF_ALLOC | ELF::SHF_WRITE);
+          "cjmeta_stringpool", ELF::SHT_PROGBITS, ELF::SHF_ALLOC, 0, "", false,
+          NextUniqueSecID++, nullptr);
       OS.switchSection(StrSec);
     }
     OS.emitLabel(Itr->second);

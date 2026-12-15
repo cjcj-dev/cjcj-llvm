@@ -6,7 +6,7 @@ target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 @mutable_root = global i8 addrspace(1)* null #0
 attributes #0 = { "CJGlobalValue" }
 ; CHECK: plain_literal:
-; CHECK: .section .cjmetadata.gcroots,"aw",@progbits
+; CHECK: .section cjmeta_gcroots,"awR",@progbits
 ; CHECK-NOT: .quad .LRef.plain_literal
 ; CHECK: .quad .LRef.mutable_root
 ; CHECK-NOT: .quad .LRef.plain_literal

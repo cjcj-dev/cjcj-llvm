@@ -162,6 +162,7 @@ private:
   CompressedInfo::ItemIdxHelper<std::string> SplitedMangledStr;
   MCSymbol *StrPoolDictOffsetsSym;
   uint64_t StrPoolIdx;
+  unsigned NextUniqueSecID = 1;
   uint32_t FuncPtrSize;
   DenseMap<const MCSymbol *, uint32_t> FuncFlags;
 };

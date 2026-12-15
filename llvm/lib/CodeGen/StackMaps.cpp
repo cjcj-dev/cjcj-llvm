@@ -1286,6 +1286,7 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
   const Triple TT(M->getTargetTriple());
   bool IsWindows = TT.isOSWindows();
   bool PerFuncELF = TT.isOSBinFormatELF() && AP.TM.getFunctionSections();
+  unsigned NextUniqueSecID = 1;
   for (auto const &FR : FnInfos) {
     if (PerFuncELF) {
       const Function *F = M->getFunction(FR.first->getName());
@@ -1294,13 +1295,13 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
         StringRef Group = F->getComdat()->getName();
         bool IsComdat = F->getComdat()->getSelectionKind() == Comdat::Any;
         StackMapSec = OutContext.getELFSection(
-            ".cjmetadata.stackmap." + FR.first->getName(), ELF::SHT_PROGBITS,
-            ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GROUP, 0, Group,
-            IsComdat);
+            "cjmeta_stackmap", ELF::SHT_PROGBITS,
+            ELF::SHF_ALLOC | ELF::SHF_GROUP, 0, Group, IsComdat,
+            NextUniqueSecID++, nullptr);
       } else {
         StackMapSec = OutContext.getELFSection(
-            ".cjmetadata.stackmap." + FR.first->getName(), ELF::SHT_PROGBITS,
-            ELF::SHF_ALLOC | ELF::SHF_WRITE);
+            "cjmeta_stackmap", ELF::SHT_PROGBITS, ELF::SHF_ALLOC, 0, "", false,
+            NextUniqueSecID++, nullptr);
       }
       OS.switchSection(StackMapSec);
     }

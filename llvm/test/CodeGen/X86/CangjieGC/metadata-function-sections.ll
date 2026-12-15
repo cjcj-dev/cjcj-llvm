@@ -1,8 +1,9 @@
 ; REQUIRES: x86-registered-target, aarch64-registered-target
-; Verify that under ELF -function-sections, per-function .cjmetadata.methodinfo.*,
-; .cjmetadata.stackmap.*, and .cjmetadata.stringpool.* sections are emitted so
-; linker --gc-sections can discard metadata for dead functions while preserving
-; COMDAT SHF_GROUP membership and default monolithic behavior without -function-sections.
+; Verify that under ELF -function-sections, per-function unique cjmeta_methodinfo,
+; cjmeta_stackmap, and cjmeta_stringpool sections are emitted with C-identifier
+; names and read-only SHF_ALLOC flags so linker --gc-sections can discard dead
+; metadata while still synthesizing native __start_cjmeta_* / __stop_cjmeta_*
+; bounds with zero linker script.
 ;
 ; RUN: llc --cangjie-pipeline -mtriple=x86_64-unknown-linux-gnu < %s | FileCheck %s --check-prefix=MONO
 ; RUN: llc --cangjie-pipeline -mtriple=x86_64-unknown-linux-gnu -function-sections < %s | FileCheck %s --check-prefix=SPLIT
@@ -37,45 +38,44 @@ entry:
 
 attributes #0 = { "cjinit" }
 
-; Default (no -function-sections): monolithic sections remain unchanged.
-; MONO-DAG: .section .cjmetadata.stackmap,"aw",@progbits
-; MONO-DAG: .section .cjmetadata.methodinfo,"aw",@progbits
-; MONO-DAG: .section .cjmetadata.stringpool,"aw",@progbits
-; MONO-NOT: .section .cjmetadata.methodinfo.live_fn
-; MONO-NOT: .section .cjmetadata.stackmap.live_fn
-; MONO-NOT: .section .cjmetadata.stringpool.0
+; Default (no -function-sections): monolithic read-only C-identifier sections.
+; MONO-DAG: .section cjmeta_stackmap,"a",@progbits
+; MONO-DAG: .section cjmeta_methodinfo,"a",@progbits
+; MONO-DAG: .section cjmeta_stringpool,"a",@progbits
+; MONO-NOT: .section cjmeta_methodinfo,"a",@progbits,unique,
+; MONO-NOT: .section cjmeta_stackmap,"a",@progbits,unique,
+; MONO-NOT: .section cjmeta_stringpool,"a",@progbits,unique,
 
-; Under -function-sections: each function gets its own stackmap and methodinfo section,
-; COMDAT functions keep SHF_GROUP, and stringpool entries get per-entry sections.
-; SPLIT-NOT: .section .cjmetadata.methodinfo,"aw",@progbits
-; SPLIT-NOT: .section .cjmetadata.stackmap,"aw",@progbits
-; SPLIT-NOT: .section .cjmetadata.stringpool,"aw",@progbits
-; SPLIT-DAG: .section .cjmetadata.stackmap.live_fn,"aw",@progbits
-; SPLIT-DAG: .section .cjmetadata.stackmap.dead_fn,"aw",@progbits
-; SPLIT-DAG: .section .cjmetadata.stackmap.init_fn,"aw",@progbits
-; SPLIT-DAG: .section .cjmetadata.stackmap.comdat_fn,"aGw",@progbits,comdat_fn,comdat
-; SPLIT-DAG: .section .cjmetadata.methodinfo.live_fn,"aw",@progbits
+; Under -function-sections: each function gets its own unique stackmap and
+; methodinfo section under the exact C-identifier name, COMDAT functions keep
+; SHF_GROUP, and stringpool entries get per-entry unique sections.
+; SPLIT-NOT: .cjmetadata.
+; SPLIT-DAG: .section cjmeta_stackmap,"a",@progbits,unique,1
+; SPLIT-DAG: .section cjmeta_stackmap,"a",@progbits,unique,2
+; SPLIT-DAG: .section cjmeta_stackmap,"a",@progbits,unique,3
+; SPLIT-DAG: .section cjmeta_stackmap,"aG",@progbits,comdat_fn,comdat,unique,4
+; SPLIT-DAG: .section cjmeta_methodinfo,"a",@progbits,unique,1
 ; SPLIT-DAG: .Lmethod_desc.live_fn:
-; SPLIT-DAG: .section .cjmetadata.methodinfo.dead_fn,"aw",@progbits
-; SPLIT-DAG: .section .cjmetadata.methodinfo.init_fn,"aw",@progbits
-; SPLIT-DAG: .section .cjmetadata.methodinfo.comdat_fn,"aGw",@progbits,comdat_fn,comdat
-; SPLIT-DAG: .section .cjmetadata.stringpool.0,"aw",@progbits
+; SPLIT-DAG: .section cjmeta_methodinfo,"a",@progbits,unique,2
+; SPLIT-DAG: .section cjmeta_methodinfo,"a",@progbits,unique,3
+; SPLIT-DAG: .section cjmeta_methodinfo,"aG",@progbits,comdat_fn,comdat,unique,4
+; SPLIT-DAG: .section cjmeta_stringpool,"a",@progbits,unique,
 
-; Verify ELF object section table for both x86_64 and aarch64.
-; SECTIONS-DAG: .cjmetadata.stackmap.live_fn PROGBITS {{.*}} WA
-; SECTIONS-DAG: .cjmetadata.stackmap.dead_fn PROGBITS {{.*}} WA
-; SECTIONS-DAG: .cjmetadata.stackmap.init_fn PROGBITS {{.*}} WA
-; SECTIONS-DAG: .cjmetadata.stackmap.comdat_fn PROGBITS {{.*}} WAG
-; SECTIONS-DAG: .cjmetadata.methodinfo.live_fn PROGBITS {{.*}} WA {{.*}} 4
-; SECTIONS-DAG: .cjmetadata.methodinfo.dead_fn PROGBITS {{.*}} WA {{.*}} 4
-; SECTIONS-DAG: .cjmetadata.methodinfo.init_fn PROGBITS {{.*}} WA {{.*}} 4
-; SECTIONS-DAG: .cjmetadata.methodinfo.comdat_fn PROGBITS {{.*}} WAG {{.*}} 4
-; SECTIONS-DAG: .cjmetadata.stringpool.0 PROGBITS {{.*}} WA {{.*}} 1
+; Verify ELF object section table for both x86_64 and aarch64:
+; pure RO (A, not WA) and COMDAT RO+group (AG, not WAG).
+; SECTIONS-NOT: .cjmetadata.
+; SECTIONS-DAG: cjmeta_stackmap PROGBITS {{.*}} A  0   0  1
+; SECTIONS-DAG: cjmeta_stackmap PROGBITS {{.*}} AG  0   0  1
+; SECTIONS-DAG: cjmeta_methodinfo PROGBITS {{.*}} A  0   0  4
+; SECTIONS-DAG: cjmeta_methodinfo PROGBITS {{.*}} AG  0   0  4
+; SECTIONS-DAG: cjmeta_stringpool PROGBITS {{.*}} A  0   0  1
+; SECTIONS-DAG: cjmeta_stringpooldict PROGBITS {{.*}} A  0   0  8
+; SECTIONS-DAG: cjmeta_gcflags PROGBITS {{.*}} AR  0   0  1
 
-; Verify relocation chain: .text.live_fn -> .cjmetadata.methodinfo.live_fn -> stackmap + stringpool.
+; Verify relocation chain: .text.live_fn -> cjmeta_methodinfo -> cjmeta_stackmap + cjmeta_stringpool + cjmeta_stringpooldict.
 ; RELOCS-LABEL: RELOCATION RECORDS FOR [.text.live_fn]:
-; RELOCS: R_X86_64_PC32 .cjmetadata.methodinfo.live_fn
-; RELOCS-LABEL: RELOCATION RECORDS FOR [.cjmetadata.methodinfo.live_fn]:
-; RELOCS: R_X86_64_PC32 .cjmetadata.stackmap.live_fn
-; RELOCS: R_X86_64_PC32 .cjmetadata.stringpool.
-; RELOCS: R_X86_64_PC32 .cjmetadata.stringpooldict
+; RELOCS: R_X86_64_PC32 cjmeta_methodinfo
+; RELOCS-LABEL: RELOCATION RECORDS FOR [cjmeta_methodinfo]:
+; RELOCS: R_X86_64_PC32 cjmeta_stackmap
+; RELOCS: R_X86_64_PC32 cjmeta_stringpool
+; RELOCS: R_X86_64_PC32 cjmeta_stringpooldict

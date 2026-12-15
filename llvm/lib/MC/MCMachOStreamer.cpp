@@ -173,7 +173,8 @@ void MCMachOStreamer::changeSection(MCSection *Section,
   if (SegName == "__DWARF")
     CreatedADWARFSection = true;
   else if (Created && DWARFMustBeAtTheEnd && !canGoAfterDWARF(MSec) &&
-           !SegName.equals("__CJ_METADATA"))
+           !SegName.equals("__CJ_METADATA") &&
+           !SegName.equals("__DATA_CONST"))
     assert((!CreatedADWARFSection ||
             Section == getContext().getObjectFileInfo()->getStackMapSection())
            && "Creating regular section after DWARF");

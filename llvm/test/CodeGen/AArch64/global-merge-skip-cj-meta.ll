@@ -38,10 +38,10 @@ entry:
   ret void
 }
 
-; CHECK: .section .cjmetadata.typeinfo
+; CHECK: .section cjmeta_typeinfo
 ; CHECK: "pkg:TypeA.ti":
 ; CHECK: "pkg:TypeB.ti":
-; CHECK: .section .cjmetadata.reflect.gv
+; CHECK: .section cjmeta_reflect_gv
 ; CHECK: "pkg:TypeA.ti.method0":
 
 attributes #0 = { "CFileKlass" }

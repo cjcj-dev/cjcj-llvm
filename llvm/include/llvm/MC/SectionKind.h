@@ -209,7 +209,16 @@ public:
   bool isCommon() const { return K == Common; }
 
   bool isData() const { return K == Data; }
-  bool isCJData() const { return K > CJMetadataInfo && K <= CJGCTib; }
+  bool isCJReadOnly() const {
+    return isCJGCTib() || isCJOuterTypeExtensions() || isCJStaticGenericTI();
+  }
+  bool isCJRetained() const {
+    return isCJTypeInfo() || isCJTypeExt() || isCJReflectPkgInfo() ||
+           isCJOuterTypeExtensions() || isCJStaticGenericTI();
+  }
+  bool isCJData() const {
+    return isCJMetaData() && !isCJMetadataInfo() && !isCJReadOnly();
+  }
 
   bool isReadOnlyWithRel() const {
     return K == ReadOnlyWithRel;

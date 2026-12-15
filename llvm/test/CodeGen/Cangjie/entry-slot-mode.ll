@@ -1,8 +1,8 @@
 ; REQUIRES: x86-registered-target, aarch64-registered-target
 ; RUN: llc -mtriple=x86_64-unknown-linux-gnu -filetype=obj %s -o %t.x86.o
-; RUN: llvm-readobj --sections --symbols %t.x86.o | FileCheck %s --implicit-check-not=.Lmethod_desc --implicit-check-not=.cjmetadata
+; RUN: llvm-readobj --sections --symbols %t.x86.o | FileCheck %s --implicit-check-not=.Lmethod_desc --implicit-check-not=cjmeta_
 ; RUN: llc -mtriple=aarch64-unknown-linux-gnu -filetype=obj %s -o %t.arm.o
-; RUN: llvm-readobj --sections --symbols %t.arm.o | FileCheck %s --implicit-check-not=.Lmethod_desc --implicit-check-not=.cjmetadata
+; RUN: llvm-readobj --sections --symbols %t.arm.o | FileCheck %s --implicit-check-not=.Lmethod_desc --implicit-check-not=cjmeta_
 ;
 ; Without the Cangjie pipeline, neither slots nor their referenced metadata
 ; are emitted. This must remain a real object test: assembly text alone can

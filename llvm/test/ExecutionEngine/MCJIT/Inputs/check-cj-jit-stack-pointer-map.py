@@ -21,7 +21,7 @@ def string(table, offset):
 
 strings = data(sections[names])
 section = next(s for s in sections
-               if string(strings, s[0]) == '.cjmetadata.stackmap')
+               if string(strings, s[0]) == 'cjmeta_stackmap')
 raw = data(section)
 pos = 0
 

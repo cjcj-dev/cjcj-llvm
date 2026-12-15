@@ -11,7 +11,7 @@ entry:
   ret i32 0
 }
 
-; CHECK:   .section    .cjmetadata.stringpooldict,"aw",@progbits
+; CHECK:   .section    cjmeta_stringpooldict,"a",@progbits
 ; CHECK: .Lstr_pool_dict_offsets:
 ; CHECK:   .long .Lstr_pool_dict.1-.Lstr_pool_dict_offsets
 ; CHECK: .Lstr_pool_dict.1:

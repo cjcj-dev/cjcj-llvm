@@ -7,7 +7,7 @@ define linkonce_odr void @member() comdat($member) gc "cangjie" {
   call void @callee()
   ret void
 }
-; CHECK: .section .cjmetadata.methodinfo.member,
+; CHECK: .section cjmeta_methodinfo,"aG",@progbits,member,comdat,unique,
 ; CHECK-LABEL: .Lmethod_desc.member:
 ; CHECK-NEXT: .{{long|word}} {{.*}}
 ; CHECK-NEXT: .{{long|word}} {{.*}}
@@ -25,7 +25,7 @@ $leaf_member = comdat any
 define linkonce_odr void @leaf_member() "leaf-function" comdat($leaf_member) gc "cangjie" {
   ret void
 }
-; CHECK: .section .cjmetadata.methodinfo.leaf_member,
+; CHECK: .section cjmeta_methodinfo,"aG",@progbits,leaf_member,comdat,unique,
 ; CHECK-LABEL: .Lmethod_desc.leaf_member:
 ; CHECK-NEXT: .{{long|word}} .Lstack_map.leaf_member-.Lmethod_desc.leaf_member
 ; CHECK: .org .Lmethod_desc.leaf_member+28, 0
@@ -36,7 +36,7 @@ $gc_leaf_member = comdat any
 define linkonce_odr void @gc_leaf_member() "gc-leaf-function" comdat($gc_leaf_member) gc "cangjie" {
   ret void
 }
-; CHECK: .section .cjmetadata.methodinfo.gc_leaf_member,
+; CHECK: .section cjmeta_methodinfo,"aG",@progbits,gc_leaf_member,comdat,unique,
 ; CHECK-LABEL: .Lmethod_desc.gc_leaf_member:
 ; CHECK-NEXT: .{{long|word}} .Lstack_map.gc_leaf_member-.Lmethod_desc.gc_leaf_member
 ; CHECK: .org .Lmethod_desc.gc_leaf_member+28, 0

@@ -9,7 +9,7 @@ target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128"
 
 attributes #0 = { "CJGlobalValue" }
 
-; CHECK:      .section .cjmetadata.gcroots,"aw",@progbits
+; CHECK:      .section cjmeta_gcroots,"awR",@progbits
 ; CHECK:      .quad .LRef.top_array+0
 ; CHECK-NEXT: .quad .LRef.top_array+8
 ; CHECK-NEXT: .quad .LRef.nested_array+8

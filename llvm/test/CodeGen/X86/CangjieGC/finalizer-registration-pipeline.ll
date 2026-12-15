@@ -141,7 +141,7 @@ define i8 addrspace(1)* @plain_control(i8* %ti) gc "cangjie" {
   ret i8 addrspace(1)* %obj
 }
 
-; COMMON: .cjmetadata.stackmap
+; COMMON: cjmeta_stackmap
 ; ROOTS: attributes #[[CLEANUP]] = { noinline "cangjie" }
 !0 = !{}
 !1 = !{!"HasFinalizer"}

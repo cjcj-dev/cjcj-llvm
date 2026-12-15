@@ -530,6 +530,9 @@ static unsigned getELFSectionFlags(SectionKind K) {
   if (K.isWriteable())
     Flags |= ELF::SHF_WRITE;
 
+  if (K.isCJRetained())
+    Flags |= ELF::SHF_GNU_RETAIN;
+
   if (K.isThreadLocal())
     Flags |= ELF::SHF_TLS;
 
@@ -602,25 +605,25 @@ static StringRef getCJSectionPrefixForGlobal(SectionKind Kind) {
   assert((Kind.isCJMetaData() && !Kind.isCJMetadataInfo()) &&
          "It is not a cangjie section Kind!");
   if (Kind.isCJTypeInfo())
-    return ".cjmetadata.typeinfo";
+    return "cjmeta_typeinfo";
   if (Kind.isCJTypeTemplate())
-    return ".cjmetadata.typetemplate";
+    return "cjmeta_typetemplate";
   if (Kind.isCJTypeFields())
-    return ".cjmetadata.type.fields";
+    return "cjmeta_type_fields";
   if (Kind.isCJGCTib())
-    return ".cjmetadata.gctib";
+    return "cjmeta_gctib";
   if (Kind.isCJMTable())
-    return ".cjmetadata.mtable";
+    return "cjmeta_mtable";
   if (Kind.isCJTypeExt())
-    return ".cjmetadata.type.ext";
+    return "cjmeta_type_ext";
   if (Kind.isCJReflectPkgInfo())
-    return ".cjmetadata.reflect.pkginfo";
+    return "cjmeta_reflect_pkginfo";
   if (Kind.isCJReflectGV())
-    return ".cjmetadata.reflect.gv";
+    return "cjmeta_reflect_gv";
   if (Kind.isCJInnerTypeExtensions())
-    return ".cjmetadata.innerty.eds";
+    return "cjmeta_innerty_eds";
   if (Kind.isCJReflectGenericTI())
-    return ".cjmetadata.reflect.generic.ti";
+    return "cjmeta_reflect_generic_ti";
   llvm_unreachable("Unknown section kind");
 }
 
@@ -628,25 +631,25 @@ static StringRef getCJCOFFSectionPrefixForGlobal(SectionKind Kind) {
   assert((Kind.isCJMetaData() && !Kind.isCJMetadataInfo()) &&
         "It is not a cangjie section kind!");
   if (Kind.isCJTypeInfo())
-    return ".cjti";
+    return ".cjti$m";
   if (Kind.isCJTypeTemplate())
-    return ".cjtt";
+    return ".cjtt$m";
   if (Kind.isCJTypeFields())
-    return ".cjfield";
+    return ".cjfield$m";
   if (Kind.isCJGCTib())
-    return ".cjgctib";
+    return ".cjgctib$m";
   if (Kind.isCJMTable())
-    return ".cjmtbl";
+    return ".cjmtbl$m";
   if (Kind.isCJTypeExt())
-    return ".cjtpe";
+    return ".cjtpe$m";
   if (Kind.isCJReflectPkgInfo())
-    return ".cjrflp";
+    return ".cjrflp$m";
   if (Kind.isCJReflectGV())
-    return ".cjrflv";
+    return ".cjrflv$m";
   if (Kind.isCJInnerTypeExtensions())
-    return ".cjinty";
+    return ".cjinty$m";
   if (Kind.isCJReflectGenericTI())
-    return ".cjrflg";
+    return ".cjrflg$m";
   llvm_unreachable("Unknown section kind");
 }
 
@@ -938,7 +941,11 @@ static MCSectionELF *selectELFSectionForGlobal(
   bool UniqueSectionName = false;
   unsigned UniqueID = MCContext::GenericSectionID;
   if (EmitUniqueSection) {
-    if (TM.getUniqueSectionNames()) {
+    // Keep CJ metadata sections under their exact C-identifier name so ELF
+    // linkers concatenate them and synthesize __start_<sec> / __stop_<sec>
+    // without a linker script, while preserving per-symbol UniqueID sections
+    // for COMDAT and --gc-sections.
+    if (TM.getUniqueSectionNames() && !Kind.isCJMetaData()) {
       UniqueSectionName = true;
     } else {
       UniqueID = *NextUniqueID;
@@ -1403,9 +1410,18 @@ MCSection *TargetLoweringObjectFileMachO::SelectSectionForGlobal(
   if (Kind.isText())
     return GO->isWeakForLinker() ? TextCoalSection : TextSection;
 
-  if (Kind.isCJMetaData())
-    return getContext().getMachOSection("__CJ_METADATA",
-        getCJMachOSectionPrefixForGlobal(Kind), 0, SectionKind::getReadOnly());
+  if (Kind.isCJMetaData()) {
+    const bool IsMutable = Kind.isCJTypeInfo() || Kind.isCJTypeTemplate() ||
+                           Kind.isCJMTable() || Kind.isCJReflectGV();
+    const unsigned TAA =
+        (Kind.isCJInnerTypeExtensions() || Kind.isCJReflectPkgInfo())
+            ? MachO::S_ATTR_NO_DEAD_STRIP
+            : 0;
+    return getContext().getMachOSection(
+        IsMutable ? "__CJ_METADATA" : "__DATA_CONST",
+        getCJMachOSectionPrefixForGlobal(Kind), TAA,
+        SectionKind::getReadOnly());
+  }
 
   // If this is weak/linkonce, put this in a coalescable section, either in text
   // or data depending on if it is writable.
@@ -1664,7 +1680,7 @@ getCOFFSectionFlags(SectionKind K, const TargetMachine &TM) {
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
       COFF::IMAGE_SCN_MEM_READ |
       COFF::IMAGE_SCN_MEM_WRITE;
-  else if (K.isReadOnly() || K.isReadOnlyWithRel())
+  else if (K.isReadOnly() || K.isReadOnlyWithRel() || K.isCJReadOnly())
     Flags |=
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
       COFF::IMAGE_SCN_MEM_READ;
@@ -1828,11 +1844,15 @@ MCSection *TargetLoweringObjectFileCOFF::SelectSectionForGlobal(
     return ReadOnlySection;
 
   if (Kind.isCJMetaData()) {
+    unsigned Characteristics =
+        COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+    if (!Kind.isCJReadOnly())
+      Characteristics |= COFF::IMAGE_SCN_MEM_WRITE;
     return getContext().getCOFFSection(getCOFFSectionNameForUniqueGlobal(Kind),
-                                       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
-                                           COFF::IMAGE_SCN_MEM_READ |
-                                           COFF::IMAGE_SCN_MEM_WRITE,
-                                       SectionKind::getReadOnly());
+                                       Characteristics,
+                                       Kind.isCJReadOnly()
+                                           ? SectionKind::getReadOnly()
+                                           : SectionKind::getData());
   }
 
   // Note: we claim that common symbols are put in BSSSection, but they are
