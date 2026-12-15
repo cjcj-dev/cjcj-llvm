@@ -786,22 +786,28 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
   if (!ValidPred)
     return None;
 
-  // Nested dynamic-bound inner loops (such as short triangular inner loops)
-  // pay strip.chunk + strip.poll entry overhead on every outer iteration.
-  // Restrict nested scalar loops to tight, low-PHI scans where per-iteration
-  // poll and LoadBadMask savings amortize chunk entry cost cleanly, while
-  // allowing power-of-2 stepped vectorized inner loops (which carry vector
-  // reduction/IV PHIs and are guarded by LoopVectorize's min.iters.check).
+  // Nested dynamic-bound inner loops (such as short triangular FP loops like
+  // nbody advance()) pay strip.chunk + strip.poll entry overhead on every outer
+  // iteration. Gate nested loops by workload shape:
+  // - Power-of-2 stepped (vectorized) inner loops: <= 2 blocks, <= 96 insts,
+  //   <= 8 PHIs (guarded by LoopVectorize's min.iters.check).
+  // - Non-FP integer / managed reference-scan inner loops (zero FP ops/PHIs):
+  //   <= 8 blocks, <= 48 insts, <= 3 PHIs — covers multi-block ref scans (such
+  //   as ArrayList/node searches) where strip-mining also hoists LoadBadMask
+  //   and removes per-iteration GC pointer relocations.
+  // - FP scalar inner loops: tight scans only (<= 2 blocks, <= 24 insts,
+  //   <= 2 PHIs) so heavy short FP inner loops are not strip-mined.
   const bool IsNested = L->getParentLoop() != nullptr;
-  const unsigned MaxBlocks = IsNested ? 2 : 24;
-  const unsigned MaxInsts = IsNested ? (StepLog2 > 0 ? 96 : 24) : 192;
-  const unsigned MaxNestedPhis = StepLog2 > 0 ? 8 : 2;
-  if (IsNested && NumHeaderPhis > MaxNestedPhis)
+  const unsigned HardMaxBlocks = !IsNested ? 24 : (StepLog2 > 0 ? 2 : 8);
+  const unsigned HardMaxInsts = !IsNested ? 192 : (StepLog2 > 0 ? 96 : 48);
+  const unsigned HardMaxNestedPhis = StepLog2 > 0 ? 8 : 3;
+  if (IsNested && NumHeaderPhis > HardMaxNestedPhis)
     return None;
-  if (L->getNumBlocks() > MaxBlocks)
+  if (L->getNumBlocks() > HardMaxBlocks)
     return None;
 
   unsigned NumInsts = 0;
+  bool HasFPOp = false;
   for (BasicBlock *BB : L->blocks()) {
     if (BB->isEHPad())
       return None;
@@ -811,8 +817,13 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
     for (Instruction &I : *BB) {
       if (isa<DbgInfoIntrinsic>(I))
         continue;
-      if (++NumInsts > MaxInsts)
+      if (++NumInsts > HardMaxInsts)
         return None;
+      if (I.getType()->isFPOrFPVectorTy() ||
+          llvm::any_of(I.operands(), [](const Use &U) {
+            return U->getType()->isFPOrFPVectorTy();
+          }))
+        HasFPOp = true;
       if (auto *Call = dyn_cast<CallBase>(&I)) {
         if (auto *CI = dyn_cast<CallInst>(Call))
           if (CI->isInlineAsm())
@@ -822,6 +833,9 @@ getStripMineableCountedLoop(Loop *L, const TargetLibraryInfo &TLI,
       }
     }
   }
+  if (IsNested && StepLog2 == 0 && HasFPOp &&
+      (L->getNumBlocks() > 2 || NumInsts > 24 || NumHeaderPhis > 2))
+    return None;
 
   Value *Init = IV->getIncomingValueForBlock(Pre);
   Value *Limit = Cmp->getOperand(LimitOpIdx);

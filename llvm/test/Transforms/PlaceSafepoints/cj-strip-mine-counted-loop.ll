@@ -359,6 +359,157 @@ exit:
   ret double %res
 }
 
+; 8. Nested multi-block (4-block) non-FP managed reference-scan loop
+;    (Astar::search ArrayList scan shape: header+nullcheck -> cmp x -> cmp y ->
+;    latch): MUST strip-mine so LoadBadMask hoists into strip.chunk and
+;    per-iteration safepoint / GC pointer relocations move to strip.poll.backedge,
+;    while the outer loop retains its own poll for bounded TTSP.
+; CHECK-LABEL: @nested_multiblock_ref_scan(
+; CHECK: strip.chunk:
+; CHECK: %strip.first = add i64 %strip.start, 1
+; CHECK: %strip.step = call i64 @llvm.umin.i64(i64 %strip.dist, i64 1023)
+; CHECK: inner.header:
+; CHECK-NOT: @CJ_MCC_HandleSafepoint
+; CHECK: inner.latch:
+; CHECK-NOT: @CJ_MCC_HandleSafepoint
+; CHECK: %strip.done = icmp eq i64 %j.next, %strip.stop
+; CHECK: br i1 %strip.done, label %strip.poll, label %inner.header
+; CHECK: strip.poll.backedge:
+; CHECK-NEXT: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+; CHECK: outer.latch:
+; CHECK: call cangjiegccc void @CJ_MCC_HandleSafepoint()
+;
+; GC-LABEL: @nested_multiblock_ref_scan(
+; GC: strip.chunk:
+; GC: inner.header:
+; GC-NOT: @llvm.cj.gc.statepoint
+; GC: inner.latch:
+; GC-NOT: @llvm.cj.gc.statepoint
+; GC: strip.poll.backedge:
+; GC: @llvm.cj.gc.statepoint
+;
+; BARRIER-LABEL: define i64 @nested_multiblock_ref_scan(
+; BARRIER: strip.chunk:
+; BARRIER: cj.gcdata.loop.init
+; BARRIER: cj.loadbadmask.loop.init
+; BARRIER: inner.header:
+; BARRIER-NOT: @CJ_MCC_HandleSafepoint
+; BARRIER-NOT: @llvm.cj.gc.statepoint
+; BARRIER: strip.poll.backedge:
+; BARRIER: @llvm.cj.gc.statepoint
+define i64 @nested_multiblock_ref_scan(ptr addrspace(1) %arr, i64 %n, i64 %m, i64 %tx, i64 %ty) gc "cangjie" {
+entry:
+  br label %outer
+
+outer:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %outer.latch ]
+  %hits = phi i64 [ 0, %entry ], [ %hits.next, %outer.latch ]
+  br label %inner.header
+
+inner.header:
+  %j = phi i64 [ 0, %outer ], [ %j.next, %inner.latch ]
+  %slot = getelementptr inbounds ptr addrspace(1), ptr addrspace(1) %arr, i64 %j
+  %node = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %arr, ptr addrspace(1) %slot)
+  %j.next = add nuw nsw i64 %j, 1
+  %is.null = icmp eq ptr addrspace(1) %node, null
+  br i1 %is.null, label %outer.latch, label %cmp.x
+
+cmp.x:
+  %px = getelementptr inbounds i64, ptr addrspace(1) %node, i64 1
+  %vx = load i64, ptr addrspace(1) %px, align 8
+  %eq.x = icmp eq i64 %vx, %tx
+  br i1 %eq.x, label %cmp.y, label %inner.latch
+
+cmp.y:
+  %py = getelementptr inbounds i64, ptr addrspace(1) %node, i64 2
+  %vy = load i64, ptr addrspace(1) %py, align 8
+  %eq.y = icmp eq i64 %vy, %ty
+  br i1 %eq.y, label %outer.latch, label %inner.latch
+
+inner.latch:
+  %inner.done = icmp eq i64 %j.next, %m
+  br i1 %inner.done, label %outer.latch, label %inner.header
+
+outer.latch:
+  %found = phi i64 [ 0, %inner.header ], [ 1, %cmp.y ], [ 0, %inner.latch ]
+  %hits.next = add i64 %hits, %found
+  %i.next = add i64 %i, 1
+  %outer.cond = icmp slt i64 %i.next, %n
+  br i1 %outer.cond, label %outer, label %exit
+
+exit:
+  ret i64 %hits.next
+}
+
+; 9. Negative control (nbody advance() shape): nested FP-heavy 1-block loop
+;    (>24 insts) MUST remain rejected EVEN WHEN it contains gcread.ref!
+; CHECK-LABEL: @reject_nested_fp_heavy_with_gcread(
+; CHECK-NOT: strip.chunk
+; CHECK: inner:
+; CHECK: @CJ_MCC_HandleSafepoint
+define void @reject_nested_fp_heavy_with_gcread(ptr addrspace(1) %bodies, i64 %n, double %dt) gc "cangjie" {
+entry:
+  br label %outer
+
+outer:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %outer.latch ]
+  %i.next = add nuw nsw i64 %i, 1
+  %slot.i = getelementptr inbounds ptr addrspace(1), ptr addrspace(1) %bodies, i64 %i
+  %bi = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %bodies, ptr addrspace(1) %slot.i)
+  %xi = load double, ptr addrspace(1) %bi, align 8
+  %pyi = getelementptr inbounds double, ptr addrspace(1) %bi, i64 1
+  %yi = load double, ptr addrspace(1) %pyi, align 8
+  %pzi = getelementptr inbounds double, ptr addrspace(1) %bi, i64 2
+  %zi = load double, ptr addrspace(1) %pzi, align 8
+  br label %inner
+
+inner:
+  %j = phi i64 [ %i.next, %outer ], [ %j.next, %inner ]
+  %slot.j = getelementptr inbounds ptr addrspace(1), ptr addrspace(1) %bodies, i64 %j
+  %bj = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %bodies, ptr addrspace(1) %slot.j)
+  %xj = load double, ptr addrspace(1) %bj, align 8
+  %pyj = getelementptr inbounds double, ptr addrspace(1) %bj, i64 1
+  %yj = load double, ptr addrspace(1) %pyj, align 8
+  %pzj = getelementptr inbounds double, ptr addrspace(1) %bj, i64 2
+  %zj = load double, ptr addrspace(1) %pzj, align 8
+  %dx = fsub fast double %xi, %xj
+  %dy = fsub fast double %yi, %yj
+  %dz = fsub fast double %zi, %zj
+  %dx2 = fmul fast double %dx, %dx
+  %dy2 = fmul fast double %dy, %dy
+  %dz2 = fmul fast double %dz, %dz
+  %s1 = fadd fast double %dx2, %dy2
+  %dsq = fadd fast double %s1, %dz2
+  %dist = call fast double @llvm.sqrt.f64(double %dsq)
+  %d3 = fmul fast double %dist, %dsq
+  %mag = fdiv fast double %dt, %d3
+  %ux = fmul fast double %dx, %mag
+  %uy = fmul fast double %dy, %mag
+  %uz = fmul fast double %dz, %mag
+  %pvx = getelementptr inbounds double, ptr addrspace(1) %bj, i64 3
+  %vx = load double, ptr addrspace(1) %pvx, align 8
+  %vx2 = fadd fast double %vx, %ux
+  store double %vx2, ptr addrspace(1) %pvx, align 8
+  %pvy = getelementptr inbounds double, ptr addrspace(1) %bj, i64 4
+  %vy = load double, ptr addrspace(1) %pvy, align 8
+  %vy2 = fadd fast double %vy, %uy
+  store double %vy2, ptr addrspace(1) %pvy, align 8
+  %pvz = getelementptr inbounds double, ptr addrspace(1) %bj, i64 5
+  %vz = load double, ptr addrspace(1) %pvz, align 8
+  %vz2 = fadd fast double %vz, %uz
+  store double %vz2, ptr addrspace(1) %pvz, align 8
+  %j.next = add nuw nsw i64 %j, 1
+  %inner.cond = icmp slt i64 %j.next, %n
+  br i1 %inner.cond, label %inner, label %outer.latch
+
+outer.latch:
+  %outer.cond = icmp slt i64 %i.next, %n
+  br i1 %outer.cond, label %outer, label %exit
+
+exit:
+  ret void
+}
+
 declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
 declare double @llvm.sqrt.f64(double)
 declare void @external_may_safepoint()
