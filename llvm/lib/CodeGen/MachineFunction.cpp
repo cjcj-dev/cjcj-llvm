@@ -188,9 +188,12 @@ void MachineFunction::init() {
 
   MFInfo = nullptr;
   // We can realign the stack if the target supports it and the user hasn't
-  // explicitly asked us not to.
+  // explicitly asked us not to. Cangjie GC stackmaps and StackGrow assume
+  // fixed RBP-relative frames and cannot tolerate dynamic stack realignment
+  // (e.g. `andq $-32, %rsp` for AVX YMM/ZMM spills).
   bool CanRealignSP = STI->getFrameLowering()->isStackRealignable() &&
-                      !F.hasFnAttribute("no-realign-stack");
+                      !F.hasFnAttribute("no-realign-stack") &&
+                      !F.hasCangjieGC();
   FrameInfo = new (Allocator) MachineFrameInfo(
       getFnStackAlignment(STI, F), /*StackRealignable=*/CanRealignSP,
       /*ForcedRealign=*/CanRealignSP &&
@@ -198,7 +201,7 @@ void MachineFunction::init() {
 
   setUnsafeStackSize(F, *FrameInfo);
 
-  if (F.hasFnAttribute(Attribute::StackAlignment))
+  if (CanRealignSP && F.hasFnAttribute(Attribute::StackAlignment))
     FrameInfo->ensureMaxAlignment(*F.getFnStackAlign());
   ConstantPool = new (Allocator) MachineConstantPool(getDataLayout());
   Alignment = STI->getTargetLowering()->getMinFunctionAlignment();

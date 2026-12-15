@@ -746,6 +746,10 @@ StackMaps::FunctionInfo &StackMaps::getOrInsertFnInfo(const MCSymbol *FnSym) {
     // get the stack size of the current function
     const MachineFrameInfo &MFI = AP.MF->getFrameInfo();
     const TargetRegisterInfo *RegInfo = AP.MF->getSubtarget().getRegisterInfo();
+    if (CJPipeline && RegInfo->hasStackRealignment(*(AP.MF))) {
+      report_fatal_error(
+          "Cangjie stackmap does not support dynamic stack realignment");
+    }
     bool HasDynamicFrameSize =
         MFI.hasVarSizedObjects() || RegInfo->hasStackRealignment(*(AP.MF));
     uint64_t FrameSize = HasDynamicFrameSize ? UINT64_MAX : MFI.getStackSize();

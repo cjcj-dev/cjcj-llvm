@@ -477,7 +477,8 @@ bool TargetRegisterInfo::isCalleeSavedPhysReg(
 }
 
 bool TargetRegisterInfo::canRealignStack(const MachineFunction &MF) const {
-  return !MF.getFunction().hasFnAttribute("no-realign-stack");
+  const Function &F = MF.getFunction();
+  return !F.hasFnAttribute("no-realign-stack") && !F.hasCangjieGC();
 }
 
 bool TargetRegisterInfo::shouldRealignStack(const MachineFunction &MF) const {
