@@ -393,13 +393,12 @@ static uint64_t pow10LoopScale(unsigned Depth) {
 }
 
 static CJSpecSimResult
-simulateCJSpecialization(Function *F, const SmallVectorImpl<ArgInfo> &Args,
+simulateCJSpecialization(Function *F, const LoopInfo &LI,
+                         const SmallVectorImpl<ArgInfo> &Args,
                          const DataLayout &DL,
                          std::function<TargetLibraryInfo &(Function &)> &GetTLI,
                          unsigned CallDepthRemaining) {
   CJSpecSimResult Res;
-  DominatorTree DT(*F);
-  LoopInfo LI(DT);
   auto &TLI = GetTLI(*F);
 
   DenseMap<const Value *, Constant *> ConstMap;
@@ -497,6 +496,7 @@ simulateCJSpecialization(Function *F, const SmallVectorImpl<ArgInfo> &Args,
           Function *Callee = CB->getCalledFunction();
           if (Callee && !Callee->isDeclaration() && Callee != F &&
               Callee->hasExactDefinition() &&
+              CB->getFunctionType() == Callee->getFunctionType() &&
               Callee->getInstructionCount() <= CJFuncSpecMaxInsts) {
             SmallVector<ArgInfo, 4> CalleeArgs;
             for (Argument &Formal : Callee->args()) {
@@ -504,14 +504,19 @@ simulateCJSpecialization(Function *F, const SmallVectorImpl<ArgInfo> &Args,
               if (ArgNo >= CB->arg_size())
                 break;
               Value *Actual = CB->getArgOperand(ArgNo);
-              if (isa<Constant>(Actual))
+              if (isa<Constant>(Actual) ||
+                  Actual->getType() != Formal.getType())
                 continue;
               if (Constant *MC = LookupConst(Actual))
-                CalleeArgs.push_back({&Formal, MC});
+                if (MC->getType() == Formal.getType())
+                  CalleeArgs.push_back({&Formal, MC});
             }
             if (!CalleeArgs.empty()) {
+              DominatorTree CalleeDT(*Callee);
+              LoopInfo CalleeLI(CalleeDT);
               CJSpecSimResult Sub = simulateCJSpecialization(
-                  Callee, CalleeArgs, DL, GetTLI, CallDepthRemaining - 1);
+                  Callee, CalleeLI, CalleeArgs, DL, GetTLI,
+                  CallDepthRemaining - 1);
               Res.LoopSimpBonus += Sub.LoopSimpBonus * 10 * LoopScale;
               if (Sub.TotalInsts > 0 && Sub.DeadInsts >= 20 &&
                   Sub.DeadInsts * 3 >= Sub.TotalInsts)
@@ -770,6 +775,9 @@ private:
         UniqueSpecs.push_back(std::move(Entry));
     }
 
+    if (UniqueSpecs.empty())
+      return false;
+
     if (CJMode && !ForceFunctionSpecialization) {
       DominatorTree DT(*F);
       LoopInfo LI(DT);
@@ -779,7 +787,7 @@ private:
       for (auto &Entry : UniqueSpecs) {
         SpecializationInfo &S = Entry.second;
         CJSpecSimResult Sim = simulateCJSpecialization(
-            F, S.Args, DL, GetTLI, /*CallDepthRemaining=*/1);
+            F, LI, S.Args, DL, GetTLI, /*CallDepthRemaining=*/1);
         unsigned LiveInsts =
             Sim.TotalInsts > Sim.DeadInsts ? Sim.TotalInsts - Sim.DeadInsts : 0;
         uint64_t NetCost = uint64_t(LiveInsts) * InlineConstants::InstrCost *
@@ -807,9 +815,12 @@ private:
 
     WorkList = std::move(UniqueSpecs);
 
-    // Sort the candidates in descending order.
+    // Sort candidates by Gain descending, breaking ties by more specialized
+    // arguments first so superset specs rewrite before subset specs.
     llvm::stable_sort(WorkList, [](const auto &L, const auto &R) {
-      return L.second.Gain > R.second.Gain;
+      if (L.second.Gain != R.second.Gain)
+        return L.second.Gain > R.second.Gain;
+      return L.second.Args.size() > R.second.Args.size();
     });
 
     // Truncate the worklist to 'MaxClonesThreshold' candidates if necessary.
@@ -856,6 +867,10 @@ private:
     if (F->hasFnAttribute(Attribute::AlwaysInline))
       return false;
 
+    if (CJMode && (F->hasFnAttribute(Attribute::Naked) ||
+                   F->hasFnAttribute("cjinit")))
+      return false;
+
     LLVM_DEBUG(dbgs() << "FnSpecialization: Try function: " << F->getName()
                       << "\n");
     return true;
@@ -863,6 +878,21 @@ private:
 
   void specializeFunction(Function *F, SpecializationInfo &S,
                           FuncList &WorkList) {
+    // Skip if all matching direct call sites were already rewritten by an
+    // earlier specialization in the same batch (avoid zero-caller dead clones).
+    bool HasMatchingCall = any_of(F->users(), [&](User *U) {
+      auto *CS = dyn_cast<CallBase>(U);
+      if (!CS || CS->getCalledFunction() != F ||
+          CS->getFunctionType() != F->getFunctionType() ||
+          CS->hasFnAttr(Attribute::MinSize))
+        return false;
+      return all_of(S.Args, [CS](const ArgInfo &Arg) {
+        return CS->getArgOperand(Arg.Formal->getArgNo()) == Arg.Actual;
+      });
+    });
+    if (!HasMatchingCall)
+      return;
+
     ValueToValueMapTy Mappings;
     Function *Clone = cloneCandidateFunction(F, Mappings);
     if (!F->hasLocalLinkage()) {
@@ -1078,6 +1108,9 @@ private:
       if (!isa<CallInst>(U) && !isa<InvokeInst>(U))
         continue;
       auto &CS = *cast<CallBase>(U);
+      if (CS.getCalledFunction() != F ||
+          CS.getFunctionType() != F->getFunctionType())
+        continue;
       // If the call site has attribute minsize set, that callsite won't be
       // specialized.
       if (CS.hasFnAttr(Attribute::MinSize))
@@ -1130,7 +1163,9 @@ private:
       if (!isa<CallInst>(U) && !isa<InvokeInst>(U))
         continue;
       auto &CS = *cast<CallBase>(U);
-      if (!CS.getCalledFunction() || CS.getCalledFunction() != F)
+      if (CS.getCalledFunction() != F ||
+          CS.getFunctionType() != F->getFunctionType() ||
+          CS.hasFnAttr(Attribute::MinSize))
         continue;
       CallSitesToRewrite.push_back(&CS);
     }
@@ -1232,11 +1267,14 @@ bool llvm::runFunctionSpecialization(
     // untouched for any external or indirect callers.
     if (CJMode && F.hasExactDefinition() && !F.hasOptSize() &&
         !F.hasMinSize() && !F.hasFnAttribute(Attribute::NoInline) &&
-        !F.hasFnAttribute(Attribute::AlwaysInline) && !F.isPresplitCoroutine()) {
+        !F.hasFnAttribute(Attribute::AlwaysInline) &&
+        !F.hasFnAttribute(Attribute::Naked) && !F.hasFnAttribute("cjinit") &&
+        !F.isPresplitCoroutine()) {
       bool HasConstDirectCall = false;
       for (User *U : F.users()) {
         auto *CB = dyn_cast<CallBase>(U);
         if (!CB || CB->getCalledFunction() != &F ||
+            CB->getFunctionType() != F.getFunctionType() ||
             CB->hasFnAttr(Attribute::MinSize))
           continue;
         for (const Use &Arg : CB->args()) {

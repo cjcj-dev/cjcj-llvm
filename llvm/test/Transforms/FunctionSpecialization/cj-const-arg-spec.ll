@@ -166,9 +166,11 @@ define void @caller_fdiv(ptr %x, i64 %n, double %dyn) {
 ; CHECK: call double @reject_no_loop(double %v, i64 1)
 ; CHECK: call void @reject_optsize(ptr %x, i64 %n, double 4.000000e+00)
 ; CHECK: call void @reject_non_simplifying_const(ptr %x, i64 %n, double 3.140000e+00)
+; CHECK: call void @reject_cjinit_loop(ptr %x, i64 %n, double 4.000000e+00)
 ; CHECK-NOT: define internal {{.*}} @reject_no_loop.
 ; CHECK-NOT: define internal {{.*}} @reject_optsize.
 ; CHECK-NOT: define internal {{.*}} @reject_non_simplifying_const.
+; CHECK-NOT: define internal {{.*}} @reject_cjinit_loop.
 
 define double @reject_no_loop(double %v, i64 %a) {
 entry:
@@ -251,11 +253,101 @@ exit:
   ret void
 }
 
+define void @reject_cjinit_loop(ptr %x, i64 %n, double %scale) "cjinit" {
+entry:
+  %c = icmp sgt i64 %n, 0
+  br i1 %c, label %loop, label %exit
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %p = getelementptr inbounds double, ptr %x, i64 %i
+  %v = load double, ptr %p, align 8
+  %q = fdiv double %v, %scale
+  %t1 = fadd double %q, 1.0
+  %t2 = fadd double %t1, 2.0
+  %t3 = fadd double %t2, 3.0
+  %t4 = fadd double %t3, 4.0
+  %t5 = fadd double %t4, 5.0
+  %t6 = fadd double %t5, 6.0
+  %t7 = fadd double %t6, 7.0
+  %t8 = fadd double %t7, 8.0
+  %t9 = fadd double %t8, 9.0
+  %t10 = fadd double %t9, 10.0
+  %t11 = fadd double %t10, 11.0
+  %t12 = fadd double %t11, 12.0
+  %t13 = fadd double %t12, 13.0
+  %t14 = fadd double %t13, 14.0
+  %t15 = fadd double %t14, 15.0
+  store double %t15, ptr %p, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret void
+}
+
 define double @caller_negatives(ptr %x, i64 %n, double %v) {
   %r = call double @reject_no_loop(double %v, i64 1)
   call void @reject_optsize(ptr %x, i64 %n, double 4.0)
   call void @reject_non_simplifying_const(ptr %x, i64 %n, double 3.14)
+  call void @reject_cjinit_loop(ptr %x, i64 %n, double 4.0)
   ret double %r
+}
+
+; 5. Regression test (P0-1): external function that is BOTH directly called
+;    with a constant AND passed as a callback argument to 1-arg and 3-arg
+;    mismatched-type callees must specialize ONLY the direct call and NEVER
+;    inspect callback call-site arguments or rewrite callback arguments.
+declare void @take_fp(ptr)
+declare void @take_fp3(ptr, i32, i32)
+declare void @take_fp3_dbl(ptr, i32, double)
+
+define void @ext_fn_addr_taken(ptr %x, i64 %n, double %scale) {
+entry:
+  %c = icmp sgt i64 %n, 0
+  br i1 %c, label %loop, label %exit
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %p = getelementptr inbounds double, ptr %x, i64 %i
+  %v = load double, ptr %p, align 8
+  %q = fdiv double %v, %scale
+  %t1 = fadd double %q, 1.0
+  %t2 = fadd double %t1, 2.0
+  %t3 = fadd double %t2, 3.0
+  %t4 = fadd double %t3, 4.0
+  %t5 = fadd double %t4, 5.0
+  %t6 = fadd double %t5, 6.0
+  %t7 = fadd double %t6, 7.0
+  %t8 = fadd double %t7, 8.0
+  %t9 = fadd double %t8, 9.0
+  %t10 = fadd double %t9, 10.0
+  %t11 = fadd double %t10, 11.0
+  %t12 = fadd double %t11, 12.0
+  %t13 = fadd double %t12, 13.0
+  %t14 = fadd double %t13, 14.0
+  %t15 = fadd double %t14, 15.0
+  store double %t15, ptr %p, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+; CHECK-LABEL: define void @caller_addr_taken(
+; CHECK: call void @take_fp(ptr @ext_fn_addr_taken)
+; CHECK: call void @take_fp3(ptr @ext_fn_addr_taken, i32 1, i32 4)
+; CHECK: call void @take_fp3_dbl(ptr @ext_fn_addr_taken, i32 1, double 2.000000e+00)
+; CHECK: call void @ext_fn_addr_taken.[[ADDRSPEC:[0-9]+]](ptr %x, i64 %n, double 4.000000e+00)
+define void @caller_addr_taken(ptr %x, i64 %n) {
+  call void @take_fp(ptr @ext_fn_addr_taken)
+  call void @take_fp3(ptr @ext_fn_addr_taken, i32 1, i32 4)
+  call void @take_fp3_dbl(ptr @ext_fn_addr_taken, i32 1, double 2.0)
+  call void @ext_fn_addr_taken(ptr %x, i64 %n, double 4.0)
+  ret void
 }
 
 ; Clones are appended at the end of the module with internal linkage.
@@ -263,3 +355,6 @@ define double @caller_negatives(ptr %x, i64 %n, double %v) {
 ; CHECK: call void @ext_linsolve_body(ptr %x, ptr %x0, i64 %n, i64 1, double 2.500000e-01)
 ; CHECK: define internal void @ext_loop_fdiv.[[FDIVSPEC]](
 ; CHECK: fdiv double %v, 4.000000e+00
+; CHECK: define internal void @ext_fn_addr_taken.[[ADDRSPEC]](
+; CHECK: fdiv double %v, 4.000000e+00
+; CHECK-NOT: fdiv double %v, 2.000000e+00
