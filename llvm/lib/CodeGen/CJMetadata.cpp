@@ -235,7 +235,7 @@ void CJMetadataInfo::recordGlobalVariable(const GlobalVariable *GV) {
       for (unsigned Idx = 0; Idx < C->getNumOperands(); Idx++) {
         Value *Op = C->getOperand(Idx)->stripPointerCasts();
         if (auto *RefGV = dyn_cast<GlobalValue>(Op)) {
-          if (RefGV->hasExternalLinkage())
+          if (RefGV->hasExternalLinkage() || RefGV->isDeclarationForLinker())
             continue;
           StaticGenericTI.push_back(RefGV);
         }

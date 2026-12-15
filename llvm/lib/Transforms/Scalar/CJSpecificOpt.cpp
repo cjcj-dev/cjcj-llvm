@@ -1244,12 +1244,16 @@ static bool generateAliasForStaticGI(Module &M) {
 
       SmallVector<Constant *, 16> NewOperands;
       for (unsigned Idx = 0; Idx < C->getNumOperands(); Idx++) {
-        GlobalVariable *TI = cast<GlobalVariable>(C->getOperand(Idx));
+        auto *TI = dyn_cast<GlobalVariable>(C->getOperand(Idx));
+        if (!TI) {
+          NewOperands.push_back(cast<Constant>(C->getOperand(Idx)));
+          continue;
+        }
 
         // Keep COMDAT references on the prevailing symbol. On ELF, protected
         // visibility allows the table's relative offsets to resolve locally.
         if (TI->hasComdat()) {
-          if (IsELF && TI->hasDefaultVisibility() &&
+          if (IsELF && !TI->hasLocalLinkage() && TI->hasDefaultVisibility() &&
               !TI->isDeclarationForLinker() && TI->hasInitializer()) {
             TI->setVisibility(GlobalValue::ProtectedVisibility);
             Changed = true;
