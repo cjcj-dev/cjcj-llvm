@@ -896,7 +896,7 @@ void AsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
   // wasm32 keeps absolute references in reflection data: the PC-relative
   // .LRef. offsets target the CJ metadata tables, which wasm32 does not emit.
   if (ReflectOffset && !TM.getTargetTriple().isWasm()) {
-    if (GV->hasAttribute("CFileReflect")) {
+    if (GV->isCJReflectPkgInfo() || GV->isCJReflectGV()) {
       IsReflectionGV = true;
     }
   }

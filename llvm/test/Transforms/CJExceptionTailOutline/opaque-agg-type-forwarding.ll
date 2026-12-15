@@ -19,8 +19,8 @@ declare ptr addrspace(1) @ctor_str_a(ptr addrspace(1), ptr "cj-agg-type"="record
 declare ptr addrspace(1) @ctor_str_b(ptr addrspace(1), ptr "cj-agg-type"="record.std.core:String", ptr)
 declare ptr addrspace(1) @ctor_str_args(ptr addrspace(1), ptr "cj-agg-type"="record.std.core:String")
 declare ptr addrspace(1) @ctor_other_args(ptr addrspace(1), ptr "cj-agg-type"="record.custom:Other")
-declare ptr addrspace(1) @"rt$CreateStrError_msg"(ptr "cj-agg-type"="record.std.core:String")
-declare ptr addrspace(1) @"rt$CreateOtherError_msg"(ptr "cj-agg-type"="record.custom:Other")
+declare ptr addrspace(1) @"rt$CreateStrError_msg"(ptr "cj-agg-type"="record.std.core:String") "cj.exception.factory"
+declare ptr addrspace(1) @"rt$CreateOtherError_msg"(ptr "cj-agg-type"="record.custom:Other") "cj.exception.factory"
 
 ; CHECK-LABEL: define void @canonical_str_a(
 ; CHECK-NEXT: call void @"__cj$exception_tail_helper_string_ref_alloc_noalias"(ptr @exc_a, i32 40, ptr @ctor_str_a, ptr @exc_a, ptr "cj-agg-type"="record.std.core:String" %msg)

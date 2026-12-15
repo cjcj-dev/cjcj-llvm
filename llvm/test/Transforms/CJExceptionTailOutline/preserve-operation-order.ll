@@ -11,7 +11,7 @@
 declare i8 addrspace(1)* @CJ_MCC_NewObject(i8*, i32)
 declare void @CJ_MCC_ThrowException(i8 addrspace(1)*)
 declare void @_CExCtor(i8 addrspace(1)*, %TypeInfo*)
-declare i8 addrspace(1)* @"rt$CreateOverflowException_msg"(%"record.std.core:String"*)
+declare i8 addrspace(1)* @"rt$CreateOverflowException_msg"(%"record.std.core:String"*) "cj.exception.factory"
 
 ; CHECK-LABEL: define void @factory_store(
 ; CHECK: %obj = call i8 addrspace(1)* @"rt$CreateOverflowException_msg"

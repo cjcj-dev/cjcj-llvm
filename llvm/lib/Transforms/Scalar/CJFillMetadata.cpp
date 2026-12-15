@@ -677,7 +677,7 @@ static Constant *getOrInsertConstStringGV(Module &M, StringRef Str) {
         M.getOrInsertGlobal(Name, StrContent->getType()));
     StrGV->setInitializer(StrContent);
     StrGV->setLinkage(GlobalValue::InternalLinkage);
-    StrGV->addAttribute("CFileReflect");
+    StrGV->addAttribute("CFileReflectStr");
     StrGV->setAlignment(Align(1));
   }
   return StrGV;
@@ -1125,7 +1125,7 @@ ReflectInfo::buildPackageInfoGV(std::string PackName) {
   auto PackageInfoGV =
       dyn_cast<GlobalVariable>(M.getOrInsertGlobal(PackName, PkgInfoType));
   PackageInfoGV->setLinkage(GlobalValue::ExternalLinkage);
-  PackageInfoGV->addAttribute("CFileReflect");
+  PackageInfoGV->addAttribute("CFileReflectPkgInfo");
   GlobalValue::SanitizerMetadata Meta;
   Meta.NoAddress = true;
   PackageInfoGV->setSanitizerMetadata(Meta);

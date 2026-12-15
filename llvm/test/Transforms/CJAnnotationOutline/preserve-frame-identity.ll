@@ -23,7 +23,7 @@ declare i8* @llvm.eh.dwarf.cfa(i32)
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFframeA() gc "cangjie" {
+define void @_CAFframeA() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.frameaddress.p0i8(i32 0)
   store volatile i8* %address, i8** @observed
@@ -39,7 +39,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFframeB() gc "cangjie" {
+define void @_CAFframeB() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.frameaddress.p0i8(i32 0)
   store volatile i8* %address, i8** @observed
@@ -55,7 +55,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFreturnA() gc "cangjie" {
+define void @_CAFreturnA() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.returnaddress(i32 0)
   store volatile i8* %address, i8** @observed
@@ -71,7 +71,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFreturnB() gc "cangjie" {
+define void @_CAFreturnB() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.returnaddress(i32 0)
   store volatile i8* %address, i8** @observed
@@ -87,7 +87,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFreturnslotA() gc "cangjie" {
+define void @_CAFreturnslotA() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.addressofreturnaddress.p0i8()
   store volatile i8* %address, i8** @observed
@@ -103,7 +103,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFreturnslotB() gc "cangjie" {
+define void @_CAFreturnslotB() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.addressofreturnaddress.p0i8()
   store volatile i8* %address, i8** @observed
@@ -119,7 +119,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFentryspA() gc "cangjie" {
+define void @_CAFentryspA() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.sponentry.p0i8()
   store volatile i8* %address, i8** @observed
@@ -135,7 +135,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFentryspB() gc "cangjie" {
+define void @_CAFentryspB() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.sponentry.p0i8()
   store volatile i8* %address, i8** @observed
@@ -151,7 +151,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFlocalA() gc "cangjie" {
+define void @_CAFlocalA() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.localaddress()
   store volatile i8* %address, i8** @observed
@@ -167,7 +167,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFlocalB() gc "cangjie" {
+define void @_CAFlocalB() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.localaddress()
   store volatile i8* %address, i8** @observed
@@ -183,7 +183,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFcfaA() gc "cangjie" {
+define void @_CAFcfaA() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.eh.dwarf.cfa(i32 0)
   store volatile i8* %address, i8** @observed
@@ -199,7 +199,7 @@ entry:
 ; CHECK-NEXT: store volatile i8* %address, i8** @observed
 ; CHECK: store volatile i32 1, i32* @counter
 ; CHECK-NEXT: ret void
-define void @_CAFcfaB() gc "cangjie" {
+define void @_CAFcfaB() "cj.anno.factory" gc "cangjie" {
 entry:
   %address = call i8* @llvm.eh.dwarf.cfa(i32 0)
   store volatile i8* %address, i8** @observed

@@ -119,13 +119,8 @@ GlobalVariable *extractConstStringStartGV(const Value *Val,
   return const_cast<GlobalVariable *>(GV);
 }
 
-bool isReadOnlyCjStringCallee(const CallBase *CB) {
-  const Function *Callee = CB->getCalledFunction();
-  if (!Callee)
-    return false;
-  StringRef Name = Callee->getName();
-  return Name.startswith("_CN") || Name.startswith("_CV") ||
-         Name.startswith("_CPI");
+bool isReadOnlyCjStringCallee(const CallBase *CB, unsigned ArgNo) {
+  return CB->onlyReadsMemory(ArgNo) || CB->onlyReadsMemory();
 }
 
 struct VerifiedStringLiteralSlot {
@@ -144,7 +139,7 @@ struct VerifiedStringLiteralSlot {
 bool analyzeStringLiteralSlot(AllocaInst *AI, const GlobalVariable *BackingGV,
                               const DominatorTree &DT,
                               VerifiedStringLiteralSlot &Out) {
-  if (!AI->isStaticAlloca() || !AI->getName().startswith("string.literal"))
+  if (!AI->isStaticAlloca())
     return false;
   const auto *ST = dyn_cast<StructType>(AI->getAllocatedType());
   if (!ST || !ST->hasName() || ST->getName() != "record.std.core:String" ||
@@ -239,10 +234,10 @@ bool analyzeStringLiteralSlot(AllocaInst *AI, const GlobalVariable *BackingGV,
           }
           continue;
         }
-        if (!isReadOnlyCjStringCallee(CB))
-          return false;
         unsigned ArgNo = U.getOperandNo();
-        if (ArgNo >= CB->arg_size() || CB->paramHasAttr(ArgNo, Attribute::StructRet))
+        if (ArgNo >= CB->arg_size() ||
+            CB->paramHasAttr(ArgNo, Attribute::StructRet) ||
+            !isReadOnlyCjStringCallee(CB, ArgNo))
           return false;
         NonInitUsers.push_back(Inst);
         continue;
@@ -734,8 +729,7 @@ PreservedAnalyses CJStringLiteralOptPass::run(Function &F,
       F.getParent()->getNamedGlobal(".cjstring.backing");
   if (!BackingGV)
     return PreservedAnalyses::all();
-  StringRef Name = F.getName();
-  if (Name.contains(".cjstring.materialize.") || Name.startswith("_CGP"))
+  if (F.hasFnAttribute("cjinit") || F.hasFnAttribute("cj.string.materialize"))
     return PreservedAnalyses::all();
 
   unsigned BackingReads = 0;

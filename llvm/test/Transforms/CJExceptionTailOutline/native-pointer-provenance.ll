@@ -2,7 +2,7 @@
 
 %Record = type { [32 x i8] }
 
-declare ptr addrspace(1) @"rt$CreateError_msg"(ptr)
+declare ptr addrspace(1) @"rt$CreateError_msg"(ptr) "cj.exception.factory"
 declare void @CJ_MCC_ThrowException(ptr addrspace(1))
 
 ; CHECK-LABEL: define void @from_managed(

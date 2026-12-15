@@ -51,7 +51,7 @@ static bool CJGVMergeable(GlobalVariable &GV) {
   if (CJPipeline &&
       (GV.hasAttribute("CJTITypeArgs") || GV.hasAttribute("CJTypeName") ||
        GV.hasAttribute("CJTIFields") || GV.hasAttribute("CJTIOffsets") ||
-       GV.hasAttribute("CFileReflect"))) {
+       GV.isCJReflectGV())) {
     return true;
   }
   return false;

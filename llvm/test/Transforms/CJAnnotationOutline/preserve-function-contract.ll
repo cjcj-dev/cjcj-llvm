@@ -21,7 +21,7 @@ declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspa
 ; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
 ; CHECK-NOT: _imp(
 ; CHECK: ret void
-define void @_CAFbyvalA(%Arr* byval(%Arr) %0) gc "cangjie" {
+define void @_CAFbyvalA(%Arr* byval(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -39,7 +39,7 @@ bb0:
 ; CHECK-LABEL: define void @_CAFplainA(%Arr* %0)
 ; CHECK: call void @_CAFplainA_imp(%Arr* %0, i8 addrspace(1)** @_CAO7default3bazE, i8 addrspace(1)** @_CAO7default3quxE)
 ; CHECK-NEXT: ret void
-define void @_CAFplainA(%Arr* %0) gc "cangjie" {
+define void @_CAFplainA(%Arr* %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -61,7 +61,7 @@ bb0:
 ; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
 ; CHECK-NOT: _imp(
 ; CHECK: ret void
-define void @_CAFbyvalB(%Arr* byval(%Arr) %0) gc "cangjie" {
+define void @_CAFbyvalB(%Arr* byval(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -83,7 +83,7 @@ bb0:
 ; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
 ; CHECK-NOT: _imp(
 ; CHECK: ret void
-define void @_CAFsretA(%Arr* sret(%Arr) %0) gc "cangjie" {
+define void @_CAFsretA(%Arr* sret(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -105,7 +105,7 @@ bb0:
 ; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
 ; CHECK-NOT: _imp(
 ; CHECK: ret void
-define void @_CAFnonnullA(%Arr* nonnull %0) gc "cangjie" {
+define void @_CAFnonnullA(%Arr* nonnull %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -127,7 +127,7 @@ bb0:
 ; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
 ; CHECK-NOT: _imp(
 ; CHECK: ret void
-define fastcc void @_CAFfastA(%Arr* %0) gc "cangjie" {
+define fastcc void @_CAFfastA(%Arr* %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -149,7 +149,7 @@ bb0:
 ; CHECK: call void {{.*}}@llvm.cj.gcwrite.ref
 ; CHECK-NOT: _imp(
 ; CHECK: ret void
-define void @_CAFnounwindA(%Arr* %0) nounwind gc "cangjie" {
+define void @_CAFnounwindA(%Arr* %0) nounwind "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -167,7 +167,7 @@ bb0:
 ; CHECK-LABEL: define void @_CAFplainB(%Arr* %0)
 ; CHECK: call void @_CAFplainA_imp(%Arr* %0, i8 addrspace(1)** @_CAO7default3fooE, i8 addrspace(1)** @_CAO7default3barE)
 ; CHECK-NEXT: ret void
-define void @_CAFplainB(%Arr* %0) gc "cangjie" {
+define void @_CAFplainB(%Arr* %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*

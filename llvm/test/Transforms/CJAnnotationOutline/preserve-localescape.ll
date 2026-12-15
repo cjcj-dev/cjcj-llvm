@@ -17,7 +17,7 @@ declare void @llvm.cj.gcwrite.static.ref(i8 addrspace(1)*, i8 addrspace(1)**)
 ; CHECK-NEXT: call void (...) @llvm.localescape(i8* %local)
 ; CHECK: store i8 7, i8* %local, align 1
 ; CHECK-NEXT: ret void
-define void @_CAFescapeA() gc "cangjie" {
+define void @_CAFescapeA() "cj.anno.factory" gc "cangjie" {
 entry:
   %local = alloca i8, align 1
   call void (...) @llvm.localescape(i8* %local)
@@ -33,7 +33,7 @@ entry:
 ; CHECK-NEXT: call void (...) @llvm.localescape(i8* %local)
 ; CHECK: store i8 7, i8* %local, align 1
 ; CHECK-NEXT: ret void
-define void @_CAFescapeB() gc "cangjie" {
+define void @_CAFescapeB() "cj.anno.factory" gc "cangjie" {
 entry:
   %local = alloca i8, align 1
   call void (...) @llvm.localescape(i8* %local)
@@ -55,7 +55,7 @@ entry:
 ; CHECK-LABEL: define void @_CAFordinaryA()
 ; CHECK: call void @_CAFordinaryA_imp(i8 addrspace(1)** @slotA)
 ; CHECK-NEXT: ret void
-define void @_CAFordinaryA() gc "cangjie" {
+define void @_CAFordinaryA() "cj.anno.factory" gc "cangjie" {
 entry:
   %local = alloca i8, align 1
   %ref = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** @slotA)
@@ -68,7 +68,7 @@ entry:
 ; CHECK-LABEL: define void @_CAFordinaryB()
 ; CHECK: call void @_CAFordinaryA_imp(i8 addrspace(1)** @slotB)
 ; CHECK-NEXT: ret void
-define void @_CAFordinaryB() gc "cangjie" {
+define void @_CAFordinaryB() "cj.anno.factory" gc "cangjie" {
 entry:
   %local = alloca i8, align 1
   %ref = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** @slotB)

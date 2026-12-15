@@ -10,7 +10,7 @@ declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspa
 @_CAO7default3bazE = internal global i8 addrspace(1)* null
 @_CAO7default3quxE = internal global i8 addrspace(1)* null
 
-define void @_CAF7default3fooE(%Arr* sret(%Arr) %0) gc "cangjie" {
+define void @_CAF7default3fooE(%Arr* sret(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -25,7 +25,7 @@ bb0:
   ret void
 }
 
-define void @_CAF7default3barE(%Arr* sret(%Arr) %0) gc "cangjie" {
+define void @_CAF7default3barE(%Arr* sret(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -42,7 +42,7 @@ bb0:
 
 ; Negative: same shape and slots as the foo/bar group, but the first store lands
 ; at a different offset, so it must not be merged with them.
-define void @_CAF7default3bazE(%Arr* sret(%Arr) %0) gc "cangjie" {
+define void @_CAF7default3bazE(%Arr* sret(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -69,6 +69,7 @@ bb0:
 ; CHECK: getelementptr i8, i8 addrspace(1)* {{.*}}, i64 8
 
 ; CHECK-LABEL: define internal void @_CAF7default3fooE_imp(%Arr* sret(%Arr) %0, i8 addrspace(1)** %slot0, i8 addrspace(1)** %slot1) local_unnamed_addr
+; CHECK-SAME: #[[HELPER:[0-9]+]] gc "cangjie"
 ; CHECK: %[[ARRAS1:.*]] = addrspacecast %Arr* %0 to %Arr addrspace(1)*
 ; CHECK-NEXT: %[[BASE:.*]] = bitcast %Arr addrspace(1)* %[[ARRAS1]] to i8 addrspace(1)*
 ; CHECK-NEXT: %[[VAL0:.*]] = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** %slot0)
@@ -80,3 +81,4 @@ bb0:
 ; CHECK-NEXT: %[[PTR1:.*]] = bitcast i8 addrspace(1)* %[[GEP1]] to i8 addrspace(1)* addrspace(1)*
 ; CHECK-NEXT: call void (i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*, ...) @llvm.cj.gcwrite.ref(i8 addrspace(1)* %[[VAL1]], i8 addrspace(1)* %[[BASE]], i8 addrspace(1)* addrspace(1)* %[[PTR1]])
 ; CHECK-NEXT: ret void
+; CHECK: attributes #[[HELPER]] = { noinline "cj.anno.outlined" }

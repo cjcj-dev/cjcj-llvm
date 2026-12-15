@@ -109,7 +109,7 @@ declare void @_CMsgCtor(i8 addrspace(1)*, i8*)
 
 declare void @_CNat6Sink(i8 addrspace(1)*)
 
-declare i8 addrspace(1)* @"rt$CreateOverflowException_msg"(%"record.std.core:String"*)
+declare i8 addrspace(1)* @"rt$CreateOverflowException_msg"(%"record.std.core:String"*) "cj.exception.factory"
 declare i8 addrspace(1)* @"rt$CreateSomething"(%"record.std.core:String"*)
 
 ; Three arguments, but the middle one is not a `record.std.core:String`.

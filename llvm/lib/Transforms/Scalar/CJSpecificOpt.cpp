@@ -1186,10 +1186,11 @@ static cl::opt<bool>
                                 "back to the legacy StaticGenericTI-only "
                                 "aliasing."));
 
-// Name suffixes of Cangjie type metadata globals emitted by CodeGen
-// (CGType::GetNameOfTypeInfoGV / GetNameOfTypeTemplate).
-static bool isTIMetadataName(StringRef name) {
-  return name.endswith(".ti") || name.endswith(".tt");
+// Cangjie type metadata globals identified by their semantic metadata
+// attributes rather than symbol suffixes.
+static bool isTIMetadataGlobal(const GlobalVariable &gv) {
+  return gv.isCJTypeInfo() || gv.isCJTypeTemplate() ||
+         gv.isCJStaticGenericTI() || gv.isCJReflectGeneticTI();
 }
 
 // A global is worth aliasing iff references to it would otherwise become
@@ -1215,7 +1216,7 @@ static bool isAliasableTIMetadata(const GlobalVariable &gv) {
                          linkage == GlobalValue::LinkOnceODRLinkage;
   if (!linkageOk)
     return false;
-  return isTIMetadataName(gv.getName());
+  return isTIMetadataGlobal(gv);
 }
 
 // Historical implementation retained for non-ELF (Mach-O) platforms, where
@@ -1270,7 +1271,7 @@ static bool generateAliasForStaticGI(Module &M) {
 static bool generateLocalAliasForTIMetadata(Module &M) {
   bool changed = false;
   for (GlobalVariable &gv : M.globals()) {
-    if (!isTIMetadataName(gv.getName()))
+    if (!isTIMetadataGlobal(gv))
       continue;
     // FullLTO: a ti whose prevailing definition lives in a static library is
     // marked available_externally here. ElimAvailExtern keeps the body (it

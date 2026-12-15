@@ -13,7 +13,7 @@ declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspa
 @_CAO7default3bazE = internal global i8 addrspace(1)* null
 @_CAO7default3quxE = internal global i8 addrspace(1)* null
 
-define void @_CAF7default3fooE(%Arr* sret(%Arr) %0) gc "cangjie" {
+define void @_CAF7default3fooE(%Arr* sret(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -28,7 +28,7 @@ bb0:
   ret void
 }
 
-define void @_CAF7default3barE(%Arr* sret(%Arr) %0) gc "cangjie" {
+define void @_CAF7default3barE(%Arr* sret(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -45,7 +45,7 @@ bb0:
 
 ; Negative: same shape and slots as the foo/bar group, but the first store lands
 ; at a different offset, so it must not be merged with them.
-define void @_CAF7default3bazE(%Arr* sret(%Arr) %0) gc "cangjie" {
+define void @_CAF7default3bazE(%Arr* sret(%Arr) %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*

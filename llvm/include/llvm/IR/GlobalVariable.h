@@ -161,7 +161,9 @@ public:
 
   bool isCJMeta() const {
     return hasAttribute("CFileKlass") || hasAttribute("CFileGCTib") ||
-           hasAttribute("CFileReflect") || hasAttribute("cj_generic_ti") ||
+           hasAttribute("CFileReflect") ||
+           hasAttribute("CFileReflectPkgInfo") ||
+           hasAttribute("CFileReflectStr") || hasAttribute("cj_generic_ti") ||
            hasAttribute("CFileMTable") || hasAttribute("CJGlobalValue") ||
            hasAttribute("CFileStaticGenericTI") ||
            hasAttribute("InnerTypeExtensions") ||
@@ -193,10 +195,11 @@ public:
     return hasAttribute("OuterTypeExtensions");
   }
   bool isCJReflectPkgInfo() const {
-    return hasAttribute("CFileReflect") && getName().endswith(".packageInfo");
+    return hasAttribute("CFileReflectPkgInfo");
   }
+  bool isCJReflectStr() const { return hasAttribute("CFileReflectStr"); }
   bool isCJReflectGV() const {
-    return hasAttribute("CFileReflect") && !getName().endswith(".packageInfo");
+    return hasAttribute("CFileReflect") || hasAttribute("CFileReflectStr");
   }
   bool isCJReflectGeneticTI() const { return hasAttribute("cj_generic_ti"); }
   bool isCJStaticGenericTI() const {

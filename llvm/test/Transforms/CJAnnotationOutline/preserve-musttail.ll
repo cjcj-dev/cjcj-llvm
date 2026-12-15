@@ -20,7 +20,7 @@ declare void @finish(%Arr*)
 ; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.static.ref
 ; CHECK: musttail call void @finish(%Arr* %0)
 ; CHECK-NEXT: ret void
-define void @_CAFmusttailA(%Arr* %0) gc "cangjie" {
+define void @_CAFmusttailA(%Arr* %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -42,7 +42,7 @@ bb0:
 ; CHECK: call i8 addrspace(1)* @llvm.cj.gcread.static.ref
 ; CHECK: musttail call void @finish(%Arr* %0)
 ; CHECK-NEXT: ret void
-define void @_CAFmusttailB(%Arr* %0) gc "cangjie" {
+define void @_CAFmusttailB(%Arr* %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -61,7 +61,7 @@ bb0:
 ; CHECK-LABEL: define void @_CAFordinaryA(%Arr* %0)
 ; CHECK: call void @_CAFordinaryA_imp(%Arr* %0, i8 addrspace(1)** @_CAO7default3fooE, i8 addrspace(1)** @_CAO7default3barE)
 ; CHECK-NEXT: ret void
-define void @_CAFordinaryA(%Arr* %0) gc "cangjie" {
+define void @_CAFordinaryA(%Arr* %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*
@@ -80,7 +80,7 @@ bb0:
 ; CHECK-LABEL: define void @_CAFordinaryB(%Arr* %0)
 ; CHECK: call void @_CAFordinaryA_imp(%Arr* %0, i8 addrspace(1)** @_CAO7default3bazE, i8 addrspace(1)** @_CAO7default3quxE)
 ; CHECK-NEXT: ret void
-define void @_CAFordinaryB(%Arr* %0) gc "cangjie" {
+define void @_CAFordinaryB(%Arr* %0) "cj.anno.factory" gc "cangjie" {
 bb0:
   %1 = addrspacecast %Arr* %0 to %Arr addrspace(1)*
   %2 = bitcast %Arr addrspace(1)* %1 to i8 addrspace(1)*

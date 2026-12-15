@@ -308,19 +308,6 @@ public:
     return {DstPtr, SrcPtr};
   }
 
-  bool isPtrEnumOrOption(Value *Ptr) {
-    if (AllocaInst *AI = dyn_cast<AllocaInst>(Ptr)) {
-      Type *AllocatedType = AI->getAllocatedType();
- 
-      if (StructType *ST = dyn_cast<StructType>(AllocatedType)) {
-        StringRef Name = ST->getName();
-        return Name.contains("Option") || Name.contains("enum");
-      }
-    }
- 
-    return false;
-  }
-
   // !cj.heap.slot on gcread.struct/gcwrite.struct states that the whole
   // record storage is a managed-heap field; every split ref slot lies inside
   // that storage, so the domain proof carries over unchanged. Only the
@@ -329,6 +316,11 @@ public:
   void propagateHeapSlot(CallInst *Ref) {
     if (MDNode *MD = Barrier->getMetadata("cj.heap.slot"))
       Ref->setMetadata("cj.heap.slot", MD);
+  }
+
+  void propagateUntrustedRef(CallInst *Ref) {
+    if (MDNode *MD = Barrier->getMetadata(LLVMContext::MD_untrusted_ref))
+      Ref->setMetadata(LLVMContext::MD_untrusted_ref, MD);
   }
 
   // InsertCJTBAA describes a struct read using its destination's layout.
@@ -372,10 +364,7 @@ public:
       ReadRef = IRB.CreateCall(Callee, {SrcCast});
     }
 
-    if (isPtrEnumOrOption(getUnderlyingObject(DstPtr))) {
-      ReadRef->setMetadata(LLVMContext::MD_untrusted_ref,
-                           MDNode::get(ReadRef->getContext(), {}));
-    }
+    propagateUntrustedRef(ReadRef);
     if (SrcPtr->getType()->isOpaquePointerTy())
       ReadRef->setMetadata(LLVMContext::MD_tbaa,
                            getReadFieldTag(RefPos, Int8AS1Ty));

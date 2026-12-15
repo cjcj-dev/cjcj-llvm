@@ -283,10 +283,14 @@ bool LayoutObfuscator::needObfuse(const GlobalVariable &G) {
   std::vector<std::string> AvoidAttribute = {
     "cj-native",
     "CFileReflect",
+    "CFileReflectPkgInfo",
+    "CFileReflectStr",
     "CFileKlass",
     "CFileVTable",
     "CFileMTable",
     "CFileStaticGenericTI",
+    "cj_tt",
+    "cj_generic_ti",
     "Reflection",
     "ReflectionGV",
     "CFileTIExt",
@@ -294,7 +298,8 @@ bool LayoutObfuscator::needObfuse(const GlobalVariable &G) {
   if (GlobalName.empty() || G.getName().startswith("llvm.")) {
     return false;
   }
-  if (G.getName().endswith(".ti") || G.getName().endswith(".tt")) {
+  if (G.isCJTypeInfo() || G.isCJTypeTemplate() || G.isCJStaticGenericTI() ||
+      G.isCJReflectGeneticTI()) {
     return false;
   }
   if (G.getName().equals("cj.sdk.version")) {

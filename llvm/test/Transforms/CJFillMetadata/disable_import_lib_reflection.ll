@@ -26,7 +26,7 @@
 @"std.core:CPointerHandle.tt.reflect" = internal global %"std.core:CPointerHandle.tt.reflectType" { i8* null }, align 8 #1
 @"DefaultHasher.ti" = global %TypeInfo { i8* null, i8 22, i8 64, i16 1, i32 8, %BitMap* null, i32 0, i8 8, i8 0, i16 -32768, i32* null, i8* null, i8* null, i8* null, %TypeInfo* null, %ExtensionDef** null, i8* null, i8* bitcast (%DefaultHasher.ti.reflectType* @"DefaultHasher.ti.reflect" to i8*) }, !RelatedType !0 #0
 @"std.core:CPointerHandle.tt" = global %TypeTemplate { i8* null, i8 22, i8 64, i16 0, i16 0, i8* null, i8* null, i8* null, i8* bitcast (%"std.core:CPointerHandle.tt.reflectType"* @"std.core:CPointerHandle.tt.reflect" to i8*), %ExtensionDef** null, i16 0 } #2
-@test_test.packageInfo = global %test.pkgInfoType { i8* null, i32 1, i32 1, i32 0, i32 0, i64 1, i8* null, i8* null, i8* null, i8* null, i8* null, i8* bitcast (%TypeInfo* @"DefaultHasher.ti" to i8*), i8* bitcast (%TypeTemplate* @"std.core:CPointerHandle.tt" to i8*) }, no_sanitize_address #1
+@test_test.packageInfo = global %test.pkgInfoType { i8* null, i32 1, i32 1, i32 0, i32 0, i64 1, i8* null, i8* null, i8* null, i8* null, i8* null, i8* bitcast (%TypeInfo* @"DefaultHasher.ti" to i8*), i8* bitcast (%TypeTemplate* @"std.core:CPointerHandle.tt" to i8*) }, no_sanitize_address #3
 
 ; Multi-operand payload: Bar.ti.reflect is downgraded to a one-field .dbg
 ; global holding fieldnames; method0/paramName/annotation become unreferenced
@@ -47,10 +47,10 @@
 @"Bar.tt.method0.actualParam" = internal global %Bar.tt.actualParamType {
   i8* bitcast ([12 x i8]* @"Bar.paramName" to i8*)
 }, align 8 #1
-@"Bar.paramName" = internal global [12 x i8] c"actualParam0", align 1 #1
-@"Bar.fieldnames" = internal global [3 x i8] c"Bar", align 1 #1
-@"Bar.methodName" = internal global [7 x i8] c"method0", align 1 #1
-@"Bar.annoName" = internal global [10 x i8] c"annotation", align 1 #1
+@"Bar.paramName" = internal global [12 x i8] c"actualParam0", align 1 #4
+@"Bar.fieldnames" = internal global [3 x i8] c"Bar", align 1 #4
+@"Bar.methodName" = internal global [7 x i8] c"method0", align 1 #4
+@"Bar.annoName" = internal global [10 x i8] c"annotation", align 1 #4
 @"Bar.ti" = global %TypeInfo { i8* null, i8 22, i8 64, i16 1, i32 8, %BitMap* null, i32 0, i8 8, i8 0, i16 -32768, i32* null, i8* null, i8* null, i8* null, %TypeInfo* null, %ExtensionDef** null, i8* null, i8* bitcast (%Bar.ti.reflectType* @"Bar.ti.reflect" to i8*) }, !RelatedType !1 #0
 
 define i8* @keep_ti() {
@@ -100,6 +100,8 @@ define i8* @keep_tt() {
 attributes #0 = { "CFileKlass" }
 attributes #1 = { "CFileReflect" }
 attributes #2 = { "cj_tt" }
+attributes #3 = { "CFileReflectPkgInfo" }
+attributes #4 = { "CFileReflectStr" }
 
 !0 = !{!"record.DefaultHasher"}
 !1 = !{!"record.Bar"}

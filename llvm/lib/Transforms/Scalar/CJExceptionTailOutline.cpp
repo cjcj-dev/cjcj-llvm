@@ -81,7 +81,8 @@ const static StringRef ExceptionFactoryMangleStr =
     "__cj$exception_tail_helper_factory";
 const static StringRef ExceptionCtorArgsMangleStr =
     "__cj$exception_tail_helper_args";
-const static StringRef ExceptionTailHelperPrefix = "__cj$exception_tail_helper";
+constexpr StringRef ExceptionFactoryAttr = "cj.exception.factory";
+constexpr StringRef ExceptionTailAttr = "cj.exception.tail";
 
 /// Rewrites the cold throw tails of one module to shared helpers.
 class CJExceptionTailOutliner {
@@ -89,9 +90,8 @@ public:
   explicit CJExceptionTailOutliner(Module &M) : M(M), C(M.getContext()) {}
 
   bool extractExceptionTails(Function &F) {
-    StringRef Name = F.getName();
     if (F.isDeclaration() || F.hasOptNone() || !F.hasCangjieGC() ||
-        Name.startswith(ExceptionTailHelperPrefix))
+        F.hasFnAttribute(ExceptionTailAttr))
       return false;
 
     SmallVector<CallInst *, 8> ThrowCalls;
@@ -348,6 +348,7 @@ private:
     Func.addFnAttr(Attribute::Cold);
     Func.addFnAttr(Attribute::OptimizeForSize);
     Func.addFnAttr(Attribute::MinSize);
+    Func.addFnAttr(ExceptionTailAttr);
     Func.setGC("cangjie");
     // Win64 stack walking requires unwind data for this new managed frame,
     // including when all direct calls are known not to unwind in LLVM IR.
@@ -643,16 +644,13 @@ private:
     return true;
   }
 
-  /// `rt$Create*Exception*_msg` is the runtime shape that allocates and
+  /// A runtime factory marked with "cj.exception.factory" allocates and
   /// initialises an exception in one call and hands the object back to the
   /// caller. Anything thrown straight after such a call is the cold tail of
   /// the caller.
   static bool isExceptionFactoryCall(const CallInst *CI) {
     const Function *Callee = CI->getCalledFunction();
-    if (Callee == nullptr)
-      return false;
-    StringRef Name = Callee->getName();
-    return Name.startswith("rt$Create") && Name.endswith("_msg");
+    return Callee != nullptr && Callee->hasFnAttribute(ExceptionFactoryAttr);
   }
 
   bool tryExtractExceptionTail(CallInst *ThrowCI) {

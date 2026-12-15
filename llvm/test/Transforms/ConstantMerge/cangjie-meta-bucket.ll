@@ -7,8 +7,8 @@
 @.str.1 = private unnamed_addr constant [4 x i8] c"foo\00"
 @.str.2 = private unnamed_addr constant [4 x i8] c"foo\00"
 
-@r1.reflectStr = internal unnamed_addr constant [4 x i8] c"foo\00" #0
-@r2.reflectStr = internal constant [4 x i8] c"foo\00" #0
+@r1.reflectStr = internal unnamed_addr constant [4 x i8] c"foo\00" #6
+@r2.reflectStr = internal constant [4 x i8] c"foo\00" #6
 
 @t1.name = private unnamed_addr constant [4 x i8] c"foo\00" #1
 @t2.name = private unnamed_addr constant [4 x i8] c"foo\00" #1
@@ -16,8 +16,8 @@
 @ti.1 = internal unnamed_addr constant [4 x i8] c"foo\00" #2
 @ti.2 = internal unnamed_addr constant [4 x i8] c"foo\00" #2
 
-@pkg1.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #0
-@pkg2.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #0
+@pkg1.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #7
+@pkg2.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #7
 
 @native.1 = internal unnamed_addr constant [4 x i8] c"foo\00" #3
 @native.2 = internal unnamed_addr constant [4 x i8] c"foo\00" #3
@@ -36,14 +36,14 @@
 ; CHECK: @t2.name = private unnamed_addr constant [4 x i8] c"foo\00" #1
 ; CHECK: @ti.1 = internal unnamed_addr constant [4 x i8] c"foo\00" #2
 ; CHECK: @ti.2 = internal unnamed_addr constant [4 x i8] c"foo\00" #2
-; CHECK: @pkg1.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #0
-; CHECK: @pkg2.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #0
-; CHECK: @native.1 = internal unnamed_addr constant [4 x i8] c"foo\00" #3
-; CHECK: @native.2 = internal unnamed_addr constant [4 x i8] c"foo\00" #3
+; CHECK: @pkg1.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #3
+; CHECK: @pkg2.packageInfo = internal unnamed_addr constant [4 x i8] c"foo\00" #3
+; CHECK: @native.1 = internal unnamed_addr constant [4 x i8] c"foo\00" #4
+; CHECK: @native.2 = internal unnamed_addr constant [4 x i8] c"foo\00" #4
 ; CHECK-NOT: @lit.1 =
-; CHECK: @lit.2 = private unnamed_addr constant [4 x i8] c"foo\00" #4
+; CHECK: @lit.2 = private unnamed_addr constant [4 x i8] c"foo\00" #5
 ; CHECK-NOT: @sdata.1 =
-; CHECK: @sdata.2 = private unnamed_addr constant [4 x i8] c"foo\00" #5
+; CHECK: @sdata.2 = private unnamed_addr constant [4 x i8] c"foo\00" #6
 
 declare void @use(ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr)
 
@@ -67,3 +67,5 @@ attributes #2 = { "CFileKlass" }
 attributes #3 = { "cj-native" }
 attributes #4 = { "cjstring_literal" }
 attributes #5 = { "cjstring_data" }
+attributes #6 = { "CFileReflectStr" }
+attributes #7 = { "CFileReflectPkgInfo" }

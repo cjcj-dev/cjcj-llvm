@@ -184,4 +184,4 @@ define void @sret_alloc() gc "cangjie" {
 ; OPAQUE-NEXT: call void @CJ_MCC_ThrowException(ptr addrspace(1) %[[REF1]])
 ; CHECK-NEXT: unreachable
 ; CHECK-NOT: define {{.*}}@"__cj$exception_tail_helper
-; CHECK: attributes [[ATTRS]] = { cold minsize noinline noreturn optsize }
+; CHECK: attributes [[ATTRS]] = { cold minsize noinline noreturn optsize "cj.exception.tail" }

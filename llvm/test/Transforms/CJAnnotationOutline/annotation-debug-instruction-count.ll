@@ -11,7 +11,7 @@ declare void @llvm.dbg.label(metadata)
 @_CAO7default3fooE = internal global i8 addrspace(1)* null
 @_CAO7default3barE = internal global i8 addrspace(1)* null
 
-define internal void @_CAO7default3foo_iiHv() gc "cangjie" !dbg !4 {
+define internal void @_CAO7default3foo_iiHv() "cj.anno.init" gc "cangjie" !dbg !4 {
 bb3:
   call void @llvm.dbg.label(metadata !7), !dbg !16
   %0 = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* null, i32 8)
@@ -23,7 +23,7 @@ bb3:
   ret void
 }
 
-define internal void @_CAO7default3bar_iiHv() gc "cangjie" !dbg !10 {
+define internal void @_CAO7default3bar_iiHv() "cj.anno.init" gc "cangjie" !dbg !10 {
 bb3:
   call void @llvm.dbg.label(metadata !13), !dbg !17
   %0 = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* null, i32 8)

@@ -13,8 +13,8 @@
 %"record.std.core:String" = type { i8 addrspace(1)*, i32, i32 }
 
 declare void @CJ_MCC_ThrowException(i8 addrspace(1)*)
-declare i8 addrspace(1)* @"rt$CreateOverflowException_msg"(%"record.std.core:String"*)
-declare i8 addrspace(1)* @"rt$CreateArithmeticException_msg"(%"record.std.core:String"*)
+declare i8 addrspace(1)* @"rt$CreateOverflowException_msg"(%"record.std.core:String"*) "cj.exception.factory"
+declare i8 addrspace(1)* @"rt$CreateArithmeticException_msg"(%"record.std.core:String"*) "cj.exception.factory"
 
 ; CHECK-LABEL: define void @factoryOverflow(
 ; CHECK:         call void @"__cj$exception_tail_helper_factory"(%"record.std.core:String"* %msg, i8 addrspace(1)* (%"record.std.core:String"*)* @"rt$CreateOverflowException_msg") #[[CALL:[0-9]+]]
@@ -49,5 +49,5 @@ r:
 ; CHECK:         %obj = call i8 addrspace(1)* %factory(%"record.std.core:String"* %0)
 ; CHECK-NEXT:    call void @CJ_MCC_ThrowException(i8 addrspace(1)* %obj)
 ; CHECK-NEXT:    unreachable
-; CHECK:       attributes #[[HELPER]] = { cold minsize noinline noreturn optsize }
+; CHECK:       attributes #[[HELPER]] = { cold minsize noinline noreturn optsize "cj.exception.tail" }
 ; CHECK:       attributes #[[CALL]] = { noreturn }

@@ -4,9 +4,9 @@
 %Record = type { i64 }
 
 declare void @CJ_MCC_ThrowException(i8 addrspace(1)*)
-declare i8 addrspace(1)* @"rt$CreateManagedError_msg"(%Object addrspace(1)*)
-declare i8 addrspace(1)* @"rt$CreateOtherError_msg"(i8 addrspace(1)*)
-declare i8 addrspace(1)* @"rt$CreateRecordError_msg"(%Record*)
+declare i8 addrspace(1)* @"rt$CreateManagedError_msg"(%Object addrspace(1)*) "cj.exception.factory"
+declare i8 addrspace(1)* @"rt$CreateOtherError_msg"(i8 addrspace(1)*) "cj.exception.factory"
+declare i8 addrspace(1)* @"rt$CreateRecordError_msg"(%Record*) "cj.exception.factory"
 declare i8 addrspace(1)* @llvm.ptrmask.p1i8.i64(i8 addrspace(1)*, i64)
 
 ; CHECK-LABEL: define void @forward_base(

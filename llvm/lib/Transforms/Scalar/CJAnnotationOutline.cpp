@@ -37,9 +37,9 @@ using namespace llvm;
 
 namespace {
 
-constexpr StringRef AnnotationInitPrefix = "_CAO";
-constexpr StringRef AnnotationFactoryPrefix = "_CAF";
-constexpr StringRef AnnotationInitSuffix = "iiHv";
+constexpr StringRef AnnotationInitAttr = "cj.anno.init";
+constexpr StringRef AnnotationFactoryAttr = "cj.anno.factory";
+constexpr StringRef AnnotationOutlinedAttr = "cj.anno.outlined";
 constexpr StringRef AnnotationInitHelperSuffix = "_imp";
 
 struct AnnotationInitCandidate {
@@ -53,15 +53,6 @@ struct AnnotationFactoryCandidate {
   BasicBlock *BB = nullptr;
   SmallVector<CallInst *> StaticReads;
 };
-
-static bool isAnnotationInitName(StringRef Name) {
-  return Name.startswith(AnnotationInitPrefix) &&
-         Name.endswith(AnnotationInitSuffix);
-}
-
-static bool isAnnotationFactoryName(StringRef Name) {
-  return Name.startswith(AnnotationFactoryPrefix);
-}
 
 static bool isHelperInstruction(const Instruction &I) {
   return !I.isDebugOrPseudoInst() && !isa<ReturnInst>(&I);
@@ -142,22 +133,21 @@ static bool haveSameFunctionContract(const Function &LHS, const Function &RHS) {
           LHS.getPersonalityFn() == RHS.getPersonalityFn());
 }
 
-// Match the per-instance annotation initializers emitted by the frontend
-// (see TranslateAnnotation.cpp): a single-block, argument-less internal init
-// whose last statement writes the static slot of one annotation instance, i.e.
-//   define internal void @_CAO..K<idx>iiHv() {
-//     <body>; gcwrite.static.ref(%obj, @_CAO..K<idx>E); ret void
+// Match the per-instance annotation initializers marked with "cj.anno.init":
+// a single-block, argument-less internal init whose last statement writes the
+// static slot of one annotation instance, i.e.
+//   define internal void @init() "cj.anno.init" {
+//     <body>; gcwrite.static.ref(%obj, @slot); ret void
 //   }
-// <idx> is the base62-mangled annotation index (MangleUtils.h) and the trailing
-// iiHv marks the initializer, so this name check needs no extra state. Body
-// contents are not inspected here; haveEquivalentBodies compares them later on.
+// Body contents are not inspected here; haveEquivalentBodies compares them
+// later on.
 static bool matchAnnotationInit(Function &F,
                                 AnnotationInitCandidate &Candidate) {
   if (!F.hasCangjieGC() || F.isDeclaration() || !F.hasInternalLinkage() ||
       !canOutlineFunction(F) ||
       !F.arg_empty() || !F.getReturnType()->isVoidTy() ||
-      !isAnnotationInitName(F.getName()) ||
-      F.getName().endswith(AnnotationInitHelperSuffix) || F.size() != 1) {
+      !F.hasFnAttribute(AnnotationInitAttr) ||
+      F.hasFnAttribute(AnnotationOutlinedAttr) || F.size() != 1) {
     return false;
   }
 
@@ -181,14 +171,15 @@ static bool matchAnnotationInit(Function &F,
   return true;
 }
 
-// Match the annotation factory of a declaration (_CAF..Hv): it reads the static
-// slots (_CAO..K<i>E) of its annotation instances into the annotation array.
+// Match the annotation factory of a declaration marked with "cj.anno.factory":
+// it reads the static slots of its annotation instances into the annotation
+// array.
 static bool matchAnnotationFactory(Function &F,
                                    AnnotationFactoryCandidate &Candidate) {
   if (!F.hasCangjieGC() || F.isDeclaration() ||
       !canOutlineFunction(F) || !F.getReturnType()->isVoidTy() ||
-      !isAnnotationFactoryName(F.getName()) ||
-      F.getName().endswith(AnnotationInitHelperSuffix) || F.size() != 1) {
+      !F.hasFnAttribute(AnnotationFactoryAttr) ||
+      F.hasFnAttribute(AnnotationOutlinedAttr) || F.size() != 1) {
     return false;
   }
 
@@ -434,7 +425,10 @@ static Function *createHelperFunction(Function &Original,
   }
   Helper->setUnnamedAddr(GlobalValue::UnnamedAddr::Local);
   Helper->removeFnAttr(Attribute::AlwaysInline);
+  Helper->removeFnAttr(AnnotationInitAttr);
+  Helper->removeFnAttr(AnnotationFactoryAttr);
   Helper->addFnAttr(Attribute::NoInline);
+  Helper->addFnAttr(AnnotationOutlinedAttr);
   return Helper;
 }
 

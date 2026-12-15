@@ -177,14 +177,18 @@ void CJMetadataInfo::recordGlobalVariable(const GlobalVariable *GV) {
     return;
 
   auto HandleGVAttribute = [this](const GlobalVariable *GV) -> void {
+    if (GV->isCJReflectPkgInfo()) {
+      ReflectPkgInfoGV.push_back(GV);
+      return;
+    }
+
+    if (GV->isCJReflectStr()) {
+      ReflectStrGV.push_back(GV);
+      return;
+    }
+
     if (GV->hasAttribute("CFileReflect")) {
-      if (GV->getName().endswith(".packageInfo")) {
-        ReflectPkgInfoGV.push_back(GV);
-      } else if (GV->getName().endswith(".reflectStr")) {
-        ReflectStrGV.push_back(GV);
-      } else {
-        ReflectOtherGV.push_back(GV);
-      }
+      ReflectOtherGV.push_back(GV);
       return;
     }
 

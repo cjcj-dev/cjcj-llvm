@@ -116,7 +116,7 @@ r:
 ; CHECK-NEXT:    call void %ctor(i8 addrspace(1)* %obj, %"record.std.core:String"* %msg, %TypeInfo* %ctor_ti)
 ; CHECK-NEXT:    call void @CJ_MCC_ThrowException(i8 addrspace(1)* %obj)
 ; CHECK-NEXT:    unreachable
-; CHECK:       attributes #[[HELPER]] = { cold minsize noinline noreturn optsize }
+; CHECK:       attributes #[[HELPER]] = { cold minsize noinline noreturn optsize "cj.exception.tail" }
 ; CHECK:       attributes #[[CALL]] = { noreturn }
 
 ; The flag turns the pass off and leaves the module untouched.

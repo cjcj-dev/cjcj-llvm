@@ -9,7 +9,7 @@ declare void @llvm.cj.gcwrite.static.ref(i8 addrspace(1)*, i8 addrspace(1)**)
 @_CAO7default3fooE = internal global i8 addrspace(1)* null
 @_CAO7default3barE = internal global i8 addrspace(1)* null
 
-define internal void @_CAO7default3foo_iiHv() gc "cangjie" !dbg !4 {
+define internal void @_CAO7default3foo_iiHv() "cj.anno.init" gc "cangjie" !dbg !4 {
 bb3:
   %0 = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* null, i32 16), !dbg !7
   %1 = bitcast i8 addrspace(1)* %0 to i64 addrspace(1)*, !dbg !7
@@ -20,7 +20,7 @@ bb3:
   ret void, !dbg !7
 }
 
-define internal void @_CAO7default3bar_iiHv() gc "cangjie" !dbg !8 {
+define internal void @_CAO7default3bar_iiHv() "cj.anno.init" gc "cangjie" !dbg !8 {
 bb3:
   %0 = call i8 addrspace(1)* @llvm.cj.malloc.object(i8* null, i32 16), !dbg !11
   %1 = bitcast i8 addrspace(1)* %0 to i64 addrspace(1)*, !dbg !11

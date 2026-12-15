@@ -10,8 +10,8 @@ declare i8 addrspace(1)* @CJ_MCC_NewObject(i8*, i32)
 declare void @CJ_MCC_ThrowException(i8 addrspace(1)*)
 declare fastcc void @fast_ctor(i8 addrspace(1)*, %TypeInfo*)
 declare void @plain_ctor(i8 addrspace(1)*, %TypeInfo*)
-declare fastcc i8 addrspace(1)* @"rt$CreateFastException_msg"(%"record.std.core:String"*)
-declare i8 addrspace(1)* @"rt$CreateValueException_msg"(%"record.std.core:String"* byval(%"record.std.core:String"))
+declare fastcc i8 addrspace(1)* @"rt$CreateFastException_msg"(%"record.std.core:String"*) "cj.exception.factory"
+declare i8 addrspace(1)* @"rt$CreateValueException_msg"(%"record.std.core:String"* byval(%"record.std.core:String")) "cj.exception.factory"
 
 ; CHECK-LABEL: define void @fast_constructor(
 ; CHECK: %obj = call i8 addrspace(1)* @CJ_MCC_NewObject

@@ -18,7 +18,7 @@ declare i32 @__gxx_personality_v0(...)
 ; CHECK-SAME: prefix i32 17 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type ![[TYPE_FACTORY_A:[0-9]+]]
 ; CHECK: call void @_CAFprefixA_imp(i8 addrspace(1)** @slotA)
 ; CHECK-NEXT: ret void
-define void @_CAFprefixA() gc "cangjie" prefix i32 17 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !0 {
+define void @_CAFprefixA() "cj.anno.factory" gc "cangjie" prefix i32 17 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !0 {
 entry:
   %local = alloca i8, align 1
   %ref = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** @slotA)
@@ -32,7 +32,7 @@ entry:
 ; CHECK-SAME: prefix i32 29 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type ![[TYPE_FACTORY_B:[0-9]+]]
 ; CHECK: call void @_CAFprefixA_imp(i8 addrspace(1)** @slotB)
 ; CHECK-NEXT: ret void
-define void @_CAFprefixB() gc "cangjie" prefix i32 29 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !1 {
+define void @_CAFprefixB() "cj.anno.factory" gc "cangjie" prefix i32 29 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !1 {
 entry:
   %local = alloca i8, align 1
   %ref = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** @slotB)
@@ -46,7 +46,7 @@ entry:
 ; CHECK-SAME: prefix i32 39 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type ![[TYPE_INIT_A:[0-9]+]]
 ; CHECK: call void @_CAOpropertyAiiHv_imp(i8 addrspace(1)** @slotA)
 ; CHECK-NEXT: ret void
-define internal void @_CAOpropertyAiiHv() gc "cangjie" prefix i32 39 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !2 {
+define internal void @_CAOpropertyAiiHv() "cj.anno.init" gc "cangjie" prefix i32 39 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !2 {
 entry:
   %local = alloca i8, align 1
   store volatile i8 7, i8* %local, align 1
@@ -60,7 +60,7 @@ entry:
 ; CHECK-SAME: prefix i32 53 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type ![[TYPE_INIT_B:[0-9]+]]
 ; CHECK: call void @_CAOpropertyAiiHv_imp(i8 addrspace(1)** @slotB)
 ; CHECK-NEXT: ret void
-define internal void @_CAOpropertyBiiHv() gc "cangjie" prefix i32 53 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !3 {
+define internal void @_CAOpropertyBiiHv() "cj.anno.init" gc "cangjie" prefix i32 53 prologue i8 -112 personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) !type !3 {
 entry:
   %local = alloca i8, align 1
   store volatile i8 7, i8* %local, align 1

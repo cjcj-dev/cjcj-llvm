@@ -8,7 +8,7 @@
 target triple = "x86_64-pc-windows-gnu"
 
 declare i32 @"__cj_personality_v0$"(...)
-declare i8 addrspace(1)* @"rt$CreateError_msg"(i32)
+declare i8 addrspace(1)* @"rt$CreateError_msg"(i32) "cj.exception.factory"
 declare void @llvm.cj.throw.exception(i8 addrspace(1)*)
 
 ; The helper gets a managed frame with Windows unwind information. Both the
