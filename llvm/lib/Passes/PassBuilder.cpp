@@ -157,6 +157,7 @@
 #include "llvm/Transforms/Scalar/CJBarrierOpt.h"
 #include "llvm/Transforms/Scalar/CJBarrierSplit.h"
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
+#include "llvm/Transforms/Scalar/CJFrontendLoopOpt.h"
 #include "llvm/Transforms/Scalar/CJDevirtualOpt.h"
 #include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 #include "llvm/Transforms/Scalar/CJGCInstrRestore.h"
@@ -1202,8 +1203,10 @@ void PassBuilder::addCangjiePreOptPasses(ModulePassManager &MPM,
     MPM.addPass(CJBarrierSplit());
   if (transformCangjieGCInstructions(Level))
     MPM.addPass(createModuleToFunctionPassAdaptor(CJGCInstrReplace()));
-  if (SpeedupLevel >= 2)
+  if (SpeedupLevel >= 2) {
+    MPM.addPass(createModuleToFunctionPassAdaptor(CJStringLiteralOptPass()));
     MPM.addPass(createModuleToFunctionPassAdaptor(CJSimpleOpt()));
+  }
 }
 
 void PassBuilder::addCangjiePostOptPasses(ModulePassManager &MPM,

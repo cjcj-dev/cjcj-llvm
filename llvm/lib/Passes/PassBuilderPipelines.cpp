@@ -85,6 +85,7 @@
 #include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Scalar/CJGenericIntrinsicOpt.h"
 #include "llvm/Transforms/Scalar/CJLoopFloatOpt.h"
+#include "llvm/Transforms/Scalar/CJFrontendLoopOpt.h"
 #include "llvm/Transforms/Scalar/CJRSSCE.h"
 #include "llvm/Transforms/Scalar/CJSimpleRangeAnalysis.h"
 #include "llvm/Transforms/Scalar/CallSiteSplitting.h"
@@ -624,6 +625,9 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
   FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM1),
                                               /*UseMemorySSA=*/true,
                                               /*UseBlockFrequencyInfo=*/true));
+  if (CJPipeline && !Level.isOptimizingForSize()) {
+    FPM.addPass(CJFrontendLoopOptPass());
+  }
   FPM.addPass(
       SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
   FPM.addPass(InstCombinePass());

@@ -426,6 +426,8 @@ FUNCTION_PASS("cj-simple-opt", CJSimpleOpt())
 FUNCTION_PASS("cj-object-reuse-opt", CJObjectReuseOpt())
 FUNCTION_PASS("cj-after-inline-simple-opt", CJAfterInlineSimpleOpt())
 FUNCTION_PASS("cj-loop-float-opt", CJLoopFloatOpt())
+FUNCTION_PASS("cj-frontend-loop-opt", CJFrontendLoopOptPass())
+FUNCTION_PASS("cj-string-literal-opt", CJStringLiteralOptPass())
 FUNCTION_PASS("cj-simple-range-analysis", CJSimpleRangeAnalysisPass())
 FUNCTION_PASS("cj-rssce", CJRSSCEPass())
 #undef FUNCTION_PASS
