@@ -11,8 +11,7 @@ declare void @throw_oob(i64, i64) noreturn
 ; CHECK: preheader:
 ; CHECK: %bc.llimit = freeze i64 %n
 ; CHECK: %bc.len = freeze i64 %len
-; CHECK: %bc.trips = sub i64 %bc.llimit, 0
-; CHECK: %bc.last = sub i64 %bc.trips, 1
+; CHECK: %bc.last = sub i64 %bc.llimit, 1
 ; CHECK: %bc.ok = icmp ult i64 %bc.last, %bc.len
 ; CHECK: br i1 %bc.ok, label %loop.bc.slow.ph.bc.fast, label %loop.bc.slow.ph
 ; CHECK: loop.bc.fast:
@@ -198,4 +197,179 @@ body:
 
 exit:
   ret i64 %n
+}
+
+; 5. P0-1 REGRESSION (SLT wrap at LatchInit == INT_MAX): rotated SLT latch
+;    checks (LatchIV + 1) <s LatchLimit without nsw, so the guard MUST test
+;    FirstNext = LatchInit + 1 against LatchLimit (not LatchInit <s LatchLimit).
+; CHECK-LABEL: @slt_latch_wrap_uses_first_next(
+; CHECK: preheader:
+; CHECK: %bc.first = add i64 %bc.linit, 1
+; CHECK: %bc.last = sub i64 %bc.llimit, %bc.first
+; CHECK: %[[INRANGE:[a-z0-9_.]+]] = icmp slt i64 %bc.first, %bc.llimit
+; CHECK: %bc.lastoff = select i1 %[[INRANGE]], i64 %bc.last, i64 0
+; CHECK: call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %bc.init, i64 %bc.lastoff)
+define void @slt_latch_wrap_uses_first_next(ptr %buf, i64 %init, i64 %limit, i64 %len) gc "cangjie" {
+entry:
+  br label %preheader
+
+preheader:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %init, %preheader ], [ %i.next, %body ]
+  %in = icmp ult i64 %i, %len
+  br i1 %in, label %body, label %throw
+
+throw:
+  call void @throw_oob(i64 %len, i64 %i)
+  unreachable
+
+body:
+  %gep = getelementptr i64, ptr %buf, i64 %i
+  store i64 %i, ptr %gep, align 8
+  %i.next = add i64 %i, 1
+  %cont = icmp slt i64 %i.next, %limit
+  br i1 %cont, label %loop, label %exit
+
+exit:
+  ret void
+}
+
+; 6. P0-1 REGRESSION (ULT wrap at LatchInit == UINT_MAX): rotated ULT latch
+;    MUST test FirstNext = LatchInit + 1 <u LatchLimit.
+; CHECK-LABEL: @ult_latch_wrap_uses_first_next(
+; CHECK: preheader:
+; CHECK: %bc.first = add i32 %bc.linit, 1
+; CHECK: %bc.last = sub i32 %bc.llimit, %bc.first
+; CHECK: %[[INRANGE:[a-z0-9_.]+]] = icmp ult i32 %bc.first, %bc.llimit
+; CHECK: %bc.lastoff = select i1 %[[INRANGE]], i32 %bc.last, i32 0
+; CHECK: call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %bc.init, i32 %bc.lastoff)
+define void @ult_latch_wrap_uses_first_next(ptr %buf, i32 %init, i32 %limit, i32 %len) gc "cangjie" {
+entry:
+  br label %preheader
+
+preheader:
+  br label %loop
+
+loop:
+  %i = phi i32 [ %init, %preheader ], [ %i.next, %body ]
+  %in = icmp ult i32 %i, %len
+  br i1 %in, label %body, label %throw
+
+throw:
+  %ext_len = zext i32 %len to i64
+  %ext_i = zext i32 %i to i64
+  call void @throw_oob(i64 %ext_len, i64 %ext_i)
+  unreachable
+
+body:
+  %idx = zext i32 %i to i64
+  %gep = getelementptr i32, ptr %buf, i64 %idx
+  store i32 %i, ptr %gep, align 4
+  %i.next = add i32 %i, 1
+  %cont = icmp ult i32 %i.next, %limit
+  br i1 %cont, label %loop, label %exit
+
+exit:
+  ret void
+}
+
+; 7. P0-2 NEGATIVE REGRESSION: mixed i32 latch IV and i64 bounds-checked IV
+;    MUST NOT crash and MUST NOT version.
+; CHECK-LABEL: @no_version_mixed_iv_widths(
+; CHECK-NOT: bc.fast
+; CHECK: br i1 %in, label %body, label %throw
+define void @no_version_mixed_iv_widths(ptr %buf, i32 %n32, i64 %len64) gc "cangjie" {
+entry:
+  br label %preheader
+
+preheader:
+  br label %loop
+
+loop:
+  %i32 = phi i32 [ 0, %preheader ], [ %i32.next, %body ]
+  %i64 = phi i64 [ 0, %preheader ], [ %i64.next, %body ]
+  %in = icmp ult i64 %i64, %len64
+  br i1 %in, label %body, label %throw
+
+throw:
+  call void @throw_oob(i64 %len64, i64 %i64)
+  unreachable
+
+body:
+  %gep = getelementptr i64, ptr %buf, i64 %i64
+  store i64 %i64, ptr %gep, align 8
+  %i32.next = add i32 %i32, 1
+  %i64.next = add i64 %i64, 1
+  %done = icmp eq i32 %i32.next, %n32
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+; 8. P0-3 NEGATIVE REGRESSION: ThrowSucc == NormalExit (both target the same
+;    unreachable block) MUST NOT version (avoids broken SSA dominance).
+; CHECK-LABEL: @no_version_throw_equals_normal_exit(
+; CHECK-NOT: bc.fast
+; CHECK: br i1 %in, label %body, label %exit
+define void @no_version_throw_equals_normal_exit(ptr %buf, i64 %n, i64 %len) gc "cangjie" {
+entry:
+  br label %preheader
+
+preheader:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %preheader ], [ %i.next, %body ]
+  %in = icmp ult i64 %i, %len
+  br i1 %in, label %body, label %exit
+
+body:
+  %gep = getelementptr i64, ptr %buf, i64 %i
+  store i64 %i, ptr %gep, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %final = phi i64 [ %i, %loop ], [ %i.next, %body ]
+  call void @throw_oob(i64 %len, i64 %final)
+  unreachable
+}
+
+declare token @llvm.coro.save(ptr)
+
+; 9. P2-1 NEGATIVE REGRESSION: loop containing a token-typed instruction
+;    MUST NOT version (cannot create PHIs of token type at exit merges).
+; CHECK-LABEL: @no_version_token_in_loop(
+; CHECK-NOT: bc.fast
+; CHECK: br i1 %in, label %body, label %throw
+define void @no_version_token_in_loop(ptr %buf, i64 %n, i64 %len) gc "cangjie" {
+entry:
+  br label %preheader
+
+preheader:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %preheader ], [ %i.next, %body ]
+  %in = icmp ult i64 %i, %len
+  br i1 %in, label %body, label %throw
+
+throw:
+  call void @throw_oob(i64 %len, i64 %i)
+  unreachable
+
+body:
+  %tok = call token @llvm.coro.save(ptr null)
+  %gep = getelementptr i64, ptr %buf, i64 %i
+  store i64 %i, ptr %gep, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret void
 }

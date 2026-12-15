@@ -2306,7 +2306,7 @@ bool IndVarSimplify::run(Loop *L) {
   // masked indexing (i + c) & 15) without cloning the loop.
   if (eliminatePhaseDominatedBoundsChecks(L, SE, DT, DL, DeadInsts)) {
     Changed = true;
-    SE->forgetLoop(L);
+    SE->forgetTopmostLoop(L);
   }
 
   // Try to eliminate loop exits based on analyzeable exit counts

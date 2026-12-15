@@ -669,18 +669,25 @@ static Value *emitBoundsCheckGuard(IRBuilder<> &B, const GuardedBoundsCheck &C) 
   Value *Len =
       isa<ConstantInt>(C.Len) ? C.Len : B.CreateFreeze(C.Len, "bc.len");
 
-  // Compute LastOffset = (TripCount - 1) mod 2^W.
-  // For ICMP_NE: if LatchLimit == LatchInit (full 2^W wrap), LastOffset =
-  // UINT_MAX, which unconditionally makes the guard false (slow path).
-  // For SLT/ULT: if !ContinuePred(LatchInit, LatchLimit), loop runs 1 iter
-  // (k = 0), so LastOffset = 0.
+  // Compute exact backedge count LastOffset = (TripCount - 1) mod 2^W.
+  // Because matched rotated loops evaluate ContinuePred(LatchIV + 1,
+  // LatchLimit) on every iteration without nsw/nuw, test FirstNext =
+  // LatchInit + 1 against LatchLimit:
+  // - For ICMP_NE: if LatchLimit == LatchInit (full 2^W wrap), RawLast =
+  //   LatchLimit - (LatchInit + 1) = UINT_MAX, which unconditionally makes
+  //   the guard false (slow path).
+  // - For SLT/ULT: if !ContinuePred(FirstNext, LatchLimit), the loop exits
+  //   after iteration k = 0 (LastOffset = 0). Otherwise FirstNext < LatchLimit
+  //   and increments monotonically to LatchLimit in exactly
+  //   LatchLimit - FirstNext backedges — even when LatchInit == INT_MAX (SLT)
+  //   or UINT_MAX (ULT) wraps FirstNext to INT_MIN / 0!
   Value *One = ConstantInt::get(Ty, 1);
   Value *Zero = ConstantInt::get(Ty, 0);
-  Value *RawTrips = B.CreateSub(LatchLimit, LatchInit, "bc.trips");
-  Value *RawLast = B.CreateSub(RawTrips, One, "bc.last");
+  Value *FirstNext = B.CreateAdd(LatchInit, One, "bc.first");
+  Value *RawLast = B.CreateSub(LatchLimit, FirstNext, "bc.last");
   Value *LastOffset = RawLast;
   if (C.ContinuePred != ICmpInst::ICMP_NE) {
-    Value *InRange = B.CreateICmp(C.ContinuePred, LatchInit, LatchLimit);
+    Value *InRange = B.CreateICmp(C.ContinuePred, FirstNext, LatchLimit);
     LastOffset = B.CreateSelect(InRange, RawLast, Zero, "bc.lastoff");
   }
 
@@ -749,7 +756,7 @@ static bool versionLoopsForBoundsChecks(Function &F, LoopInfo &LI,
       for (Instruction &I : *BB) {
         if (isa<DbgInfoIntrinsic>(I))
           continue;
-        if (++NumInsts > 64 || isa<AllocaInst>(I)) {
+        if (++NumInsts > 64 || isa<AllocaInst>(I) || I.getType()->isTokenTy()) {
           Unsafe = true;
           break;
         }
@@ -814,6 +821,7 @@ static bool versionLoopsForBoundsChecks(Function &F, LoopInfo &LI,
           PHINode *IV = Entry.first;
           Value *Init = Entry.second;
           if (IV == Idx && IV->getType() == Len->getType() &&
+              IV->getType() == LInfo.LatchIV->getType() &&
               (!IsSub || L->isLoopInvariant(Init))) {
             GuardedBoundsCheck C;
             C.BI = BI;
@@ -862,7 +870,8 @@ static bool versionLoopsForBoundsChecks(Function &F, LoopInfo &LI,
       BasicBlock *InSucc =
           BI->getSuccessor(0) == ThrowSucc ? BI->getSuccessor(1)
                                            : BI->getSuccessor(0);
-      if (!isa<UnreachableInst>(ThrowSucc->getTerminator())) {
+      if (ThrowSucc == NormalExit ||
+          !isa<UnreachableInst>(ThrowSucc->getTerminator())) {
         CanVersion = false;
         break;
       }

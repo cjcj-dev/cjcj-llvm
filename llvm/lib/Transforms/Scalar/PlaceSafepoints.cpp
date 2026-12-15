@@ -648,14 +648,16 @@ static bool isDiffDivisibleByPow2(Value *Init, Value *Limit, unsigned StepLog2,
 // Check whether a signed integer value X is provably strictly positive (> 0)
 // upon entering AtBB, including loop-header PHIs whose incoming values are all
 // guarded by a positive branch condition on their incoming edges.
+// When RequireBranchGuardOnly is true (used when unwrapping FreezeInst), do
+// not rely on SCEV nsw/nuw positivity which can hold for poison values; only
+// accept constants or explicit dominating branch guards (branching on
+// undef/poison is UB in LLVM IR).
 static bool isProvablyPositiveAt(Value *X, BasicBlock *AtBB,
                                  ScalarEvolution *SE, DominatorTree *DT,
-                                 unsigned Depth = 0) {
-  if (Depth > 4)
-    return false;
+                                 bool RequireBranchGuardOnly = false) {
   if (auto *CI = dyn_cast<ConstantInt>(X))
     return CI->getValue().isStrictlyPositive();
-  if (SE && SE->isKnownPositive(SE->getSCEV(X)))
+  if (!RequireBranchGuardOnly && SE && SE->isKnownPositive(SE->getSCEV(X)))
     return true;
   if (!DT)
     return false;
@@ -664,7 +666,7 @@ static bool isProvablyPositiveAt(Value *X, BasicBlock *AtBB,
                                      BasicBlock *Dst) -> bool {
     if (auto *CI = dyn_cast<ConstantInt>(V))
       return CI->getValue().isStrictlyPositive();
-    if (SE && SE->isKnownPositive(SE->getSCEV(V)))
+    if (!RequireBranchGuardOnly && SE && SE->isKnownPositive(SE->getSCEV(V)))
       return true;
     // Walk up dominating single-edge guards starting from Src -> Dst.
     BasicBlock *CurDst = Dst;
@@ -707,23 +709,30 @@ static bool isProvablyPositiveAt(Value *X, BasicBlock *AtBB,
     if (PN->getNumIncomingValues() == 0 || PN->getNumIncomingValues() > 4)
       return false;
     BasicBlock *PhiBB = PN->getParent();
+    bool SawNonSelf = false;
     for (unsigned I = 0, E = PN->getNumIncomingValues(); I < E; ++I) {
       Value *InV = PN->getIncomingValue(I);
       BasicBlock *InBB = PN->getIncomingBlock(I);
       if (InV == PN)
         continue;
+      SawNonSelf = true;
       if (!IsGuardedPositiveOnEdge(InV, InBB, PhiBB))
         return false;
     }
-    return DT->dominates(PhiBB, AtBB);
+    return SawNonSelf && DT->dominates(PhiBB, AtBB);
   }
 
-  // Walk immediate dominators of AtBB to find a dominating positive guard.
+  // Walk immediate dominators of AtBB to find a dominating positive edge guard.
+  // Require the edge Src -> Dst to actually exist and dominate AtBB so
+  // triangle/diamond merges (where IDom is the branch block but another path
+  // bypasses the guard) are never falsely treated as guarded.
   DomTreeNode *Node = DT->getNode(AtBB);
   for (unsigned Hops = 0; Hops < 8 && Node && Node->getIDom(); ++Hops) {
     BasicBlock *Dst = Node->getBlock();
     BasicBlock *Src = Node->getIDom()->getBlock();
-    if (IsGuardedPositiveOnEdge(X, Src, Dst))
+    if (llvm::is_contained(successors(Src), Dst) &&
+        DT->dominates(BasicBlockEdge(Src, Dst), AtBB) &&
+        IsGuardedPositiveOnEdge(X, Src, Dst))
       return true;
     Node = Node->getIDom();
   }
@@ -798,12 +807,17 @@ getBoundedLoopMaxTrips(Loop *L, ScalarEvolution *SE, BasicBlock *Pred,
     }
     if (!L->isLoopInvariant(Delta))
       return None;
-    // Look through freeze(smin/umin(X, Cap)) when X is proven branch-guarded
-    // positive/non-zero (branching on undef/poison is UB, so the clamped
-    // value cannot be undef/poison and freeze is a no-op).
+    // Unwrap FreezeInst only if the unfrozen operand is guaranteed not to be
+    // undef/poison at Pre, OR if we prove strict positivity purely via
+    // dominating branch guards (branching on undef/poison is UB in LLVM IR).
     Value *UnfrozenDelta = Delta;
-    if (auto *FI = dyn_cast<FreezeInst>(UnfrozenDelta))
+    bool RequireBranchGuard = false;
+    if (auto *FI = dyn_cast<FreezeInst>(UnfrozenDelta)) {
       UnfrozenDelta = FI->getOperand(0);
+      if (!DT || !isGuaranteedNotToBeUndefOrPoison(
+                     UnfrozenDelta, nullptr, Pre->getTerminator(), DT))
+        RequireBranchGuard = true;
+    }
     if (auto *C = dyn_cast<ConstantInt>(UnfrozenDelta)) {
       if (C->getValue().uge(1) && C->getValue().ule(MaxBound))
         return C->getZExtValue();
@@ -816,14 +830,14 @@ getBoundedLoopMaxTrips(Loop *L, ScalarEvolution *SE, BasicBlock *Pred,
     if (match(UnfrozenDelta, m_SMin(m_Value(X), m_APInt(Cap))) ||
         match(UnfrozenDelta, m_SMin(m_APInt(Cap), m_Value(X)))) {
       if (Cap->isStrictlyPositive() && Cap->ule(MaxBound) &&
-          isProvablyPositiveAt(X, Header, SE, DT))
+          isProvablyPositiveAt(X, Header, SE, DT, RequireBranchGuard))
         return Cap->getZExtValue();
     }
     if (match(UnfrozenDelta, m_UMin(m_Value(X), m_APInt(Cap))) ||
         match(UnfrozenDelta, m_UMin(m_APInt(Cap), m_Value(X)))) {
       if (Cap->uge(1) && Cap->ule(MaxBound) &&
-          ((SE && SE->isKnownNonZero(SE->getSCEV(X))) ||
-           isProvablyPositiveAt(X, Header, SE, DT)))
+          ((!RequireBranchGuard && SE && SE->isKnownNonZero(SE->getSCEV(X))) ||
+           isProvablyPositiveAt(X, Header, SE, DT, RequireBranchGuard)))
         return Cap->getZExtValue();
     }
     return None;
@@ -1514,21 +1528,28 @@ bool PlaceBackedgeSafepointsImpl::runOnLoop(Loop *L) {
         isCallFreeOwnedBlocks(L, LI, *TLI)) {
       if (Optional<uint64_t> MaxTrips =
               getBoundedLoopMaxTrips(L, SE, Pred, DT, /*MaxBound=*/64)) {
-        uint64_t MaxSubUnpolled = 1;
+        // Sum unpolled budgets across all sibling subloops (a single iteration
+        // of L may execute multiple sequential sibling subloops).
+        APInt SubUnpolledSum(64, 0);
         bool SubLoopsBounded = true;
+        bool Ov = false;
         for (Loop *SubL : L->getSubLoops()) {
           auto It = BoundedUnpolledTrips.find(SubL);
           if (It == BoundedUnpolledTrips.end()) {
             SubLoopsBounded = false;
             break;
           }
-          MaxSubUnpolled = std::max(MaxSubUnpolled, It->second);
+          SubUnpolledSum = SubUnpolledSum.uadd_ov(APInt(64, It->second), Ov);
+          if (Ov) {
+            SubLoopsBounded = false;
+            break;
+          }
         }
         if (SubLoopsBounded && *MaxTrips > 0) {
-          bool Ov = false;
-          APInt Total = APInt(64, *MaxTrips)
-                            .umul_ov(APInt(64, MaxSubUnpolled), Ov);
-          if (!Ov && (Total - 1).isIntN(TripWidth)) {
+          APInt PerIterUnpolled =
+              L->getSubLoops().empty() ? APInt(64, 1) : SubUnpolledSum;
+          APInt Total = APInt(64, *MaxTrips).umul_ov(PerIterUnpolled, Ov);
+          if (!Ov && Total.uge(1) && (Total - 1).isIntN(TripWidth)) {
             BoundedUnpolledTrips[L] =
                 std::max(BoundedUnpolledTrips[L], Total.getZExtValue());
             LLVM_DEBUG(dbgs() << "eliding safepoint in bounded nested loop\n");
