@@ -4488,8 +4488,10 @@ static Value *buildReconstructedBaseObj(Value *V, Type *Int8AS1Ty,
     }
     if (AllSame && Common) {
       BasePN->replaceAllUsesWith(Common);
+      for (auto &Entry : Memo)
+        if (Entry.second == BasePN)
+          Entry.second = Common;
       BasePN->eraseFromParent();
-      Memo[V] = Common;
       return Common;
     }
     return BasePN;
@@ -4518,13 +4520,30 @@ static bool materializeManagedAS1Barriers(Function &F) {
   Module *M = F.getParent();
   LLVMContext &C = F.getContext();
   const DataLayout &DL = M->getDataLayout();
+  const Triple TT(M->getTargetTriple());
+  const bool TagAArch64GlobalSlot = TT.isAArch64() && !TT.isAndroid();
   Type *Int8AS1Ty = Type::getInt8PtrTy(C, 1);
   Type *SlotAS1Ty = Int8AS1Ty->getPointerTo(1);
   Type *SlotAS0Ty = Int8AS1Ty->getPointerTo(0);
+  Type *I64Ty = Type::getInt64Ty(C);
   Constant *NullBase = ConstantPointerNull::get(cast<PointerType>(Int8AS1Ty));
   Constant *GlobalBaseTag = ConstantExpr::getIntToPtr(
       ConstantInt::get(DL.getIntPtrType(C, 1), 1), Int8AS1Ty);
   DenseMap<Value *, Value *> BaseObjMemo;
+
+  auto TagGlobalFieldSlotIfNeeded = [&](Value *FieldSlot, Value *BaseObj,
+                                        bool HasStaticGlobal,
+                                        IRBuilder<> &IRB) -> Value * {
+    if (!HasStaticGlobal || !TagAArch64GlobalSlot)
+      return FieldSlot;
+    // On non-Android AArch64, runtime IsGlobalStruct checks bit 63 of field.
+    Value *BaseInt = IRB.CreatePtrToInt(BaseObj, I64Ty);
+    Value *GlobalBit =
+        IRB.CreateShl(IRB.CreateAnd(BaseInt, IRB.getInt64(1)), IRB.getInt64(63));
+    Value *SlotInt = IRB.CreatePtrToInt(FieldSlot, I64Ty);
+    return IRB.CreateIntToPtr(IRB.CreateOr(SlotInt, GlobalBit),
+                              FieldSlot->getType());
+  };
 
   bool Changed = false;
   for (BasicBlock &BB : F) {
@@ -4554,6 +4573,8 @@ static bool materializeManagedAS1Barriers(Function &F) {
                   ? buildReconstructedBaseObj(Slot, Int8AS1Ty, NullBase,
                                               GlobalBaseTag, BaseObjMemo, F)
                   : static_cast<Value *>(NullBase);
+          FieldSlot = TagGlobalFieldSlotIfNeeded(FieldSlot, BaseObj,
+                                                 HasStaticGlobal, IRB);
           ReadCI = IRB.CreateCall(Callee, {BaseObj, FieldSlot});
         }
         ReadCI->copyMetadata(*LI);
@@ -4593,6 +4614,8 @@ static bool materializeManagedAS1Barriers(Function &F) {
                   ? buildReconstructedBaseObj(Slot, Int8AS1Ty, NullBase,
                                               GlobalBaseTag, BaseObjMemo, F)
                   : static_cast<Value *>(NullBase);
+          FieldSlot = TagGlobalFieldSlotIfNeeded(FieldSlot, BaseObj,
+                                                 HasStaticGlobal, IRB);
           WriteCI = IRB.CreateCall(
               Callee, {ValAS1, BaseObj, FieldSlot, IRB.getInt32(Strength)});
         }
