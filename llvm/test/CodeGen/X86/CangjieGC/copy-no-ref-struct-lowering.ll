@@ -16,4 +16,4 @@ entry:
 }
 
 declare void @llvm.cj.copy.no.ref.struct(i8*, i8*, i64)
-!0 = !{!"Plain"}
+!0 = !{%Plain undef}

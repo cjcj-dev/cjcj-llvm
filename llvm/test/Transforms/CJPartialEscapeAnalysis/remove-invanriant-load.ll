@@ -16,5 +16,5 @@ define void @foo() gc "cangjie" {
 
 declare i8 addrspace(1)* @CJ_MCC_NewObject(i8*, i32)
 
-!0 = !{!"ObjLayout.obj"}
+!0 = !{%ObjLayout.obj undef}
 !1 = !{}

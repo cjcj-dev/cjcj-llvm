@@ -88,7 +88,7 @@ declare i64 @no_throw(i64, i64) nounwind
 
 attributes #0 = { "cj-runtime" }
 
-!0 = !{!"ObjLayout.default:W"}
+!0 = !{%"ObjLayout.default:W" undef}
 
 @"default:U.ti" = external global %TypeInfo
 @"default:V.ti" = global %TypeInfo { i8* getelementptr inbounds ([10 x i8], [10 x i8]* @"default:V.name", i32 0, i32 0), i8 -128, i8 0, i16 2, i32 16, %BitMap* null, i32 0, i8 8, i8 0, i16 -32766, i32* getelementptr inbounds ([2 x i32], [2 x i32]* @"default:W.ti.offsets", i32 0, i32 0), i8* null, i8* null, i8* bitcast ([2 x %TypeInfo*]* @"default:W.ti.fields" to i8*), %TypeInfo* @"std.core:Object.ti", %ExtensionDef** null, i8* inttoptr (i64 -9223372036854775808 to i8*), i8* null }, !RelatedType !0

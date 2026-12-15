@@ -340,8 +340,8 @@ declare void @use(i8 addrspace(1)*)
 declare void @observe(i32)
 declare void @may_throw()
 declare i32 @__gxx_personality_v0(...)
-!0 = !{!"Layout.Bytes"}
-!1 = !{!"Layout.Words"}
-!2 = !{!"Layout.Struct"}
-!3 = !{!"Layout.Refs"}
-!4 = !{!"Layout.Empty"}
+!0 = !{%Layout.Bytes undef}
+!1 = !{%Layout.Words undef}
+!2 = !{%Layout.Struct undef}
+!3 = !{%Layout.Refs undef}
+!4 = !{%Layout.Empty undef}

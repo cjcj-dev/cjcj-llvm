@@ -29,4 +29,4 @@ define i64 @array_on_stack() gc "cangjie" {
   ret i64 %element
 }
 
-!0 = !{!"ArrayLayout"}
+!0 = !{%ArrayLayout undef}

@@ -59,8 +59,8 @@ declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"String"}
-!1 = !{!"Array"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
 
 ;--- valid-phi-guard.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -105,8 +105,8 @@ declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare i1 @llvm.cj.is.tupletype.of(ptr addrspace(1), ptr, ptr)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"String"}
-!1 = !{!"Array"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
 
 ;--- valid-inverted-guard.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -140,8 +140,8 @@ declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"String"}
-!1 = !{!"Array"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
 
 ;--- valid-guarded-noref-memcpy.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -185,9 +185,9 @@ else:
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"String"}
-!1 = !{!"Plain24"}
-!2 = !{!"Plain16"}
+!0 = !{%String undef}
+!1 = !{%Plain24 undef}
+!2 = !{%Plain16 undef}
 
 ;--- invalid-unguarded.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -211,8 +211,8 @@ entry:
 declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"String"}
-!1 = !{!"Array"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
 
 ;--- invalid-wrong-agg.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -247,9 +247,9 @@ declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"String"}
-!1 = !{!"Array"}
-!2 = !{!"Other"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
+!2 = !{%Other undef}
 
 ;--- invalid-false-branch.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -282,8 +282,8 @@ declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"String"}
-!1 = !{!"Array"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
 
 ;--- invalid-negative-offset.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -316,8 +316,8 @@ declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"String"}
-!1 = !{!"Array"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
 
 ;--- invalid-guarded-ref-memcpy.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -350,8 +350,8 @@ declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.subtype(ptr, ptr)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"String"}
-!1 = !{!"Array"}
+!0 = !{%String undef}
+!1 = !{%Array undef}
 
 ;--- invalid-unguarded-memcpy.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -372,7 +372,7 @@ entry:
 
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"String"}
+!0 = !{%String undef}
 
 ;--- valid-lowered-and-dst-memcpy.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -404,8 +404,8 @@ else:
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @CJ_MCC_IsSubType(ptr, ptr)
 declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1)
-!0 = !{!"String"}
-!1 = !{!"Plain24"}
+!0 = !{%String undef}
+!1 = !{%Plain24 undef}
 
 ;--- invalid-tupletype-nonnull-ti.ll
 target datalayout = "e-p:64:64-p1:64:64"
@@ -435,5 +435,5 @@ else:
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare i1 @llvm.cj.is.tupletype.of(ptr addrspace(1), ptr, ptr)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"String"}
-!1 = !{!"Plain24"}
+!0 = !{%String undef}
+!1 = !{%Plain24 undef}

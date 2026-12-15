@@ -129,5 +129,5 @@ entry:
   ret i64 %result
 }
 
-!0 = !{!"Big"}
-!1 = !{!"RawArray.Big"}
+!0 = !{%Big undef}
+!1 = !{%RawArray.Big undef}

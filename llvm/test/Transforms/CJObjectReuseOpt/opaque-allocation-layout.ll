@@ -42,4 +42,4 @@ define void @heap() {
   call void @"class<init>"(ptr addrspace(1) %b, ptr @ti)
   ret void
 }
-!0 = !{!"Padded"}
+!0 = !{%Padded undef}

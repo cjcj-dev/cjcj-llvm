@@ -126,6 +126,8 @@ target datalayout = "e-p:64:64-p1:64:64"
 %"record.std.core:String" = type { i8 addrspace(1)*, i32, i32 }
 %TypeInfo = type { i8*, i8, i8, i16, i32, i8*, i32, i8, i8, i16, i32*, i8*, i8*, i8*, i8*, i8*, i8*, i8* }
 %StringData = type { i8*, i64, [4 x i8] }
+%ArrayBase = type { i8*, i64 }
+%ArrayLayout.UInt8 = type { %ArrayBase, [0 x i8] }
 
 @"RawArray<UInt8>.ti" = external global %TypeInfo, !RelatedType !0
 @data = private constant %StringData { i8* bitcast (%TypeInfo* @"RawArray<UInt8>.ti" to i8*), i64 4, [4 x i8] c"abcd" } #0
@@ -140,7 +142,7 @@ entry:
 }
 
 declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1)
-!0 = !{!"ArrayLayout.UInt8"}
+!0 = !{%ArrayLayout.UInt8 undef}
 attributes #0 = { "cjstring_data" }
 attributes #1 = { "cjstring_literal" }
 

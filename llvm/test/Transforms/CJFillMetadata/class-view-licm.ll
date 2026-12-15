@@ -65,7 +65,7 @@ declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
 attributes #0 = { "CFileKlass" }
 !pkg_info = !{!2}
 !types = !{!1}
-!0 = !{!"Holder"}
+!0 = !{%Holder undef}
 !1 = !{!"Holder.ti", !"", !3, !3, !4, !5, !6}
 !2 = !{i32 1, !"", !"sample", !"sample", !"sample", !""}
 !3 = !{}

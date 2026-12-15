@@ -35,10 +35,15 @@ void TypeFinder::run(const Module &M, bool onlyNamed) {
   OnlyNamed = onlyNamed;
 
   // Get types from global variables.
+  SmallVector<std::pair<unsigned, MDNode *>, 4> MDForInst;
   for (const auto &G : M.globals()) {
     incorporateType(G.getValueType());
     if (G.hasInitializer())
       incorporateValue(G.getInitializer());
+    G.getAllMetadata(MDForInst);
+    for (const auto &MD : MDForInst)
+      incorporateMDNode(MD.second);
+    MDForInst.clear();
   }
 
   // Get types from aliases.
@@ -53,10 +58,13 @@ void TypeFinder::run(const Module &M, bool onlyNamed) {
     incorporateType(GI.getValueType());
 
   // Get types from functions.
-  SmallVector<std::pair<unsigned, MDNode *>, 4> MDForInst;
   for (const Function &FI : M) {
     incorporateType(FI.getFunctionType());
     incorporateAttributes(FI.getAttributes());
+    FI.getAllMetadata(MDForInst);
+    for (const auto &MD : MDForInst)
+      incorporateMDNode(MD.second);
+    MDForInst.clear();
 
     for (const Use &U : FI.operands())
       incorporateValue(U.get());

@@ -56,4 +56,4 @@ define void @write_static_struct(i8* %src) gc "cangjie" {
 
 declare void @llvm.cj.gcwrite.static.ref(i8 addrspace(1)*, i8 addrspace(1)**)
 declare void @llvm.cj.gcwrite.static.struct.i64(i8*, i8*, i64)
-!0 = !{!"payload"}
+!0 = !{%payload undef}

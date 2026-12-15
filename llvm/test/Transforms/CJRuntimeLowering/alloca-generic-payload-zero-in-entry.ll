@@ -4,7 +4,7 @@
 %TypeInfo = type { i8*, i8, i8, i16, i32, i8*, i32, i8, i8, i32*, i8*, i8*, i8*, i8*, i8*, i8* }
 @box.ti = external global %TypeInfo, !RelatedType !0 #0
 @layout = external global %Payload
-!0 = !{!"Payload"}
+!0 = !{%Payload undef}
 
 ; CHECK-LABEL: define void @loop_box(
 ; CHECK: entry:

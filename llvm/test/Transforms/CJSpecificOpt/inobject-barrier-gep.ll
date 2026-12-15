@@ -12,13 +12,13 @@ target triple = "x86_64-unknown-linux-gnu"
 
 ; Positive 1: Same-block single-use ObjLayout GEP at offset 8 + 0 gets inbounds in place.
 ; CHECK-LABEL: define ptr addrspace(1) @objlayout_same_bb(
-; CHECK: %slot = getelementptr inbounds ptr, ptr addrspace(1) %obj, i64 1
+; CHECK: %slot = getelementptr inbounds %ObjLayout.Foo, ptr addrspace(1) %obj, i64 0, i32 1
 ; CHECK: call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %obj, ptr addrspace(1) %slot)
 ; OFF-LABEL: define ptr addrspace(1) @objlayout_same_bb(
-; OFF: %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 1
+; OFF: %slot = getelementptr %ObjLayout.Foo, ptr addrspace(1) %obj, i64 0, i32 1
 define ptr addrspace(1) @objlayout_same_bb(ptr addrspace(1) %obj) gc "cangjie" {
 entry:
-  %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 1
+  %slot = getelementptr %"ObjLayout.Foo", ptr addrspace(1) %obj, i64 0, i32 1
   %v = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %obj, ptr addrspace(1) %slot), !tbaa !3
   ret ptr addrspace(1) %v
 }
@@ -27,13 +27,13 @@ entry:
 ; a local inbounds clone is inserted right before the barrier in the dereferencing block.
 ; CHECK-LABEL: define ptr addrspace(1) @objlayout_hoisted_clones_locally(
 ; CHECK: entry:
-; CHECK: %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 1
+; CHECK: %slot = getelementptr %ObjLayout.Foo, ptr addrspace(1) %obj, i64 0, i32 1
 ; CHECK: deref:
-; CHECK: [[CLONE:%.*]] = getelementptr inbounds ptr, ptr addrspace(1) %obj, i64 1
+; CHECK: [[CLONE:%.*]] = getelementptr inbounds %ObjLayout.Foo, ptr addrspace(1) %obj, i64 0, i32 1
 ; CHECK: call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %obj, ptr addrspace(1) [[CLONE]])
 define ptr addrspace(1) @objlayout_hoisted_clones_locally(ptr addrspace(1) %obj, i1 %nonnull) gc "cangjie" {
 entry:
-  %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 1
+  %slot = getelementptr %"ObjLayout.Foo", ptr addrspace(1) %obj, i64 0, i32 1
   br i1 %nonnull, label %deref, label %done
 deref:
   %v = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %obj, ptr addrspace(1) %slot), !tbaa !3
@@ -56,30 +56,30 @@ entry:
 
 ; Positive 4: Embedded record field at header+0 off matching BaseObj gets inbounds.
 ; CHECK-LABEL: define ptr addrspace(1) @embedded_record_field(
-; CHECK: %slot = getelementptr inbounds ptr, ptr addrspace(1) %obj, i64 1
+; CHECK: %slot = getelementptr inbounds %record.Arr, ptr addrspace(1) %obj, i64 0, i32 1
 define ptr addrspace(1) @embedded_record_field(ptr addrspace(1) %obj) gc "cangjie" {
 entry:
-  %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 1
+  %slot = getelementptr %"record.Arr", ptr addrspace(1) %obj, i64 0, i32 1
   %v = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %obj, ptr addrspace(1) %slot), !tbaa !8
   ret ptr addrspace(1) %v
 }
 
 ; Negative 1: Mismatched GEP offset vs TBAA offset MUST NOT get inbounds.
 ; CHECK-LABEL: define ptr addrspace(1) @neg_offset_mismatch(
-; CHECK: %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 2
+; CHECK: %slot = getelementptr %ObjLayout.Foo, ptr addrspace(1) %obj, i64 1, i32 0
 define ptr addrspace(1) @neg_offset_mismatch(ptr addrspace(1) %obj) gc "cangjie" {
 entry:
-  %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 2
+  %slot = getelementptr %"ObjLayout.Foo", ptr addrspace(1) %obj, i64 1, i32 0
   %v = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %obj, ptr addrspace(1) %slot), !tbaa !3
   ret ptr addrspace(1) %v
 }
 
 ; Negative 2: Out-of-bounds TBAA offset (>= sizeof(ObjLayout.Small) == 8) MUST NOT get inbounds.
 ; CHECK-LABEL: define ptr addrspace(1) @neg_tbaa_oob(
-; CHECK: %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 3
+; CHECK: %slot = getelementptr %ObjLayout.Small, ptr addrspace(1) %obj, i64 3, i32 0
 define ptr addrspace(1) @neg_tbaa_oob(ptr addrspace(1) %obj) gc "cangjie" {
 entry:
-  %slot = getelementptr ptr, ptr addrspace(1) %obj, i64 3
+  %slot = getelementptr %"ObjLayout.Small", ptr addrspace(1) %obj, i64 3, i32 0
   %v = call ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1) %obj, ptr addrspace(1) %slot), !tbaa !9
   ret ptr addrspace(1) %v
 }

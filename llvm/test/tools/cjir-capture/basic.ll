@@ -25,4 +25,4 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.array(i8*, i64, i64)
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 
-!0 = !{!"ArrayLayout"}
+!0 = !{%ArrayLayout undef}

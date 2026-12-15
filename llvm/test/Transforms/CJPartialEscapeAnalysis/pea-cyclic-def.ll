@@ -33,4 +33,4 @@ entry:
   ret void
 }
 
-!0 = !{!"ObjLayout.Box"}
+!0 = !{%ObjLayout.Box undef}

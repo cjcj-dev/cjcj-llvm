@@ -37,7 +37,7 @@ define i1 @compare(ptr %a, ptr %b) {
 ; CHECK: load ptr,
 ; CHECK: getelementptr ptr, ptr {{.*}}, i64 1
 ; CHECK: call void @CJ_MCC_UpdateVMT
-; CHECK: getelementptr %ExtensionDef, ptr {{.*}}, i64 0, i32 7
+; CHECK: getelementptr { i32, i8, i8, i16, ptr, ptr, ptr, ptr }, ptr {{.*}}, i64 0, i32 7
 ; CHECK: getelementptr ptr, ptr {{.*}}, i64 2
 ; CHECK: load ptr,
 define ptr @method(ptr %ti, ptr %iface) {
@@ -58,4 +58,4 @@ define ptr addrspace(1) @arrays() {
   %local = call ptr addrspace(1) @llvm.cj.malloc.local.array(ptr @refs, i64 2, i64 8)
   ret ptr addrspace(1) %local
 }
-!0 = !{!"ArrayLayout.refArray"}
+!0 = !{%ArrayLayout.refArray undef}

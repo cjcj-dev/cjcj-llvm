@@ -62,5 +62,5 @@ entry:
   ret i64 %3
 }
 
-!0 = !{!"ObjLayout.Pair"}
-!1 = !{!"ObjLayout.Wide"}
+!0 = !{%ObjLayout.Pair undef}
+!1 = !{%ObjLayout.Wide undef}

@@ -511,7 +511,7 @@ private:
     const DataLayout &DL = M->getDataLayout();
     Type *HeaderType = Type::getInt8PtrTy(C);
     if (C.supportsTypedPointers())
-      if (auto *KlassType = StructType::getTypeByName(C, "TypeInfo"))
+      if (auto *KlassType = getTypeInfoLayout(C))
         HeaderType = KlassType->getPointerTo();
     SmallVector<Type *, 3> Elems{HeaderType};
     if (isWasm32Module(*M))

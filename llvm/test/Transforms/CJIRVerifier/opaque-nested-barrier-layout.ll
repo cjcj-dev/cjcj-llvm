@@ -26,4 +26,4 @@ define void @copy_field(ptr addrspace(1) %owner) gc "cangjie" {
 declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare void @llvm.cj.gcread.struct(ptr, ptr addrspace(1), ptr addrspace(1), i64)
 declare void @llvm.cj.gcwrite.struct.p0.i64(ptr addrspace(1), ptr addrspace(1), ptr, i64)
-!0 = !{!"Concrete"}
+!0 = !{%Concrete undef}

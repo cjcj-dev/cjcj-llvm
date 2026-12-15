@@ -154,8 +154,8 @@ declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias nocapture writeonly, i8* noa
 ; Function Attrs: argmemonly nocallback nofree nounwind willreturn
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8* noalias nocapture writeonly, i8 addrspace(1)* noalias nocapture readonly, i64, i1 immarg) #8
 
-!0 = !{!"ObjLayout.Env"}
-!1 = !{!"ObjLayout._ZN7default5HumanE"}
+!0 = !{%ObjLayout.Env undef}
+!1 = !{%ObjLayout._ZN7default5HumanE undef}
 
 attributes #0 = { "CFileKlass" }
 attributes #1 = { "CFileVTable" }

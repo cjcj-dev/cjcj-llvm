@@ -105,7 +105,6 @@ void initializeCFGuardPass(PassRegistry&);
 void initializeCFGuardLongjmpPass(PassRegistry&);
 void initializeCFGViewerLegacyPassPass(PassRegistry&);
 void initializeCJBarrierLoweringPass(PassRegistry&);
-void initializeCJRemoveTypeKeepersPass(PassRegistry &);
 void initializeCJRewriteStatepointLegacyPassPass(PassRegistry &);
 void initializeCJStackPointerInserterPass(PassRegistry &);
 void initializeCFIFixupPass(PassRegistry&);

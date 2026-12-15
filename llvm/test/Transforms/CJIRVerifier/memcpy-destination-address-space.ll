@@ -55,7 +55,7 @@ entry:
 
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
-!0 = !{!"Plain8"}
+!0 = !{%Plain8 undef}
 
 ;--- reject-untyped-as0-destination.ll
 %Plain24 = type { i64, i64, i32, i32 }

@@ -26,6 +26,7 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/CJIntrinsics.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -885,14 +886,7 @@ public:
       FunctionType::get(Type::getVoidTy(C), {Int8PtrTy, Int8PtrTy, Int8PtrTy}, false));
     IRB.CreateCall(Callee, {CB->getArgOperand(0), CB->getArgOperand(3), LI1});
 
-    auto *ExtTy = StructType::getTypeByName(C, "ExtensionDef");
-    if (!ExtTy || ExtTy->isOpaque()) {
-      // CGType::GetOrCreateExtensionDefType. Let the target layout place
-      // ET_FUNC_TABLE after the fixed header and three native pointers.
-      ExtTy = StructType::get(C, {IRB.getInt32Ty(), IRB.getInt8Ty(),
-                                  IRB.getInt8Ty(), IRB.getInt16Ty(), Int8PtrTy,
-                                  Int8PtrTy, Int8PtrTy, Int8PtrTy});
-    }
+    StructType *ExtTy = getCJExtensionDefLayout(C);
     auto *BS1 = IRB.CreateBitCast(LI1, ExtTy->getPointerTo());
     auto *GEP2 = IRB.CreateGEP(ExtTy, BS1,
                                {IRB.getInt64(0), IRB.getInt32(ET_FUNC_TABLE)});
@@ -1514,13 +1508,8 @@ static bool lowerNativeCopyEarly(CallBase *Call) {
   auto *CI = dyn_cast<CallInst>(Call);
   if (!CI || CI->hasOperandBundles())
     return false;
-  MDNode *Metadata = CI->getMetadata("AggType");
-  if (!Metadata || Metadata->getNumOperands() != 1)
-    return false;
-  auto *Name = dyn_cast<MDString>(Metadata->getOperand(0));
-  if (!Name)
-    return false;
-  auto *Payload = StructType::getTypeByName(CI->getContext(), Name->getString());
+  MDNode *Metadata = CI->getMetadata(LLVMContext::MD_cj_agg);
+  auto *Payload = getCJLayoutStructType(Metadata);
   auto *Length = dyn_cast<ConstantInt>(CI->getArgOperand(2));
   if (!Payload || !Payload->isSized() || containsGCPtrType(Payload) || !Length ||
       Length->isZero() || Length->getValue().getActiveBits() > 64)

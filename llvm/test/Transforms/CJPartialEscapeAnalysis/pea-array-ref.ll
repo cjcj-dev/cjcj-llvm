@@ -341,5 +341,5 @@ overflow33:                                       ; preds = %normal
   unreachable
 }
 
-!0 = !{!"ArrayLayout.refArray"}
-!1 = !{!"ObjLayout._ZN7default5HumanE"}
+!0 = !{%ArrayLayout.refArray undef}
+!1 = !{%ObjLayout._ZN7default5HumanE undef}

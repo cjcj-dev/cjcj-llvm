@@ -136,5 +136,5 @@ define void @reference_payload(%Ref* noalias sret(%Ref) %dst) {
   call void @llvm.cj.copy.no.ref.struct.i64(i8* %d, i8* %s, i64 8), !AggType !1
   ret void
 }
-!0 = !{!"Pair"}
-!1 = !{!"Ref"}
+!0 = !{%Pair undef}
+!1 = !{%Ref undef}

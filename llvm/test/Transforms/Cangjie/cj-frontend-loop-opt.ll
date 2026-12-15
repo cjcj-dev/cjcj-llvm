@@ -219,7 +219,7 @@ exit:
 ; O2:          loop.peel:
 ; O2:          @llvm.cj.gcread.ref
 ; O2:          loop:
-define void @array_view_peel_intrinsic(ptr dereferenceable(24) "cj-agg-type"="record.std.core:Array<T>" %arr, i64 %row, i64 %n) gc "cangjie" {
+define void @array_view_peel_intrinsic(ptr dereferenceable(24) %arr, i64 %row, i64 %n) gc "cangjie" !cj.param.layouts !99 {
 entry:
   %cmp0 = icmp sgt i64 %n, 0
   br i1 %cmp0, label %preheader, label %exit
@@ -256,7 +256,7 @@ exit:
 ; CHECK-NOT:   loop.peel:
 ; O2-LABEL:    define void @array_view_short_loop_no_peel(
 ; O2-NOT:      body.peel:
-define void @array_view_short_loop_no_peel(ptr dereferenceable(24) "cj-agg-type"="record.std.core:Array<T>" %arr, i64 %row) gc "cangjie" {
+define void @array_view_short_loop_no_peel(ptr dereferenceable(24) %arr, i64 %row) gc "cangjie" !cj.param.layouts !99 {
 entry:
   %backing = load ptr addrspace(1), ptr %arr, align 8
   %len.ptr = getelementptr inbounds %"record.std.core:Array<T>", ptr %arr, i32 0, i32 2
@@ -283,3 +283,5 @@ oob:
 exit:
   ret void
 }
+
+!99 = !{i32 0, %"record.std.core:Array<T>" undef}

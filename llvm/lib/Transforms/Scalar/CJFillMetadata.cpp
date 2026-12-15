@@ -49,13 +49,7 @@ StructType *llvm::getTypeInfoLayout(LLVMContext &C) {
 }
 
 StructType *llvm::getTypeLayoutType(GlobalVariable *GV) {
-  const MDNode *Metadata = GV->getMetadata("RelatedType");
-  if (!Metadata)
-    return nullptr;
-
-  StringRef TypeName =
-      dyn_cast<MDString>(Metadata->getOperand(0).get())->getString();
-  return StructType::getTypeByName(GV->getContext(), TypeName);
+  return getCJLayoutStructType(GV->getMetadata("RelatedType"));
 }
 
 std::string llvm::getPrimitiveTypeName(Type *Ty) {
@@ -388,13 +382,7 @@ GlobalVariable *TypeInfo::getTypeTemplate() {
 }
 
 StructType *TypeInfo::getLayoutType() {
-  const MDNode *Metadata = GV->getMetadata("RelatedType");
-  if (!Metadata)
-    return nullptr;
-
-  StringRef TypeName =
-      dyn_cast<MDString>(Metadata->getOperand(0).get())->getString();
-  return StructType::getTypeByName(GV->getContext(), TypeName);
+  return getCJLayoutStructType(GV->getMetadata("RelatedType"));
 }
 
 Type *TypeInfo::getArrayElementType() {

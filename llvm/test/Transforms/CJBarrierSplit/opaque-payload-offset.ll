@@ -28,4 +28,4 @@ define void @read_pair(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "cangj
   call void @llvm.cj.gcread.struct.i64(ptr %out, ptr addrspace(1) %owner, ptr addrspace(1) %src, i64 16)
   ret void
 }
-!0 = !{!"Pair"}
+!0 = !{%Pair undef}

@@ -75,5 +75,5 @@ define i64 @plain_control(i64 %value) gc "cangjie" {
   ret i64 %loaded
 }
 
-!0 = !{!"Holder"}
-!1 = !{!"Payload"}
+!0 = !{%Holder undef}
+!1 = !{%Payload undef}

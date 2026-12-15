@@ -28,6 +28,29 @@ inline Type *getCJTypedPointeeType(PointerType *PT) {
   return PT->isOpaque() ? nullptr : PT->getNonOpaquePointerElementType();
 }
 
+/// Extract the StructType carried directly as ConstantAsMetadata
+/// (e.g. !{%T undef}) in !AggType / !RelatedType / !gc_type metadata.
+StructType *getCJLayoutStructType(const MDNode *MD);
+
+/// Build a single-operand MDNode carrying ST as ConstantAsMetadata(undef).
+MDNode *createCJLayoutMetadata(StructType *ST);
+
+/// Query function-level !cj.param.layouts metadata for parameter ArgNo.
+/// Format: !{i32 paramIdx0, %StructTy0 undef, i32 paramIdx1, %StructTy1 undef, ...}
+StructType *getCJParamLayout(const Function *F, unsigned ArgNo);
+
+/// Set or update parameter ArgNo's layout in function-level !cj.param.layouts.
+void setCJParamLayout(Function &F, unsigned ArgNo, StructType *ST);
+
+/// Query call-site !cj.param.layouts metadata for argument ArgNo.
+StructType *getCJCallParamLayout(const CallBase *CB, unsigned ArgNo);
+
+/// Set or update argument ArgNo's layout in call-site !cj.param.layouts.
+void setCJCallParamLayout(CallBase &CB, unsigned ArgNo, StructType *ST);
+
+/// Return the structural ExtensionDef layout without relying on getTypeByName.
+StructType *getCJExtensionDefLayout(LLVMContext &C);
+
 /// Return the type accessed through V, or nullptr when it is unknown.
 /// Site's AggType describes the barrier payload beginning at V.
 Type *getCJPointeeType(const Value *V, const CallBase *Site = nullptr);

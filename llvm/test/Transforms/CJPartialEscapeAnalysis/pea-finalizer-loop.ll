@@ -861,4 +861,4 @@ exit:
   ret i64 %i
 }
 
-!0 = !{!"ObjLayout.W"}
+!0 = !{%ObjLayout.W undef}

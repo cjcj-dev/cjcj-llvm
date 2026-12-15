@@ -37,7 +37,7 @@ entry:
 
 declare i8 addrspace(1)* @llvm.cj.alloca.generic(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
-!0 = !{!"OptionRune"}
+!0 = !{%OptionRune undef}
 
 ;--- reject-same-size-ref.ll
 %RefPayload = type { i8 addrspace(1)* }
@@ -61,7 +61,7 @@ entry:
 
 declare i8 addrspace(1)* @llvm.cj.alloca.generic(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
-!0 = !{!"RefPayload"}
+!0 = !{%RefPayload undef}
 
 ;--- reject-partial.ll
 %OptionRune = type { i1, i32 }
@@ -84,7 +84,7 @@ entry:
 
 declare i8 addrspace(1)* @llvm.cj.alloca.generic(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
-!0 = !{!"OptionRune"}
+!0 = !{%OptionRune undef}
 
 ;--- reject-opaque-source.ll
 %OptionRune = type { i1, i32 }

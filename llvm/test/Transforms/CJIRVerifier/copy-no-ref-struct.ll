@@ -27,7 +27,7 @@ entry:
   ret void
 }
 declare void @llvm.cj.copy.no.ref.struct(i8*, i8*, i64)
-!0 = !{!"Plain"}
+!0 = !{%Plain undef}
 
 ;--- missing-metadata.ll
 %Plain = type { i8*, i64 }
@@ -56,7 +56,7 @@ entry:
   ret void
 }
 declare void @llvm.cj.copy.no.ref.struct(i8*, i8*, i64)
-!0 = !{!"WithRef"}
+!0 = !{%WithRef undef}
 
 ;--- size-mismatch.ll
 %Plain = type { i8*, i64 }
@@ -66,7 +66,7 @@ entry:
   ret void
 }
 declare void @llvm.cj.copy.no.ref.struct(i8*, i8*, i64)
-!0 = !{!"Plain"}
+!0 = !{%Plain undef}
 
 ;--- dynamic-size.ll
 %Plain = type { i8*, i64 }
@@ -76,4 +76,4 @@ entry:
   ret void
 }
 declare void @llvm.cj.copy.no.ref.struct(i8*, i8*, i64)
-!0 = !{!"Plain"}
+!0 = !{%Plain undef}

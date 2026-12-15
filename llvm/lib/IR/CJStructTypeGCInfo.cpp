@@ -22,21 +22,108 @@
 
 using namespace llvm;
 
-static StructType *getNamedLayout(LLVMContext &C, const MDNode *MD) {
+StructType *llvm::getCJLayoutStructType(const MDNode *MD) {
   if (!MD || MD->getNumOperands() != 1)
     return nullptr;
-  auto *Name = dyn_cast_or_null<MDString>(MD->getOperand(0));
-  return Name ? StructType::getTypeByName(C, Name->getString()) : nullptr;
+  auto *CM = dyn_cast_or_null<ConstantAsMetadata>(MD->getOperand(0).get());
+  if (!CM)
+    return nullptr;
+  return dyn_cast_or_null<StructType>(CM->getType());
+}
+
+MDNode *llvm::createCJLayoutMetadata(StructType *ST) {
+  assert(ST && "Expected non-null StructType for layout metadata");
+  return MDNode::get(ST->getContext(),
+                     {ConstantAsMetadata::get(UndefValue::get(ST))});
+}
+
+static StructType *lookupParamLayoutMD(const MDNode *MD, unsigned ArgNo) {
+  if (!MD || (MD->getNumOperands() % 2) != 0)
+    return nullptr;
+  for (unsigned I = 0, E = MD->getNumOperands(); I < E; I += 2) {
+    auto *IdxCM = dyn_cast_or_null<ConstantAsMetadata>(MD->getOperand(I).get());
+    auto *IdxCI =
+        IdxCM ? dyn_cast<ConstantInt>(IdxCM->getValue()) : nullptr;
+    if (!IdxCI || IdxCI->getZExtValue() != ArgNo)
+      continue;
+    auto *TyCM =
+        dyn_cast_or_null<ConstantAsMetadata>(MD->getOperand(I + 1).get());
+    return TyCM ? dyn_cast_or_null<StructType>(TyCM->getType()) : nullptr;
+  }
+  return nullptr;
+}
+
+static MDNode *updateParamLayoutMD(LLVMContext &C, const MDNode *OldMD,
+                                   unsigned ArgNo, StructType *ST) {
+  SmallVector<Metadata *, 8> Ops;
+  bool Replaced = false;
+  if (OldMD && (OldMD->getNumOperands() % 2) == 0) {
+    for (unsigned I = 0, E = OldMD->getNumOperands(); I < E; I += 2) {
+      auto *IdxCM =
+          dyn_cast_or_null<ConstantAsMetadata>(OldMD->getOperand(I).get());
+      auto *IdxCI =
+          IdxCM ? dyn_cast<ConstantInt>(IdxCM->getValue()) : nullptr;
+      if (IdxCI && IdxCI->getZExtValue() == ArgNo) {
+        if (ST) {
+          Ops.push_back(IdxCM);
+          Ops.push_back(ConstantAsMetadata::get(UndefValue::get(ST)));
+        }
+        Replaced = true;
+      } else {
+        Ops.push_back(OldMD->getOperand(I).get());
+        Ops.push_back(OldMD->getOperand(I + 1).get());
+      }
+    }
+  }
+  if (!Replaced && ST) {
+    Ops.push_back(ConstantAsMetadata::get(
+        ConstantInt::get(Type::getInt32Ty(C), ArgNo)));
+    Ops.push_back(ConstantAsMetadata::get(UndefValue::get(ST)));
+  }
+  return Ops.empty() ? nullptr : MDNode::get(C, Ops);
+}
+
+StructType *llvm::getCJParamLayout(const Function *F, unsigned ArgNo) {
+  if (!F)
+    return nullptr;
+  return lookupParamLayoutMD(F->getMetadata("cj.param.layouts"), ArgNo);
+}
+
+void llvm::setCJParamLayout(Function &F, unsigned ArgNo, StructType *ST) {
+  MDNode *NewMD = updateParamLayoutMD(F.getContext(),
+                                      F.getMetadata("cj.param.layouts"), ArgNo,
+                                      ST);
+  F.setMetadata("cj.param.layouts", NewMD);
+}
+
+StructType *llvm::getCJCallParamLayout(const CallBase *CB, unsigned ArgNo) {
+  if (!CB)
+    return nullptr;
+  return lookupParamLayoutMD(CB->getMetadata("cj.param.layouts"), ArgNo);
+}
+
+void llvm::setCJCallParamLayout(CallBase &CB, unsigned ArgNo, StructType *ST) {
+  MDNode *NewMD = updateParamLayoutMD(CB.getContext(),
+                                      CB.getMetadata("cj.param.layouts"), ArgNo,
+                                      ST);
+  CB.setMetadata("cj.param.layouts", NewMD);
+}
+
+StructType *llvm::getCJExtensionDefLayout(LLVMContext &C) {
+  Type *Int8PtrTy = Type::getInt8PtrTy(C);
+  // Matches runtime ExtensionData (ExtensionData.h, ATTR_PACKED(4)) and
+  // CGType::GetOrCreateExtensionDefType.
+  return StructType::get(C, {Type::getInt32Ty(C), Type::getInt8Ty(C),
+                             Type::getInt8Ty(C), Type::getInt16Ty(C), Int8PtrTy,
+                             Int8PtrTy, Int8PtrTy, Int8PtrTy});
 }
 
 Type *llvm::getCJPointeeType(const Value *V, const CallBase *Site) {
   if (!V || !V->getType()->isPointerTy())
     return nullptr;
-  LLVMContext &C = V->getContext();
   if (Site) {
-    auto *AggMD = Site->getMetadata(LLVMContext::MD_cj_agg);
-    if (AggMD)
-      return getNamedLayout(C, AggMD);
+    if (auto *AggMD = Site->getMetadata(LLVMContext::MD_cj_agg))
+      return getCJLayoutStructType(AggMD);
   }
 
   // stripPointerCasts also strips zero-index GEPs. Even the first field
@@ -57,32 +144,26 @@ Type *llvm::getCJPointeeType(const Value *V, const CallBase *Site) {
       return Ty;
     if (auto *Ty = Arg->getParamByValType())
       return Ty;
-    // Known-size Cangjie value parameters retain their layout by name when
-    // opaque pointers erase the pointee type.
+    // Known-size Cangjie value parameters retain their layout via function-level
+    // !cj.param.layouts metadata when opaque pointers erase the pointee type.
     if (Arg->getType()->isOpaquePointerTy() &&
         Arg->getType()->getPointerAddressSpace() == 0) {
-      Attribute Attr = Arg->getParent()->getAttributes().getParamAttr(
-          Arg->getArgNo(), "cj-agg-type");
-      if (Attr.isValid()) {
-        StringRef Name = Attr.getValueAsString();
-        auto *ST = StructType::getTypeByName(C, Name);
-        if (!ST && Name.consume_front("%"))
-          ST = StructType::getTypeByName(C, Name);
+      if (auto *ST = getCJParamLayout(Arg->getParent(), Arg->getArgNo())) {
         SmallPtrSet<Type *, 8> Visited;
-        if (ST && ST->isSized(&Visited))
+        if (ST->isSized(&Visited))
           return ST;
       }
     }
   }
   if (auto *CB = dyn_cast<CallBase>(V)) {
-    if (auto *Ty = getNamedLayout(C, CB->getMetadata("gc_type")))
+    if (auto *Ty = getCJLayoutStructType(CB->getMetadata("gc_type")))
       return Ty;
     if (CB->getIntrinsicID() == Intrinsic::cj_malloc_object ||
         CB->getIntrinsicID() == Intrinsic::cj_malloc_array) {
       auto *TI = dyn_cast<GlobalVariable>(
           CB->getArgOperand(0)->stripPointerCasts());
       if (TI)
-        if (auto *Ty = getNamedLayout(C, TI->getMetadata("RelatedType")))
+        if (auto *Ty = getCJLayoutStructType(TI->getMetadata("RelatedType")))
           return Ty;
     }
   }
@@ -119,17 +200,9 @@ TypeGCInfo &CJStructTypeGCInfo::insertArrayTypeGCInfo(StructType *ST) {
     ElemST = dyn_cast<StructType>(ElemType);
   } else if (ElemType->isArrayTy()) {
     uint64_t NumElements = ElemType->getArrayNumElements();
-    std::string ATElementTyName = "record.tmp" +
-        ST->getName().substr(ST->getName().find('.')).str();
-    ElemST = StructType::getTypeByName(M.getContext(), ATElementTyName);
-    if (ElemST == nullptr) {
-      std::vector<Type *> Elements;
-      for (unsigned It = 0; It < NumElements; ++It) {
-        Elements.push_back(ElemType->getArrayElementType());
-      }
-      ElemST = StructType::create(M.getContext(), ATElementTyName);
-      ElemST->setBody(Elements);
-    }
+    SmallVector<Type *, 8> Elements(NumElements,
+                                    ElemType->getArrayElementType());
+    ElemST = StructType::get(M.getContext(), Elements);
   }
   // structArray' BitMap is element struct's BitMap
   if (ElemST != nullptr) {
@@ -224,6 +297,13 @@ Constant *CommonBitmap::insertBitMapU64(const std::string &BMStr,
 Constant *CommonBitmap::insertBitMapGV(const std::string &BMStr,
                                        Type *CommonBMType,
                                        const std::string &BitMapName) {
+  std::string GVName =
+      StringRef(BitMapName).startswith(".cj.bitmap.")
+          ? BitMapName
+          : (BitMapName + ".bitmap");
+  if (auto *Existing = M.getNamedGlobal(GVName))
+    return ConstantExpr::getBitCast(Existing, CommonBMType);
+
   unsigned BodySize = BMStr.length() / 8; // 8: to calculate Bytes
   // create ST: {int32, int8[]}
   SmallVector<Type *, 8> TypeBody(BodySize + 1,
@@ -249,7 +329,7 @@ Constant *CommonBitmap::insertBitMapGV(const std::string &BMStr,
   }
 
   auto *BMGlobalVariable =
-      cast<GlobalVariable>(M.getOrInsertGlobal(BitMapName + ".bitmap", BMType));
+      cast<GlobalVariable>(M.getOrInsertGlobal(GVName, BMType));
   BMGlobalVariable->setInitializer(ConstantStruct::get(BMType, BMBody));
   BMGlobalVariable->setLinkage(GlobalVariable::LinkOnceODRLinkage);
   BMGlobalVariable->setVisibility(GlobalVariable::HiddenVisibility);

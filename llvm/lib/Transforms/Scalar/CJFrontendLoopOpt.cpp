@@ -20,6 +20,7 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -347,10 +348,9 @@ const Value *getArrayViewBackingReadSlot(const Instruction &Inst) {
           : nullptr;
   if (!View || View->getDereferenceableBytes() == 0)
     return nullptr;
-  const auto LayoutAttr = View->getParent()->getAttributes().getParamAttr(
-      View->getArgNo(), "cj-agg-type");
-  if (!LayoutAttr.isStringAttribute() ||
-      LayoutAttr.getValueAsString() != "record.std.core:Array<T>")
+  const auto *ParamLayout = getCJParamLayout(View->getParent(), View->getArgNo());
+  if (!ParamLayout || !ParamLayout->hasName() ||
+      ParamLayout->getName() != "record.std.core:Array<T>")
     return nullptr;
   const auto *Slot = dyn_cast<GetElementPtrInst>(SlotVal);
   const auto *Layout =

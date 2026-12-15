@@ -153,7 +153,7 @@ define i8 addrspace(1)* @wrap() gc "cangjie" {
 }
 
 declare i8 addrspace(1)* @llvm.cj.malloc.array(i8*, i64, i64)
-!0 = !{!"layout.half"}
-!1 = !{!"layout.word"}
-!2 = !{!"layout.wide"}
-!3 = !{!"layout.refs"}
+!0 = !{%layout.half undef}
+!1 = !{%layout.word undef}
+!2 = !{%layout.wide undef}
+!3 = !{%layout.refs undef}

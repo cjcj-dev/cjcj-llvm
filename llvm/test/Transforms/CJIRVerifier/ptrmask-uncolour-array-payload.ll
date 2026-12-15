@@ -31,7 +31,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.array(i8*, i64, i64)
 declare i8 addrspace(1)* @llvm.ptrmask.p1i8.i64(i8 addrspace(1)*, i64)
 declare void @llvm.memmove.p1i8.p1i8.i64(i8 addrspace(1)*, i8 addrspace(1)*, i64, i1)
-!0 = !{!"ArrayLayout.UInt8"}
+!0 = !{%ArrayLayout.UInt8 undef}
 
 ; (b) bare AS1 argument destination remains unknown.
 ;--- reject-bare-as1-arg.ll
@@ -73,7 +73,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.array(i8*, i64, i64)
 declare i8 addrspace(1)* @llvm.ptrmask.p1i8.i64(i8 addrspace(1)*, i64)
 declare void @llvm.memmove.p1i8.p1i8.i64(i8 addrspace(1)*, i8 addrspace(1)*, i64, i1)
-!0 = !{!"ArrayLayout.UInt8"}
+!0 = !{%ArrayLayout.UInt8 undef}
 
 ; LOWBIT: Bare memcpy/memmove payload provenance is unknown; use cj_array_copy_ref, a typed helper, or supply typed provenance. [unknown-payload:report]
 ; LOWBIT: LOWBIT_RC=0

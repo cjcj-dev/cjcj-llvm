@@ -48,6 +48,6 @@ entry:
 
 attributes #0 = { "hasMD" }
 
-!0 = !{!"ChildLayout"}
-!1 = !{!"FlatLayout"}
-!2 = !{!"NestedLayout"}
+!0 = !{%ChildLayout undef}
+!1 = !{%FlatLayout undef}
+!2 = !{%NestedLayout undef}

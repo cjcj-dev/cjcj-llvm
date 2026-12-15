@@ -30,7 +30,7 @@ entry:
 
 declare i8 addrspace(1)* @llvm.cj.malloc.array(i8*, i64, i64)
 declare void @llvm.memmove.p1i8.p1i8.i64(i8 addrspace(1)*, i8 addrspace(1)*, i64, i1)
-!0 = !{!"ArrayLayout.UInt8"}
+!0 = !{%ArrayLayout.UInt8 undef}
 
 ;--- reject-reference-payload.ll
 %ref_payload = type { i8 addrspace(1)* }

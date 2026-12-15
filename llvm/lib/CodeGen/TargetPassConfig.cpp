@@ -1149,9 +1149,6 @@ bool TargetPassConfig::addISelPasses() {
   if (!CangjieJIT)
     addPass(createCJMemsetLoweringLegacyPass());
   addPass(createCJBarrierLoweringPass(getOptLevel()));
-  // The frontend's private type anchors must survive bitcode serialization
-  // and linking, since barrier lowering still looks up layouts by name.
-  addPass(createCJRemoveTypeKeepersPass());
 
   addIRPasses();
   addCodeGenPrepare();

@@ -69,12 +69,106 @@ static bool isNoDecimalDouble(Value *V) {
   return APF.isInteger();
 }
 
-static constexpr char fpExceptionBbName[] = "fp.convert.exception";
+struct FPConvertCheckChain {
+  IntrinsicInst *GetFpState = nullptr;
+  BinaryOperator *AndInst = nullptr;
+  ICmpInst *CmpInst = nullptr;
+  BranchInst *BRInst = nullptr;
+  BasicBlock *NormalBB = nullptr;
+  BasicBlock *ExcepBB = nullptr;
+};
+
+static bool hasFPConvertCheckTag(const BranchInst *BR, StringRef Tag) {
+  if (!BR || !BR->isConditional())
+    return false;
+  const MDNode *MD = BR->getMetadata("cj.fp.convert.check");
+  if (!MD || MD->getNumOperands() != 1)
+    return false;
+  auto *S = dyn_cast_or_null<MDString>(MD->getOperand(0).get());
+  return S && S->getString() == Tag;
+}
+
+static bool matchFPToSICheckChain(Instruction *FPToSI,
+                                  FPConvertCheckChain &Out) {
+  if (!FPToSI || !FPToSI->getType()->isIntegerTy(64))
+    return false;
+  BasicBlock *BB = FPToSI->getParent();
+  for (User *U : FPToSI->users()) {
+    auto *CI = dyn_cast<IntrinsicInst>(U);
+    if (!CI || CI->getIntrinsicID() != Intrinsic::cj_get_fp_state ||
+        CI->getParent() != BB || !CI->hasOneUse())
+      continue;
+    auto *AndInst = dyn_cast<BinaryOperator>(*CI->user_begin());
+    if (!AndInst || AndInst->getOpcode() != Instruction::And ||
+        AndInst->getParent() != BB || !AndInst->hasOneUse())
+      continue;
+    auto *Mask = dyn_cast<ConstantInt>(AndInst->getOperand(1));
+    if (!Mask || !Mask->isOne())
+      continue;
+    auto *CmpInst = dyn_cast<ICmpInst>(*AndInst->user_begin());
+    if (!CmpInst || CmpInst->getParent() != BB || !CmpInst->hasOneUse())
+      continue;
+    auto *Zero = dyn_cast<ConstantInt>(CmpInst->getOperand(1));
+    if (!Zero || !Zero->isZero())
+      continue;
+    auto *BRInst = dyn_cast<BranchInst>(*CmpInst->user_begin());
+    if (!BRInst || BRInst->getParent() != BB ||
+        !hasFPConvertCheckTag(BRInst, "fp.convert.exception"))
+      continue;
+    if (CmpInst->getPredicate() == ICmpInst::ICMP_EQ) {
+      Out.NormalBB = BRInst->getSuccessor(0);
+      Out.ExcepBB = BRInst->getSuccessor(1);
+    } else if (CmpInst->getPredicate() == ICmpInst::ICMP_NE) {
+      Out.NormalBB = BRInst->getSuccessor(1);
+      Out.ExcepBB = BRInst->getSuccessor(0);
+    } else {
+      continue;
+    }
+    Out.GetFpState = CI;
+    Out.AndInst = AndInst;
+    Out.CmpInst = CmpInst;
+    Out.BRInst = BRInst;
+    return true;
+  }
+  return false;
+}
 
 static bool checkFPUse(PHINode *PHI, Loop *L, Value *LatchVal,
                        bool &HasUnsignedSat) {
   bool hasSimpleFloatComputation = false;
   HasUnsignedSat = false;
+  SmallPtrSet<BasicBlock *, 4> ExcepBlocks;
+  SmallPtrSet<BasicBlock *, 4> BoundCheckBlocks;
+
+  // First collect exception-path blocks anchored by !cj.fp.convert.check
+  // chains on FPToSI users of PHI (zero BB-name dependence).
+  for (User *U : PHI->users()) {
+    auto *Inst = dyn_cast<Instruction>(U);
+    if (!Inst || Inst->getOpcode() != Instruction::FPToSI)
+      continue;
+    FPConvertCheckChain Chain;
+    if (!matchFPToSICheckChain(Inst, Chain))
+      return false;
+    ExcepBlocks.insert(Chain.ExcepBB);
+    if (auto *BR0 = dyn_cast<BranchInst>(Chain.ExcepBB->getTerminator())) {
+      if (hasFPConvertCheckTag(BR0, "not.inf.nan")) {
+        for (unsigned I = 0; I < 2; ++I) {
+          BasicBlock *S1 = BR0->getSuccessor(I);
+          auto *BR1 = dyn_cast<BranchInst>(S1->getTerminator());
+          if (!hasFPConvertCheckTag(BR1, "lower.bound.ok"))
+            continue;
+          BoundCheckBlocks.insert(S1);
+          for (unsigned J = 0; J < 2; ++J) {
+            BasicBlock *S2 = BR1->getSuccessor(J);
+            if (hasFPConvertCheckTag(dyn_cast<BranchInst>(S2->getTerminator()),
+                                     "upper.bound.ok"))
+              BoundCheckBlocks.insert(S2);
+          }
+        }
+      }
+    }
+  }
+
   for (auto Use : PHI->users()) {
     auto *Inst = dyn_cast<Instruction>(Use);
     if (!Inst) {
@@ -100,43 +194,20 @@ static bool checkFPUse(PHINode *PHI, Loop *L, Value *LatchVal,
       break;
     }
     case Instruction::FPToSI: {
-      if (!Inst->getType()->isIntegerTy(64)) { // 64: 64bit integer
-        return false;
-      }
-      auto *CI = dyn_cast<IntrinsicInst>(Inst->getNextNode());
-      if (!CI || CI->getIntrinsicID() != Intrinsic::cj_get_fp_state) {
-        return false;
-      }
-      auto *AndInst = dyn_cast<Instruction>(CI->getNextNode());
-      if (!AndInst || AndInst->getOpcode() != Instruction::And) {
-        return false;
-      }
-      auto *CmpInst = dyn_cast<ICmpInst>(AndInst->getNextNode());
-      if (!CmpInst) {
-        return false;
-      }
-      auto *BRInst = dyn_cast<BranchInst>(CmpInst->getNextNode());
-      if (!BRInst || !BRInst->isConditional()) {
-        return false;
-      }
-      auto SuccBBName0 = BRInst->getSuccessor(0)->getName();
-      auto SuccBBName1 = BRInst->getSuccessor(1)->getName();
-      if (!SuccBBName0.startswith(fpExceptionBbName) &&
-          !SuccBBName1.startswith(fpExceptionBbName)) {
+      FPConvertCheckChain Chain;
+      if (!matchFPToSICheckChain(Inst, Chain)) {
         return false;
       }
       break;
     }
     case Instruction::BitCast: {
-      if (!Inst->getParent()->getName().startswith(fpExceptionBbName)) {
+      if (!ExcepBlocks.contains(Inst->getParent())) {
         return false;
       }
       break;
     }
     case Instruction::FCmp: {
-      auto BBName = Inst->getParent()->getName();
-      if (!BBName.startswith("not.inf.nan") &&
-          !BBName.startswith("lower.bound.ok")) {
+      if (!BoundCheckBlocks.contains(Inst->getParent())) {
         return false;
       }
       break;
@@ -247,21 +318,17 @@ static void replaceFloatToInt(PHINode *PHI,
       Inst->replaceAllUsesWith(NewPHI);
       break;
     case Instruction::FPToSI: {
-      auto *CI = Inst->getNextNode();
-      auto *AndI = CI->getNextNode();
-      auto *CmpI = AndI->getNextNode();
-      auto *BR = cast<BranchInst>(CmpI->getNextNode());
-      RemoveInsts.insert(BR);   // BRInst
-      RemoveInsts.insert(CmpI); // CmpInst
-      RemoveInsts.insert(AndI); // AndInst
-      RemoveInsts.insert(CI);   // GetFpState
-      RemoveInsts.insert(Inst); // FPToSI
-      IRBuilder<> Builder(BR);
-      if (BR->getSuccessor(0)->getName().startswith(fpExceptionBbName)) {
-        Builder.CreateBr(BR->getSuccessor(1));
-      } else {
-        Builder.CreateBr(BR->getSuccessor(0));
-      }
+      FPConvertCheckChain Chain;
+      bool Matched = matchFPToSICheckChain(Inst, Chain);
+      assert(Matched && "Expected verified FPToSI check chain");
+      (void)Matched;
+      RemoveInsts.insert(Chain.BRInst);
+      RemoveInsts.insert(Chain.CmpInst);
+      RemoveInsts.insert(Chain.AndInst);
+      RemoveInsts.insert(Chain.GetFpState);
+      RemoveInsts.insert(Inst);
+      IRBuilder<> Builder(Chain.BRInst);
+      Builder.CreateBr(Chain.NormalBB);
       Inst->replaceAllUsesWith(NewPHI);
       break;
     }

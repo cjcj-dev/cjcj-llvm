@@ -34,8 +34,7 @@
 // Unlike CJIRVerifier, this pass is target independent (it does not skip
 // ARM), it checks every function and global variable (oversized allocations
 // are a resource limit, independent of whether a function uses the Cangjie
-// GC, so the type-keeping function 0_for_keeping_some_types is covered too),
-// and it reports a complete diagnostic with the demangled Cangjie name, in
+// GC), and it reports a complete diagnostic with the demangled Cangjie name, in
 // the style of the backend stack-size error. Global variables are named
 // directly; function-local allocas are named by their enclosing function.
 //

@@ -1,7 +1,7 @@
 ; RUN: opt --opaque-pointers -passes=cj-exception-tail-outline -verify-each -S %s | FileCheck %s
 
-%TypeInfo = type { i64 }
-%"record.std.core:String" = type { i64 }
+%TypeInfo = type { ptr, i8, i8, i16, i32, ptr, i32, i8, i8, i16, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
+%"record.std.core:String" = type { ptr addrspace(1), i32, i32 }
 %Wrapper = type { %"record.std.core:String", i32 }
 @ti = external global %TypeInfo
 

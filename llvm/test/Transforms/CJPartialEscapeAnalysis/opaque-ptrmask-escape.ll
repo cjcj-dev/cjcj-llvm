@@ -6,7 +6,7 @@ target datalayout = "e-p:64:64-p1:64:64-i64:64"
 %TypeInfo = type { ptr, i8, i8, i16, i32, ptr, i32, i8, i8, i16, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
 @plain.ti = global %TypeInfo { ptr null, i8 -128, i8 0, i16 1, i32 8, ptr null, i32 0, i8 8, i8 0, i16 0, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null }, !RelatedType !0
 @layout = external global %Payload
-!0 = !{!"Payload"}
+!0 = !{%Payload undef}
 
 declare ptr addrspace(1) @CJ_MCC_NewObject(ptr, i32)
 declare ptr addrspace(1) @llvm.ptrmask.p1.i64(ptr addrspace(1), i64)

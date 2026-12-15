@@ -79,4 +79,4 @@ define void @copy_unknown_layout(ptr %in) gc "cangjie" {
   ret void
 }
 
-!0 = !{!"Scalar"}
+!0 = !{%Scalar undef}

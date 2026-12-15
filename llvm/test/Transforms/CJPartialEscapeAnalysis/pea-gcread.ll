@@ -117,6 +117,6 @@ bb1:
   ret void
 }
 
-!0 = !{!"ArrayLayout.refArray"}
-!1 = !{!"ArrayLayout.UInt8"}
-!2 = !{!"ObjLayout._ZN7default3ObjE"}
+!0 = !{%ArrayLayout.refArray undef}
+!1 = !{%ArrayLayout.UInt8 undef}
+!2 = !{%ObjLayout._ZN7default3ObjE undef}

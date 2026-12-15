@@ -1,5 +1,6 @@
 ; RUN: opt -enable-new-pm=false -cj-loop-float-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-loop-float-opt -S < %s | FileCheck %s
+; RUN: llvm-as %s -o - | opt -discard-value-names -passes=cj-loop-float-opt -S | FileCheck %s --check-prefix=NONAMES
 
 
 declare void @"CJ_MCC_ThrowException"() gc "cangjie"
@@ -13,6 +14,9 @@ bb6:
   br label %bb11
 ; CHECK:       %.0612 = phi i64 [ 0, %bb6 ], [ %and1, %divEnd ]
 ; CHECK:       br label %normal1
+; NONAMES-LABEL: define void @foo()
+; NONAMES-NOT: @llvm.cj.get.fp.state
+; NONAMES:     add i64
 bb11:                                             ; preds = %bb6, %divEnd
   %f3.013 = phi double [ 1.000000e+00, %bb6 ], [ %f3.1, %divEnd ]
   %.0612 = phi i64 [ 0, %bb6 ], [ %and1, %divEnd ]
@@ -21,21 +25,21 @@ bb11:                                             ; preds = %bb6, %divEnd
   %fpstate1 = tail call i64 @llvm.cj.get.fp.state.i64(i64 %fptosi1)
   %and2 = and i64 %fpstate1, 1
   %cmp1 = icmp eq i64 %and2, 0
-  br i1 %cmp1, label %normal1, label %fp.convert.exception
+  br i1 %cmp1, label %normal1, label %fp.convert.exception, !cj.fp.convert.check !0
 
 fp.convert.exception:                             ; preds = %bb11
   %bc1 = bitcast double %f3.013 to i64
   %and3 = and i64 %bc1, 9218868437227405312
   %notInfOrNan.not = icmp eq i64 %and3, 9218868437227405312
-  br i1 %notInfOrNan.not, label %inf.or.nan, label %not.inf.nan
+  br i1 %notInfOrNan.not, label %inf.or.nan, label %not.inf.nan, !cj.fp.convert.check !1
 
 not.inf.nan:                                      ; preds = %fp.convert.exception
   %f2i.lt.min = fcmp ogt double %f3.013, 0xC3E0000000000001
-  br i1 %f2i.lt.min, label %lower.bound.ok, label %lower.bound.overflow
+  br i1 %f2i.lt.min, label %lower.bound.ok, label %lower.bound.overflow, !cj.fp.convert.check !2
 
 lower.bound.ok:                                   ; preds = %not.inf.nan
   %f2i.gt.max = fcmp olt double %f3.013, 0x43E0000000000000
-  br i1 %f2i.gt.max, label %normal1, label %upper.bound.overflow
+  br i1 %f2i.gt.max, label %normal1, label %upper.bound.overflow, !cj.fp.convert.check !3
 
 upper.bound.overflow:                             ; preds = %lower.bound.ok
   tail call void @CJ_MCC_ThrowException()
@@ -69,3 +73,8 @@ divEnd:                                           ; preds = %normal1
 bb10:                                             ; preds = %divEnd
   ret void
 }
+
+!0 = !{!"fp.convert.exception"}
+!1 = !{!"not.inf.nan"}
+!2 = !{!"lower.bound.ok"}
+!3 = !{!"upper.bound.ok"}

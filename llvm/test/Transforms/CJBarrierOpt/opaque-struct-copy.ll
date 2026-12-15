@@ -48,5 +48,5 @@ define void @unknown(ptr addrspace(1) %dst, ptr %src, ptr byval({ i64 }) %known)
   call void @llvm.cj.gcwrite.struct.p0.i64(ptr addrspace(1) %dst, ptr addrspace(1) %dst, ptr %known, i64 16)
   ret void
 }
-!0 = !{!"Payload"}
+!0 = !{%Payload undef}
 !1 = !{!"Missing"}

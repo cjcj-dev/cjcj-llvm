@@ -44,4 +44,4 @@ entry:
 declare void @llvm.cj.gcwrite.struct.p0i8(i8 addrspace(1)*,
                                           i8 addrspace(1)*, i8*, i64)
 
-!0 = !{!"payload"}
+!0 = !{%payload undef}

@@ -83,7 +83,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- ref-memmove.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -113,7 +113,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memmove.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- plain.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -143,7 +143,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- unsigned-allocation-size.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -173,7 +173,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- partial-plain.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -203,7 +203,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- partial-plain-memmove.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -233,7 +233,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memmove.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- legacy-ref-carrier.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -267,7 +267,7 @@ declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
 declare void @llvm.cj.memset(i8*, i8, i64, i1)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- before-ref.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -297,7 +297,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- after-ref.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -327,7 +327,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- half-ref.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -357,7 +357,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- nested-ref.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -387,7 +387,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- header.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -417,7 +417,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- negative.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -447,7 +447,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- out-of-bounds.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -477,7 +477,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- allocation-size.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -507,7 +507,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- multiply-overflow.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -539,7 +539,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- sum-overflow.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -571,7 +571,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- wide-index.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -601,7 +601,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- dynamic-offset.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -631,7 +631,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- dynamic-allocation.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -661,7 +661,7 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}
 
 ;--- unknown-layout.ll
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -721,4 +721,4 @@ entry:
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p0i8.p1i8.i64(i8*, i8 addrspace(1)*, i64, i1)
 declare void @use(i8*)
-!0 = !{!"Layout"}
+!0 = !{%Layout undef}

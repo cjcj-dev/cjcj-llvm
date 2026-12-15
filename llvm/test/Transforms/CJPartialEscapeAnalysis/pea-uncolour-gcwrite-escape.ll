@@ -40,4 +40,4 @@ entry:
   ret void
 }
 
-!0 = !{!"ObjLayout._ZN7default5HumanE"}
+!0 = !{%ObjLayout._ZN7default5HumanE undef}

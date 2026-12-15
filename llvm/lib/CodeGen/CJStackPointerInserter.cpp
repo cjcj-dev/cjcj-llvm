@@ -697,6 +697,7 @@ public:
         Worklist.push(MBB);
     };
     MapVector<MachineBasicBlock *, SetVector<SPType *>> Ins, Outs;
+    MapVector<MachineBasicBlock *, SetVector<SPType *>> OutArgIns, OutArgOuts;
 
     // Calculate the livein register of each BB.
     computeLiveinRegs();
@@ -704,16 +705,20 @@ public:
     // Seed the stack pointer for each individual block
     for (MachineBasicBlock &MBB : MF) {
       if (MBB.isEntryBlock()) {
-        // Initialize seeds as input parameters.
+        // Initialize seeds as input parameters (potential ancestor pointers).
         initialSPData(Ins[&MBB]);
         Outs[&MBB] = Ins[&MBB];
+        OutArgIns[&MBB] = Ins[&MBB];
+        OutArgOuts[&MBB] = OutArgIns[&MBB];
       } else {
         Ins[&MBB].clear();
         Outs[&MBB].clear();
+        OutArgIns[&MBB].clear();
+        OutArgOuts[&MBB].clear();
       }
 
-      transferSPData(MBB, Outs[&MBB]);
-      if (!Outs[&MBB].empty()) {
+      transferSPData(MBB, Outs[&MBB], OutArgOuts[&MBB]);
+      if (!Outs[&MBB].empty() || !OutArgOuts[&MBB].empty()) {
         for (auto *Succ : MBB.successors()) {
           Enqueue(Succ);
         }
@@ -727,13 +732,16 @@ public:
       // A changed output may enqueue this block again through a backedge.
       InWorklist.erase(MBB);
       SetVector<SPType *> Tmp = Ins[MBB];
+      SetVector<SPType *> OutTmp = OutArgIns[MBB];
       const auto OldSize = Tmp.size();
+      const auto OldOutSize = OutTmp.size();
       for (auto *Pred : MBB->predecessors()) {
         Tmp.set_union(Outs[Pred]);
+        OutTmp.set_union(OutArgOuts[Pred]);
       }
 
       // assert: OldLiveIn is a subset of NewLiveIn
-      if (Tmp.size() == OldSize) {
+      if (Tmp.size() == OldSize && OutTmp.size() == OldOutSize) {
         // If the sets are the same size, then we didn't actually add anything
         // when unioning our successors SPSet.  Thus, the SPSet of this block
         // hasn't changed.
@@ -743,10 +751,13 @@ public:
       // Remember the input before transfer modifies it. Duplicate worklist
       // entries need no replay until a predecessor contributes a new pointer.
       Ins[MBB] = Tmp;
-      transferSPData(*MBB, Tmp);
+      OutArgIns[MBB] = OutTmp;
+      transferSPData(*MBB, Tmp, OutTmp);
       // assert: OldLiveOut is a subset of NewLiveOut
-      if (Outs[MBB].size() != Tmp.size()) {
+      if (Outs[MBB].size() != Tmp.size() ||
+          OutArgOuts[MBB].size() != OutTmp.size()) {
         Outs[MBB] = Tmp;
+        OutArgOuts[MBB] = OutTmp;
         for (auto *Succ : MBB->successors()) {
           Enqueue(Succ);
         }
@@ -754,8 +765,15 @@ public:
     }
   }
 
-  void transferSPData(MachineBasicBlock &MBB, SetVector<SPType *> &Tmp) {
+  bool isLocalAllocaFI(int FI) const {
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    return !MFI.isFixedObjectIndex(FI) && MFI.getObjectAllocation(FI) != nullptr;
+  }
+
+  void transferSPData(MachineBasicBlock &MBB, SetVector<SPType *> &Tmp,
+                      SetVector<SPType *> &OutTmp) {
     updateLiveInRegs(MBB, Tmp);
+    updateLiveInRegs(MBB, OutTmp);
 
     for (MachineInstr &MI : MBB) {
       if (MI.isDebugOrPseudoInstr())
@@ -763,32 +781,46 @@ public:
 
       // STATEPOINT metadata (GC and deopt locations) describes the suspended
       // caller. Only the call operands and implicit uses reach the callee.
-      auto IsPointerOperand = [&](const MachineOperand &MO) {
-        return MO.isFI() || isTrackedReg(MO, Tmp);
+      // A provably local-frame alloca points into the current frame (already
+      // watermarked), never into an ancestor frame above FA, so only incoming
+      // potential-ancestor OutArgPtrs or non-local FIs drop Precise.
+      auto IsPotentialAncestorOperand = [&](const MachineOperand &MO) {
+        if (MO.isFI())
+          return !isLocalAllocaFI(MO.getIndex());
+        return isTrackedReg(MO, OutTmp);
       };
       if (Statepoints.contains(&MI)) {
         StatepointOpers SI(&MI);
         if (SI.isCJStackCheck())
           continue;
         for (unsigned I = SI.getNCallArgsPos() + 1; I < SI.getVarIdx(); ++I)
-          if (IsPointerOperand(MI.getOperand(I)))
+          if (IsPotentialAncestorOperand(MI.getOperand(I)))
             Precise = false;
-        if (any_of(MI.implicit_operands(), IsPointerOperand))
+        if (any_of(MI.implicit_operands(), IsPotentialAncestorOperand))
           Precise = false;
         updateSPDataInStatepoint(&MI, Tmp);
         removeDeadReg(MI, Tmp);
+        removeDeadReg(MI, OutTmp);
         continue;
       }
 
       const bool HasFI = any_of(
           MI.operands(), [](const MachineOperand &MO) { return MO.isFI(); });
+      const bool HasNonLocalFI = any_of(MI.operands(), [&](const MachineOperand &MO) {
+        return MO.isFI() && !isLocalAllocaFI(MO.getIndex());
+      });
       if (Tmp.empty() && !HasFI && !MI.isInlineAsm())
         continue;
       StringRef Op = TII->getName(MI.getOpcode());
       SmallSet<Register, 2> ProducedSPRegs;
+      SmallSet<Register, 2> ProducedOutRegs;
       const bool ReadsReg =
           any_of(MI.operands(), [&](const MachineOperand &MO) {
             return isTrackedReg(MO, Tmp);
+          });
+      const bool ReadsOutReg =
+          any_of(MI.operands(), [&](const MachineOperand &MO) {
+            return isTrackedReg(MO, OutTmp);
           });
       if (MI.isInlineAsm()) {
         Precise = false;
@@ -802,21 +834,29 @@ public:
                  (Op.startswith("CMP") || Op.startswith("TEST"))) {
         // Integer compares/tests only produce flags, including folded loads.
       } else if (MI.mayStore()) {
-        transferStore(MI, Op, Tmp, ReadsReg);
+        transferStore(MI, Op, Tmp, OutTmp, ReadsReg);
       } else if (MI.mayLoad()) {
-        transferLoad(MI, Op, Tmp, ReadsReg, ProducedSPRegs);
+        transferLoad(MI, Op, Tmp, OutTmp, ReadsReg, ReadsOutReg,
+                     ProducedSPRegs, ProducedOutRegs);
       } else if (isPointerArithmetic(Op)) {
         // FI operands form stack addresses even without a pointer argument.
         if ((ReadsReg || HasFI) && !MI.getOperand(0).isDead() &&
-            !TRI->isConstantPhysReg(MI.getOperand(0).getReg()))
-          ProducedSPRegs.insert(MI.getOperand(0).getReg());
+            !TRI->isConstantPhysReg(MI.getOperand(0).getReg())) {
+          Register DstReg = MI.getOperand(0).getReg();
+          ProducedSPRegs.insert(DstReg);
+          if (ReadsOutReg || HasNonLocalFI)
+            ProducedOutRegs.insert(DstReg);
+        }
       } else if (Optional<DestSourcePair> Copy = TII->isCopyInstr(MI)) {
         const MachineOperand &Dst = *Copy->Destination;
         if (isTrackedReg(*Copy->Source, Tmp) && Dst.isReg() && !Dst.isDead()) {
-          if (TRI->getPointerRegClass(MF)->contains(Dst.getReg()))
+          if (TRI->getPointerRegClass(MF)->contains(Dst.getReg())) {
             ProducedSPRegs.insert(Dst.getReg());
-          else
+            if (isTrackedReg(*Copy->Source, OutTmp))
+              ProducedOutRegs.insert(Dst.getReg());
+          } else {
             Precise = false;
+          }
         }
       } else if (Op != "RET" && Op != "RET64" && Op != "RET_ReallyLR" &&
                  (ReadsReg || HasFI || touchesTrackedFI(MI, Tmp))) {
@@ -826,7 +866,10 @@ public:
 
       for (Register Reg : ProducedSPRegs)
         Tmp.insert(getSPData(Reg));
+      for (Register Reg : ProducedOutRegs)
+        OutTmp.insert(getSPData(Reg));
       removeDeadReg(MI, Tmp, ProducedSPRegs);
+      removeDeadReg(MI, OutTmp, ProducedOutRegs);
     }
   }
 
@@ -942,8 +985,7 @@ private:
     auto *Arg = dyn_cast<Argument>(
         GetPointerBaseWithConstantOffset(Addr, Offset, DL));
     if (!Arg || Offset < 0 ||
-        !Arg->getParent()->getAttributes().hasParamAttr(Arg->getArgNo(),
-                                                        "cj-agg-type"))
+        !getCJParamLayout(Arg->getParent(), Arg->getArgNo()))
       return false;
     auto *ST = dyn_cast_or_null<StructType>(getCJPointeeType(Arg));
     if (!ST || !ST->isSized())
@@ -976,8 +1018,10 @@ private:
   }
 
   void transferLoad(const MachineInstr &MI, StringRef Op,
-                    const SetVector<SPType *> &Tmp, bool ReadsReg,
-                    SmallSet<Register, 2> &Produced) {
+                    const SetVector<SPType *> &Tmp,
+                    const SetVector<SPType *> &OutTmp, bool ReadsReg,
+                    bool ReadsOutReg, SmallSet<Register, 2> &Produced,
+                    SmallSet<Register, 2> &ProducedOut) {
     if (Tmp.empty())
       return;
     bool Folded = Op == "ADD64rm" || Op == "SUB64rm" || Op == "CMOV64rm";
@@ -1008,10 +1052,15 @@ private:
     for (int FI : UnknownLoadFIs)
       if (hasTrackedFI(FI, Tmp))
         Precise = false;
-    for (const StackSlotAccess &L : Loads)
-      if (!L.IsDead && !TRI->isConstantPhysReg(L.Reg) &&
-          Tmp.contains(SPSlotsMap.lookup({L.FI, L.ByteOffset})))
+    for (const StackSlotAccess &L : Loads) {
+      if (L.IsDead || TRI->isConstantPhysReg(L.Reg))
+        continue;
+      SPType *SlotSP = SPSlotsMap.lookup({L.FI, L.ByteOffset});
+      if (Tmp.contains(SlotSP))
         Produced.insert(L.Reg);
+      if (OutTmp.contains(SlotSP))
+        ProducedOut.insert(L.Reg);
+    }
     // A dereference through a tracked register can itself load a pointer.
     // Folded arithmetic/selects also read their register input and can define
     // flags implicitly.
@@ -1019,13 +1068,16 @@ private:
       const TargetRegisterClass *PointerRC = TRI->getPointerRegClass(MF);
       for (const MachineOperand &Def : MI.defs())
         if (!Def.isDead() && !TRI->isConstantPhysReg(Def.getReg()) &&
-            PointerRC->contains(Def.getReg()))
+            PointerRC->contains(Def.getReg())) {
           Produced.insert(Def.getReg());
+          if (ReadsOutReg)
+            ProducedOut.insert(Def.getReg());
+        }
     }
   }
 
   void transferStore(MachineInstr &MI, StringRef Op, SetVector<SPType *> &Tmp,
-                     bool ReadsReg) {
+                     SetVector<SPType *> &OutTmp, bool ReadsReg) {
     if (Tmp.empty())
       return;
     SmallVector<StackSlotAccess, 2> Stores;
@@ -1036,14 +1088,20 @@ private:
     if (!Stores.empty()) {
       for (const auto &S : Stores) {
         eraseOverlappingSlots(S.FI, S.ByteOffset, 8, Tmp);
-        if (!Tmp.contains(SPRegsMap.lookup(S.Reg)))
+        eraseOverlappingSlots(S.FI, S.ByteOffset, 8, OutTmp);
+        SPType *RegSP = SPRegsMap.lookup(S.Reg);
+        if (!Tmp.contains(RegSP))
           continue;
         // A word copied to an unencodable offset (e.g. a vectorized copy of a
         // pointer-free field at byte 20) cannot be recorded in the stack map.
-        if (canAlignStackPtrSlot(MF.getFrameInfo(), S.FI, S.ByteOffset))
-          Tmp.insert(getSPData(S.FI, S.ByteOffset, false));
-        else
+        if (canAlignStackPtrSlot(MF.getFrameInfo(), S.FI, S.ByteOffset)) {
+          SPType *SlotSP = getSPData(S.FI, S.ByteOffset, false);
+          Tmp.insert(SlotSP);
+          if (OutTmp.contains(RegSP))
+            OutTmp.insert(SlotSP);
+        } else {
           Precise = false;
+        }
       }
       return;
     }
@@ -1069,8 +1127,10 @@ private:
     unsigned MemBytes = 0;
     if (extractConstantFIStackAccess(MF, TII, TRI, MI, FI, Offset, MemBytes)) {
       eraseOverlappingSlots(FI, Offset, MemBytes, Tmp);
+      eraseOverlappingSlots(FI, Offset, MemBytes, OutTmp);
     } else {
       invalidateStoredSlots(MI, Tmp);
+      invalidateStoredSlots(MI, OutTmp);
     }
   }
 

@@ -18,7 +18,7 @@ define void @publish() gc "cangjie" {
   ret void
 }
 attributes #0 = { "CFileKlass" }
-!0 = !{!"ArrayLayout.refArray"}
-!1 = !{!"ArrayLayout.native"}
+!0 = !{%ArrayLayout.refArray undef}
+!1 = !{%ArrayLayout.native undef}
 !2 = !{}
 ; CHECK: [[TI]] = !{!"refs"}

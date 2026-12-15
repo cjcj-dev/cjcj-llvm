@@ -235,4 +235,4 @@ declare ptr addrspace(1) @llvm.cj.gcread.ref(ptr addrspace(1), ptr addrspace(1))
 declare void @llvm.cj.gcwrite.ref(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ...)
 
 !0 = !{}
-!1 = !{!"ObjLayout.TestClass"}
+!1 = !{%ObjLayout.TestClass undef}

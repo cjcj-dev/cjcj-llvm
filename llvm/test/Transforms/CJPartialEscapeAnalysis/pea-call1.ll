@@ -90,8 +90,8 @@ bb0:
   ret i64 %24
 }
 
-!0 = !{!"ArrayLayout.Int64"}
-!1 = !{!"ObjLayout._ZN7default8CrcCheck"}
+!0 = !{%ArrayLayout.Int64 undef}
+!1 = !{%ObjLayout._ZN7default8CrcCheck undef}
 
 attributes #0 = { argmemonly nounwind }
 attributes #1 = { argmemonly nocallback nofree nounwind willreturn writeonly }

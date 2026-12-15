@@ -20,6 +20,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJIntrinsics.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -355,7 +356,6 @@ static bool markInObjectBarrierGEPs(Function &F) {
   constexpr uint64_t MaxZeroPageSafeOffset = 4096;
   if (DL.getPointerSize(1) != ObjectHeadSize)
     return false;
-  LLVMContext &Ctx = F.getContext();
 
   SmallVector<CallInst *, 16> Barriers;
   for (Instruction &I : instructions(F)) {
@@ -415,7 +415,10 @@ static bool markInObjectBarrierGEPs(Function &F) {
     if (TypeName.startswith("ObjLayout.")) {
       if (GEP->isInBounds())
         continue;
-      StructType *ST = StructType::getTypeByName(Ctx, TypeName);
+      auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
+      if (!ST)
+        ST = dyn_cast_or_null<StructType>(
+            getCJPointeeType(GEP->getPointerOperand(), CI));
       if (!ST || !ST->isSized())
         continue;
       uint64_t PayloadBytes = DL.getTypeAllocSize(ST).getFixedSize();
@@ -472,7 +475,10 @@ static bool markInObjectBarrierGEPs(Function &F) {
     } else if (TypeName.startswith("record.")) {
       if (GEP->isInBounds())
         continue;
-      StructType *ST = StructType::getTypeByName(Ctx, TypeName);
+      auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
+      if (!ST)
+        ST = dyn_cast_or_null<StructType>(
+            getCJPointeeType(GEP->getPointerOperand(), CI));
       if (!ST || !ST->isSized())
         continue;
       uint64_t RecordBytes = DL.getTypeAllocSize(ST).getFixedSize();
@@ -619,23 +625,51 @@ static bool insertStackCheck(Function &F) {
   return true;
 }
 
+static bool hasFPConvertCheckTag(const BranchInst *BR, StringRef Tag) {
+  if (!BR || !BR->isConditional())
+    return false;
+  const MDNode *MD = BR->getMetadata("cj.fp.convert.check");
+  if (!MD || MD->getNumOperands() != 1)
+    return false;
+  auto *S = dyn_cast_or_null<MDString>(MD->getOperand(0).get());
+  return S && S->getString() == Tag;
+}
+
+static BasicBlock *getFPConvertExceptionSucc(const BranchInst *BR) {
+  if (!hasFPConvertCheckTag(BR, "fp.convert.exception"))
+    return nullptr;
+  auto *Cmp = dyn_cast<ICmpInst>(BR->getCondition());
+  if (!Cmp)
+    return nullptr;
+  auto *Zero = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+  if (!Zero || !Zero->isZero())
+    return nullptr;
+  if (Cmp->getPredicate() == ICmpInst::ICMP_EQ)
+    return BR->getSuccessor(1);
+  if (Cmp->getPredicate() == ICmpInst::ICMP_NE)
+    return BR->getSuccessor(0);
+  return nullptr;
+}
+
 static bool insertResetFPState(Function &F, unsigned OptLevel) {
   if (!Triple(F.getParent()->getTargetTriple()).isAArch64() ||
       OptLevel < 2) { // 2: O2
     return false;
   }
   bool Changed = false;
+  SmallPtrSet<BasicBlock *, 4> Seen;
 
   for (BasicBlock &BB : F) {
-    if (BB.getName().startswith("fp.convert.exception")) {
-      IRBuilder<> Builder(BB.getFirstNonPHI());
-      // insert call void @llvm.cj.reset.fp.state()
-      Function *ResetFpStateFunc = Intrinsic::getDeclaration(
-          F.getParent(), Intrinsic::cj_reset_fp_state);
-      Builder.CreateCall(ResetFpStateFunc, {});
-
-      Changed = true;
-    }
+    auto *BR = dyn_cast<BranchInst>(BB.getTerminator());
+    BasicBlock *ExcepBB = getFPConvertExceptionSucc(BR);
+    if (!ExcepBB || !Seen.insert(ExcepBB).second)
+      continue;
+    IRBuilder<> Builder(ExcepBB->getFirstNonPHI());
+    // insert call void @llvm.cj.reset.fp.state()
+    Function *ResetFpStateFunc = Intrinsic::getDeclaration(
+        F.getParent(), Intrinsic::cj_reset_fp_state);
+    Builder.CreateCall(ResetFpStateFunc, {});
+    Changed = true;
   }
   return Changed;
 }
@@ -906,15 +940,7 @@ static uint64_t getExtensionDefFlagOffset(Module &M, bool &Valid) {
   Valid = false;
   LLVMContext &C = M.getContext();
   const DataLayout &DL = M.getDataLayout();
-  Type *Int8PtrTy = Type::getInt8PtrTy(C);
-  StructType *ExtTy = StructType::getTypeByName(C, "ExtensionDef");
-  if (!ExtTy || ExtTy->isOpaque()) {
-    // Matches runtime ExtensionData (ExtensionData.h, ATTR_PACKED(4)) and
-    // CJRuntimeLowering::replaceGetVTableFunc.
-    ExtTy = StructType::get(C, {Type::getInt32Ty(C), Type::getInt8Ty(C),
-                                Type::getInt8Ty(C), Type::getInt16Ty(C),
-                                Int8PtrTy, Int8PtrTy, Int8PtrTy, Int8PtrTy});
-  }
+  StructType *ExtTy = getCJExtensionDefLayout(C);
   if (!ExtTy->isSized() || ExtTy->getNumElements() <= ET_FLAG ||
       !ExtTy->getElementType(ET_FLAG)->isIntegerTy(8))
     return 0;
@@ -1433,15 +1459,6 @@ static bool processCangjieIR(Module &M, unsigned OptLevel, bool OptForSize) {
     Changed |= promoteLoopGetters(M);
   for (Function &F : M) {
     Changed |= runOnFunction(F, OptLevel, OptForSize);
-  }
-
-  // llvm.used is not needed after opt, clear it. Otherwise it would cause
-  // an error when the linker tried to preserve the symbol due to
-  // the `/include:` directive.
-  GlobalVariable *UsedGV = M.getNamedGlobal("llvm.used");
-  if (UsedGV) {
-    UsedGV->eraseFromParent();
-    Changed = true;
   }
   return Changed;
 }

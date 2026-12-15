@@ -286,8 +286,6 @@ namespace llvm {
   /// default lowering operations.
   extern char &CJBarrierLoweringID;
 
-  ModulePass *createCJRemoveTypeKeepersPass();
-
   /// GCLowering Pass - Used by gc.root to perform its default lowering
   /// operations.
   FunctionPass *createGCLoweringPass();

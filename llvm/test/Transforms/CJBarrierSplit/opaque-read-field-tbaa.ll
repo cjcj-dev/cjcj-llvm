@@ -43,4 +43,4 @@ define void @partial_tag(ptr addrspace(1) %owner, ptr addrspace(1) %src) gc "can
 !2 = !{!"ref", !3}
 !3 = !{!"root"}
 !4 = !{i64 0, i64 4, !1}
-!5 = !{!"Pair"}
+!5 = !{%Pair undef}

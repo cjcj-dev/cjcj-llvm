@@ -14,7 +14,7 @@ declare void @"_ZN8std$core7printlnEd"(double) gc "cangjie"
 define void @"eq_full_range_no_wrap"(i64 %limit) gc "cangjie" {
 ; CHECK-LABEL: define void @eq_full_range_no_wrap(
 ; CHECK:       %fptosi1 = fptosi double %f3.013 to i64
-; CHECK:       br i1 %cmp1, label %normal1, label %fp.convert.exception
+; CHECK:       br i1 %cmp1, label %normal1, label %fp.convert.exception, !cj.fp.convert.check !0
 bb6:
   br label %bb11
 
@@ -26,7 +26,7 @@ bb11:                                             ; preds = %bb6, %divEnd
   %fpstate1 = tail call i64 @llvm.cj.get.fp.state.i64(i64 %fptosi1)
   %and2 = and i64 %fpstate1, 1
   %cmp1 = icmp eq i64 %and2, 0
-  br i1 %cmp1, label %normal1, label %fp.convert.exception
+  br i1 %cmp1, label %normal1, label %fp.convert.exception, !cj.fp.convert.check !0
 
 fp.convert.exception:                             ; preds = %bb11
   tail call void @CJ_MCC_ThrowException()
@@ -74,3 +74,5 @@ bb63:                                             ; preds = %bb64
   call void @"_ZN8std$core7printlnEd"(double %f3.1)
   ret void
 }
+
+!0 = !{!"fp.convert.exception"}

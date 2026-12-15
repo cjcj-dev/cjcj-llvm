@@ -890,7 +890,7 @@ static bool isRegisteredGCSRetSlot(Value *Ptr, Type *SRetTy,
       ArgF->hasFnAttribute("c2cj") || ArgF->hasFnAttribute("cj2c") ||
       ArgF->hasFnAttribute("pkg_c_wrapper") ||
       ArgF->hasFnAttribute("cjstub") ||
-      ArgF->getAttributes().hasParamAttr(Arg->getArgNo(), "cj-agg-type"))
+      getCJParamLayout(ArgF, Arg->getArgNo()) != nullptr)
     return false;
   return Arg->getType()->getPointerAddressSpace() == 0 &&
          getCJPointeeType(Arg) == SRetTy;

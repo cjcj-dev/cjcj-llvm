@@ -90,7 +90,7 @@ define void @wrong_gc_slot() gc "cangjie" {
   ret void
 }
 declare void @llvm.cj.gcwrite.static.struct(ptr, ptr, i64)
-!0 = !{!"A"}
+!0 = !{%A undef}
 
 ;--- root.ll
 %R = type { ptr addrspace(1) }
@@ -149,7 +149,7 @@ define void @array_layout(i64 %n) gc "cangjie" {
 }
 declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"ArrayLayout.Refs"}
+!0 = !{%ArrayLayout.Refs undef}
 
 ;--- heap-range.ll
 %R = type { ptr addrspace(1) }
@@ -164,7 +164,7 @@ define void @heap_range() gc "cangjie" {
 }
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"R"}
+!0 = !{%R undef}
 
 ;--- byval-root.ll
 %R = type { ptr addrspace(1) }
@@ -188,7 +188,7 @@ define void @no_ref_layout() gc "cangjie" {
   ret void
 }
 declare void @llvm.cj.copy.no.ref.struct(ptr, ptr, i64)
-!0 = !{!"Plain"}
+!0 = !{%Plain undef}
 
 ;--- scalar-cast.ll
 define void @scalar_cast() gc "cangjie" {
@@ -222,7 +222,7 @@ define void @malloc_array_memcpy(i64 %count, ptr %dst) gc "cangjie" {
 }
 declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"ArrayLayout.Refs"}
+!0 = !{%ArrayLayout.Refs undef}
 
 ;--- dynamic_array_memcpy.ll
 %Record = type { i64, ptr addrspace(1) }
@@ -238,7 +238,7 @@ define void @dynamic_array_memcpy(i64 %count, i64 %offset, i64 %size, ptr %src) 
 }
 declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
 declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1)
-!0 = !{!"ArrayLayout.Records"}
+!0 = !{%ArrayLayout.Records undef}
 
 ;--- plain_array_dst.ll
 %ArrayBase = type { ptr, i64 }
@@ -253,7 +253,7 @@ define void @plain_array_dst(ptr addrspace(1) %other, ptr addrspace(1) %data) gc
 }
 declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
 declare void @llvm.cj.array.copy.ref.i64(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"ArrayLayout.Plain"}
+!0 = !{%ArrayLayout.Plain undef}
 
 ;--- plain_array_src.ll
 %ArrayBase = type { ptr, i64 }
@@ -268,7 +268,7 @@ define void @plain_array_src(ptr addrspace(1) %other, ptr addrspace(1) %data) gc
 }
 declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
 declare void @llvm.cj.array.copy.ref.i64(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"ArrayLayout.Plain"}
+!0 = !{%ArrayLayout.Plain undef}
 
 ;--- bitcast_barrier.ll
 %Record = type { ptr addrspace(1) }
@@ -281,4 +281,4 @@ define void @bitcast_barrier(ptr %base) gc "cangjie" {
   ret void
 }
 declare void @llvm.cj.gcwrite.static.struct(ptr, ptr, i64)
-!0 = !{!"Record"}
+!0 = !{%Record undef}

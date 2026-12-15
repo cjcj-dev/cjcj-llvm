@@ -11,7 +11,7 @@ declare token @llvm.cj.gc.statepoint(...)
 ; CHECK: MOV64mr %stack.0.dst, 1, $noreg, 4,
 ; CHECK: MOV64mr %stack.0.dst, 1, $noreg, 16,
 ; CHECK: STATEPOINT 0,{{.*}} 2, 1, 1, 24, %stack.0.dst, 16, csr
-define void @copy_fields(ptr "cj-agg-type"="Record" %src) gc "cangjie" {
+define void @copy_fields(ptr %src) gc "cangjie" !cj.param.layouts !0 {
   %dst = alloca %Record, align 8
   %src.ints = getelementptr inbounds %Record, ptr %src, i64 0, i32 1
   %dst.ints = getelementptr inbounds %Record, ptr %dst, i64 0, i32 1
@@ -29,7 +29,7 @@ define void @copy_fields(ptr "cj-agg-type"="Record" %src) gc "cangjie" {
 ; destination in this frame is a naturally aligned pointer slot.
 ; CHECK-LABEL: name: punned_pointer
 ; CHECK: STATEPOINT 0,{{.*}} 2, 1, 1, 8, %stack.0.dst, 0, csr
-define void @punned_pointer(ptr "cj-agg-type"="Record" %src) gc "cangjie" {
+define void @punned_pointer(ptr %src) gc "cangjie" !cj.param.layouts !0 {
   %dst = alloca ptr, align 8
   %src.field = getelementptr inbounds %Record, ptr %src, i64 0, i32 1
   %p = load ptr, ptr %src.field, align 4
@@ -37,3 +37,5 @@ define void @punned_pointer(ptr "cj-agg-type"="Record" %src) gc "cangjie" {
   %s = call token (...) @llvm.cj.gc.statepoint(i64 0, i32 0, ptr @consume, i32 1, i32 0, ptr %dst)
   ret void
 }
+
+!0 = !{i32 0, %Record undef}

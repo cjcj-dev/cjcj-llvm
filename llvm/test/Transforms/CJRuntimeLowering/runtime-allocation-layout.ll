@@ -43,5 +43,5 @@ declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare i8 addrspace(1)* @llvm.cj.malloc.array(i8*, i64, i64)
 !0 = !{}
 
-!1 = !{!"ArrayLayout.full"}
-!2 = !{!"ArrayLayout.empty"}
+!1 = !{%ArrayLayout.full undef}
+!2 = !{%ArrayLayout.empty undef}

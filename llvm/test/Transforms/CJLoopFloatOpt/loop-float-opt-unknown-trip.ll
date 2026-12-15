@@ -35,21 +35,21 @@ bb11:                                             ; preds = %bb6, %divEnd
   %fpstate1 = tail call i64 @llvm.cj.get.fp.state.i64(i64 %fptosi1)
   %and2 = and i64 %fpstate1, 1
   %cmp1 = icmp eq i64 %and2, 0
-  br i1 %cmp1, label %normal1, label %fp.convert.exception
+  br i1 %cmp1, label %normal1, label %fp.convert.exception, !cj.fp.convert.check !0
 
 fp.convert.exception:                             ; preds = %bb11
   %bc1 = bitcast double %f3.013 to i64
   %and3 = and i64 %bc1, 9218868437227405312
   %notInfOrNan.not = icmp eq i64 %and3, 9218868437227405312
-  br i1 %notInfOrNan.not, label %inf.or.nan, label %not.inf.nan
+  br i1 %notInfOrNan.not, label %inf.or.nan, label %not.inf.nan, !cj.fp.convert.check !1
 
 not.inf.nan:                                      ; preds = %fp.convert.exception
   %f2i.lt.min = fcmp ogt double %f3.013, 0xC3E0000000000001
-  br i1 %f2i.lt.min, label %lower.bound.ok, label %lower.bound.overflow
+  br i1 %f2i.lt.min, label %lower.bound.ok, label %lower.bound.overflow, !cj.fp.convert.check !2
 
 lower.bound.ok:                                   ; preds = %not.inf.nan
   %f2i.gt.max = fcmp olt double %f3.013, 0x43E0000000000000
-  br i1 %f2i.gt.max, label %normal1, label %upper.bound.overflow
+  br i1 %f2i.gt.max, label %normal1, label %upper.bound.overflow, !cj.fp.convert.check !3
 
 upper.bound.overflow:                             ; preds = %lower.bound.ok
   tail call void @CJ_MCC_ThrowException()
@@ -81,3 +81,8 @@ divEnd:                                           ; preds = %normal1
 exit:                                             ; preds = %divEnd
   ret void
 }
+
+!0 = !{!"fp.convert.exception"}
+!1 = !{!"not.inf.nan"}
+!2 = !{!"lower.bound.ok"}
+!3 = !{!"upper.bound.ok"}

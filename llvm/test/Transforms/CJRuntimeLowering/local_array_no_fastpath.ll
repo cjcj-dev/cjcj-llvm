@@ -32,4 +32,4 @@ entry:
   ret i8 addrspace(1)* %r
 }
 
-!0 = !{!"ArrayLayout.refArray"}
+!0 = !{%ArrayLayout.refArray undef}

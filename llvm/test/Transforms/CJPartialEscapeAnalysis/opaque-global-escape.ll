@@ -92,4 +92,4 @@ define void @scan_global_sources() gc "cangjie" {
   ret void
 }
 
-!0 = !{!"ObjectLayout"}
+!0 = !{%ObjectLayout undef}

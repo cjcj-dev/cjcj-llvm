@@ -14,7 +14,7 @@ declare i8 addrspace(1)* @unknown()
 declare void @consume(i64)
 declare void @escape(i8 addrspace(1)*)
 declare i32 @__cj_personality_v0(...)
-!0 = !{!"Payload"}
+!0 = !{%Payload undef}
 
 ; CHECK-LABEL: define i8 addrspace(1)* @zero_arg_call(
 ; CHECK: alloca { %TypeInfo*, %Payload }

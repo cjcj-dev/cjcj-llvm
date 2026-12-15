@@ -25,4 +25,4 @@ define void @read_element(i64 %n) gc "cangjie" {
 
 declare ptr addrspace(1) @llvm.cj.malloc.array(ptr, i64, i64)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
-!0 = !{!"ArrayLayout.Generic"}
+!0 = !{%ArrayLayout.Generic undef}

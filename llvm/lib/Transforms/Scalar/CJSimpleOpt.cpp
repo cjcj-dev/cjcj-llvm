@@ -127,7 +127,7 @@ struct CallRetState {
   // CJRewriteStatepoint.cpp: offset 0 of either an entry-block static,
   // non-array alloca of SRetTy, or a noalias non-byval sret argument of SRetTy
   // in a non-wrapper Cangjie GC function. Value parameters that carry a
-  // "cj-agg-type" layout are never treated as result slots.
+  // !cj.param.layouts metadata are never treated as result slots.
   static bool isRegisteredGCSRetSlot(Value *Ptr, Type *SRetTy,
                                      const DataLayout &DL) {
     auto *PtrTy = dyn_cast<PointerType>(Ptr->getType());
@@ -151,7 +151,7 @@ struct CallRetState {
         ArgF->hasFnAttribute("c2cj") || ArgF->hasFnAttribute("cj2c") ||
         ArgF->hasFnAttribute("pkg_c_wrapper") ||
         ArgF->hasFnAttribute("cjstub") ||
-        ArgF->getAttributes().hasParamAttr(Arg->getArgNo(), "cj-agg-type"))
+        getCJParamLayout(ArgF, Arg->getArgNo()) != nullptr)
       return false;
     return getCJPointeeType(Arg) == SRetTy;
   }
@@ -310,41 +310,124 @@ struct CallRetState {
 //                                    /          \
 //                                overflow  upper.bound.ok
 struct FPToSIState {
-  static constexpr char FPExceptionBBName[] = "fp.convert.exception";
   // Float value is Inf or Nan in IEEE754.
   static constexpr uint64_t DOUBLE_INF_OR_NAN = 0x7FF0000000000000;
   static constexpr uint64_t FLOAT_INF_OR_NAN = 0x7F800000;
   Function &F;
   explicit FPToSIState(Function &F) : F(F) {}
 
-  BasicBlock *getSuccBBByName(BranchInst *BR, StringRef Name) {
-    for (unsigned i = 0; i < BR->getNumSuccessors(); i++) {
-      if (BR->getSuccessor(i)->getName().startswith(Name)) {
-        return BR->getSuccessor(i);
+  static bool hasCheckTag(const BranchInst *BR, StringRef Tag) {
+    if (!BR || !BR->isConditional())
+      return false;
+    const MDNode *MD = BR->getMetadata("cj.fp.convert.check");
+    if (!MD || MD->getNumOperands() != 1)
+      return false;
+    auto *S = dyn_cast_or_null<MDString>(MD->getOperand(0).get());
+    return S && S->getString() == Tag;
+  }
+
+  static void setCheckTag(BranchInst *BR, StringRef Tag) {
+    LLVMContext &C = BR->getContext();
+    BR->setMetadata("cj.fp.convert.check",
+                    MDNode::get(C, {MDString::get(C, Tag)}));
+  }
+
+  static bool isFPConvertExceptionBlock(const BasicBlock *BB) {
+    for (const BasicBlock *Pred : predecessors(BB)) {
+      auto *BR = dyn_cast<BranchInst>(Pred->getTerminator());
+      if (!hasCheckTag(BR, "fp.convert.exception"))
+        continue;
+      auto *Cmp = dyn_cast<ICmpInst>(BR->getCondition());
+      if (!Cmp)
+        continue;
+      auto *Zero = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+      if (!Zero || !Zero->isZero())
+        continue;
+      if ((Cmp->getPredicate() == ICmpInst::ICMP_EQ &&
+           BR->getSuccessor(1) == BB) ||
+          (Cmp->getPredicate() == ICmpInst::ICMP_NE &&
+           BR->getSuccessor(0) == BB))
+        return true;
+    }
+    return false;
+  }
+
+  // Match:
+  //   %bc = bitcast double/float %x to i64/i32
+  //   %and = and %bc, DOUBLE_INF_OR_NAN | FLOAT_INF_OR_NAN
+  //   %cmp = icmp ne/eq %and, MASK
+  //   br i1 %cmp, label %s0, label %s1, !cj.fp.convert.check !{!"not.inf.nan"}
+  // Returns the "not.inf.nan" successor independent of block names or branch
+  // inversion.
+  static BasicBlock *matchNotInfNanSucc(BitCastInst *BCI) {
+    BasicBlock *BB = BCI->getParent();
+    auto *BR = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!hasCheckTag(BR, "not.inf.nan"))
+      return nullptr;
+    auto *Cmp = dyn_cast<ICmpInst>(BR->getCondition());
+    if (!Cmp || Cmp->getParent() != BB)
+      return nullptr;
+    auto *AndInst = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+    auto *CmpMask = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+    if (!AndInst || AndInst->getOpcode() != Instruction::And ||
+        AndInst->getParent() != BB || !CmpMask)
+      return nullptr;
+    if (AndInst->getOperand(0) != BCI && AndInst->getOperand(1) != BCI)
+      return nullptr;
+    Value *OtherOp = (AndInst->getOperand(0) == BCI) ? AndInst->getOperand(1)
+                                                     : AndInst->getOperand(0);
+    auto *AndMask = dyn_cast<ConstantInt>(OtherOp);
+    if (!AndMask || AndMask->getValue() != CmpMask->getValue())
+      return nullptr;
+    if (!(AndMask->equalsInt(DOUBLE_INF_OR_NAN) ||
+          AndMask->equalsInt(FLOAT_INF_OR_NAN)))
+      return nullptr;
+    if (Cmp->getPredicate() == ICmpInst::ICMP_NE)
+      return BR->getSuccessor(0);
+    if (Cmp->getPredicate() == ICmpInst::ICMP_EQ)
+      return BR->getSuccessor(1);
+    return nullptr;
+  }
+
+  static BasicBlock *matchNextTaggedSucc(BasicBlock *BB, StringRef CurTag,
+                                         StringRef NextTag) {
+    auto *BR = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!hasCheckTag(BR, CurTag))
+      return nullptr;
+    for (unsigned I = 0; I < 2; ++I) {
+      BasicBlock *Succ = BR->getSuccessor(I);
+      if (hasCheckTag(dyn_cast<BranchInst>(Succ->getTerminator()), NextTag))
+        return Succ;
+    }
+    return nullptr;
+  }
+
+  static BasicBlock *matchUpperBoundOkSucc(BasicBlock *BB, Value *FPVal,
+                                           Instruction *&FoundFPToInt) {
+    auto *BR = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!hasCheckTag(BR, "upper.bound.ok"))
+      return nullptr;
+    for (unsigned I = 0; I < 2; ++I) {
+      BasicBlock *Succ = BR->getSuccessor(I);
+      if (isa<UnreachableInst>(Succ->getTerminator()))
+        continue;
+      for (Instruction &Inst : *Succ) {
+        Instruction *FI = dyn_cast<FPToSIInst>(&Inst);
+        if (!FI)
+          FI = dyn_cast<FPToUIInst>(&Inst);
+        if (FI && FI->getOperand(0) == FPVal &&
+            (FI->getType()->isIntegerTy(32) ||
+             FI->getType()->isIntegerTy(64))) {
+          FoundFPToInt = FI;
+          return Succ;
+        }
       }
     }
     return nullptr;
   }
 
-  BasicBlock *getNotInfNanBB(BranchInst *BR) {
-    return getSuccBBByName(BR, "not.inf.nan");
-  }
-
-  BasicBlock *getLowerBoundOkBB(BranchInst *BR) {
-    return getSuccBBByName(BR, "lower.bound.ok");
-  }
-
-  BasicBlock *getUpperBoundOkBB(BranchInst *BR) {
-    return getSuccBBByName(BR, "upper.bound.ok");
-  }
-
   void getFloatBitcastInsts(SmallVectorImpl<BitCastInst *> &InstList) {
     for (auto I = inst_begin(F); I != inst_end(F);) {
-      // check float inf or nan:
-      //   %1 = bitcast double %0 to i64
-      //   %2 = and i64 %1, 9218868437227405312
-      //   %notInfOrNan = icmp ne i64 %2, 9218868437227405312
-      //   br i1 %notInfOrNan, label %not.inf.nan, label %inf.or.nan
       auto *BCI = dyn_cast<BitCastInst>(&*I++);
       if (!BCI ||
           // 32: int32 bitSize, 64: int64 bitSize
@@ -352,21 +435,11 @@ struct FPToSIState {
             BCI->getType()->isIntegerTy(64)) ||
           !(BCI->getOperand(0)->getType()->isDoubleTy() ||
             BCI->getOperand(0)->getType()->isFloatTy()) ||
-          BCI->getParent()->getName().startswith(FPExceptionBBName)) {
+          isFPConvertExceptionBlock(BCI->getParent())) {
         continue;
       }
-
-      auto *AndInst = cast<Instruction>(BCI->getNextNode());
-      if (AndInst->getOpcode() != Instruction::And)
-        continue;
-      auto *AndOp1 = dyn_cast<ConstantInt>(AndInst->getOperand(1));
-      if (!AndOp1)
-        continue;
-      if (!(AndOp1->equalsInt(DOUBLE_INF_OR_NAN) ||
-            AndOp1->equalsInt(FLOAT_INF_OR_NAN)))
-        continue;
-
-      InstList.push_back(BCI);
+      if (matchNotInfNanSucc(BCI))
+        InstList.push_back(BCI);
     }
   }
 
@@ -380,74 +453,32 @@ struct FPToSIState {
     bool Changed = false;
     SmallVector<BitCastInst *, 16> BitCastInstList;
     getFloatBitcastInsts(BitCastInstList);
-    // check successor BB
     for (auto *BCI : BitCastInstList) {
-      // not.inf.nan:   // check integer lower bound
-      //   %f2i.lt.min = fcmp olt double 0xC3E0000000000001, %0
-      //   br i1 %f2i.lt.min, label %lower.bound.ok, label %lower.bound.overflow
-      BasicBlock *NotInfNanBB = nullptr;
-      if (auto *BR = dyn_cast<BranchInst>(BCI->getParent()->getTerminator())) {
-        NotInfNanBB = getNotInfNanBB(BR);
-        if (!NotInfNanBB) {
-          continue;
-        }
-      } else {
+      BasicBlock *NotInfNanBB = matchNotInfNanSucc(BCI);
+      if (!NotInfNanBB)
         continue;
-      }
 
-      // lower.bound.ok:   // check integer upper bound
-      //   %f2i.gt.max = fcmp olt double %0, 0x43E0000000000000
-      //   br i1 %f2i.gt.max, label %upper.bound.ok, label %upper.bound.overflow
-      BasicBlock *LowerBoundOkBB = nullptr;
-      if (auto *BR = dyn_cast<BranchInst>(NotInfNanBB->getTerminator())) {
-        LowerBoundOkBB = getLowerBoundOkBB(BR);
-        if (!LowerBoundOkBB) {
-          continue;
-        }
-      } else {
+      BasicBlock *LowerBoundOkBB =
+          matchNextTaggedSucc(NotInfNanBB, "lower.bound.ok", "upper.bound.ok");
+      if (!LowerBoundOkBB)
         continue;
-      }
 
-      BasicBlock *UpperBoundOkBB = nullptr;
-      if (auto *BR = dyn_cast<BranchInst>(LowerBoundOkBB->getTerminator())) {
-        UpperBoundOkBB = getUpperBoundOkBB(BR);
-        if (!UpperBoundOkBB) {
-          continue;
-        }
-      } else {
+      Instruction *FI = nullptr;
+      BasicBlock *UpperBoundOkBB =
+          matchUpperBoundOkSucc(LowerBoundOkBB, BCI->getOperand(0), FI);
+      if (!UpperBoundOkBB || !FI)
         continue;
-      }
 
-      bool HasFPToInt = false;
-      for (auto &I : *UpperBoundOkBB) {
-        Instruction *FI = dyn_cast<FPToSIInst>(&I);
-        if (!FI) {
-          FI = dyn_cast<FPToUIInst>(&I);
-        }
-        if (FI && FI->getOperand(0) == BCI->getOperand(0) &&
-            // 32: int32 bitSize, 64: int64 bitSize
-            (FI->getType()->isIntegerTy(32) ||
-             FI->getType()->isIntegerTy(64))) {
-          FI->moveBefore(BCI);
-          HasFPToInt = true;
-          break;
-        }
-      }
-
-      if (!HasFPToInt) {
-        continue;
-      }
-
-      repalceThreeOverflowCmp(BCI, UpperBoundOkBB, F);
+      FI->moveBefore(BCI);
+      replaceThreeOverflowCmp(BCI, FI, UpperBoundOkBB, F);
       Changed = true;
     }
     return Changed;
   }
 
-  void repalceThreeOverflowCmp(BitCastInst *BCI, BasicBlock *UpperBoundOkBB,
-                               Function &F) {
+  void replaceThreeOverflowCmp(BitCastInst *BCI, Instruction *FI,
+                               BasicBlock *UpperBoundOkBB, Function &F) {
     IRBuilder<> Builder(BCI);
-    auto *FI = BCI->getPrevNode();
 
     // insert call i64 @llvm.cj.get.fp.state
     Function *GetFpStateFunc = Intrinsic::getDeclaration(
@@ -463,20 +494,18 @@ struct FPToSIState {
         LastBit,
         ConstantInt::get(Type::getInt64Ty(F.getContext()), (uint64_t)0)));
 
-    // add reset fpstate instr after CJSpecificOpt
-    // split new BB
+    // Split new exception BB; CJSpecificOpt inserts reset.fp.state using the
+    // structured !cj.fp.convert.check metadata rather than the BB name.
     BasicBlock *ConvertExcepBB = BCI->getParent()->splitBasicBlock(
-        CmpEQ->getNextNode(), FPExceptionBBName);
-    Instruction *NewBr = CmpEQ->getParent()->getTerminator();
-    IRBuilder<> BuilderBr(NewBr);
-    BuilderBr.CreateCondBr(CmpEQ, UpperBoundOkBB, ConvertExcepBB);
-    NewBr->eraseFromParent();
+        CmpEQ->getNextNode(), "fp.convert.exception");
+    Instruction *OldBr = CmpEQ->getParent()->getTerminator();
+    IRBuilder<> BuilderBr(OldBr);
+    BranchInst *FastBr =
+        BuilderBr.CreateCondBr(CmpEQ, UpperBoundOkBB, ConvertExcepBB);
+    setCheckTag(FastBr, "fp.convert.exception");
+    OldBr->eraseFromParent();
   }
 };
-
-// Out-of-class definitions: C++14 requires them once these members are
-// ODR-used (COFF links otherwise fail with undefined symbols).
-constexpr char FPToSIState::FPExceptionBBName[];
 
 // Create CJ_MCC_MutexLock fastpath.
 struct MutexLockLower {

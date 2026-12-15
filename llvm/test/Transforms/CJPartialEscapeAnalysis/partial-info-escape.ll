@@ -105,8 +105,8 @@ declare i8* @CJ_MCC_GetObjClass(i8 addrspace(1)* %0) local_unnamed_addr
 
 declare i8* @CJ_MCC_GetFuncPtrFromItab(i64* %0, i32 %1, i32 %2, i8* %3) local_unnamed_addr
 
-!0 = !{!"ArrayLayout.refArray"}
-!1 = !{!"ObjLayout._ZN7default3ObjE"}
+!0 = !{%ArrayLayout.refArray undef}
+!1 = !{%ObjLayout._ZN7default3ObjE undef}
 
 attributes #0 = { "CFileKlass" }
 attributes #1 = { "CFileVTable" }

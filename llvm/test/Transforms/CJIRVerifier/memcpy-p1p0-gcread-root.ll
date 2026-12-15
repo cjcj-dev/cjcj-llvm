@@ -80,7 +80,7 @@ entry:
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
 declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64)
-!0 = !{!"ObjLayout.std.random:Random"}
+!0 = !{%"ObjLayout.std.random:Random" undef}
 
 ;--- reject-src-has-ref.ll
 %OptionRef = type { i1, i8 addrspace(1)* }

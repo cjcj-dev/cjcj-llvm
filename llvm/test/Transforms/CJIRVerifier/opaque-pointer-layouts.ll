@@ -146,7 +146,7 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
 declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1)
 
-!0 = !{!"Record"}
+!0 = !{%Record undef}
 
 !llvm.dbg.cu = !{!1}
 !llvm.module.flags = !{!4}

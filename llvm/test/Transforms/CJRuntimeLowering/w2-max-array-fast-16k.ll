@@ -86,5 +86,5 @@ define i8 addrspace(1)* @bytes_dynamic(i64 %n) gc "cangjie" {
 }
 
 declare i8 addrspace(1)* @llvm.cj.malloc.array(i8*, i64, i64)
-!0 = !{!"layout.refs"}
-!1 = !{!"layout.bytes"}
+!0 = !{%layout.refs undef}
+!1 = !{%layout.bytes undef}

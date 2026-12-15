@@ -51,7 +51,7 @@ declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64)
 declare i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ;--- reject-cj-statepoint.ll
 %ArrayBase = type { i8 addrspace(1)*, i64 }
@@ -85,7 +85,7 @@ declare token @llvm.cj.gc.statepoint(...)
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ;--- reject-ref.ll
 %ArrayBase = type { i8 addrspace(1)*, i64 }
@@ -195,7 +195,7 @@ declare void @unknown_may_gc()
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ;--- reject-call-diamond.ll
 %ArrayBase = type { i8 addrspace(1)*, i64 }
@@ -234,7 +234,7 @@ declare void @unknown_may_gc()
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ;--- reject-call-loop.ll
 %ArrayBase = type { i8 addrspace(1)*, i64 }
@@ -273,7 +273,7 @@ declare void @unknown_may_gc()
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ;--- allow-no-call-diamond.ll
 %ArrayBase = type { i8 addrspace(1)*, i64 }
@@ -310,7 +310,7 @@ join:
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*, i64)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ; STALE: Bare memcpy/memmove payload provenance is unknown
 
@@ -349,7 +349,7 @@ declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*,
 declare i8 addrspace(1)* @llvm.cj.malloc.object(i8*, i32)
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ;--- reject-cj-invoke-gc.ll
 %ArrayBase = type { i8 addrspace(1)*, i64 }
@@ -382,7 +382,7 @@ declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*,
 declare void @llvm.cj.invoke.gc(i1)
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}
 
 ;--- allow-cj-gcread-generic.ll
 %ArrayBase = type { i8 addrspace(1)*, i64 }
@@ -415,4 +415,4 @@ declare void @llvm.cj.gcread.struct.i64(i8*, i8 addrspace(1)*, i8 addrspace(1)*,
 declare void @llvm.cj.gcread.generic(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)*, i32)
 declare void @llvm.memcpy.p1i8.p0i8.i64(i8 addrspace(1)*, i8*, i64, i1)
 declare void @llvm.cj.memset.p0i8(i8*, i8, i64, i1)
-!0 = !{!"Array"}
+!0 = !{%Array undef}

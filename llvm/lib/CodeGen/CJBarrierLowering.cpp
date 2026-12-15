@@ -743,48 +743,48 @@ private:
   }
 
   Constant *getOrInsertGCTib(IntrinsicInst *II) const {
-    StringRef STName;
     StructType *ST = nullptr;
     if (const MDNode *MD = II->getMetadata(LLVMContext::MD_cj_agg)) {
-      auto *Name = MD->getNumOperands() == 1
-                       ? dyn_cast_or_null<MDString>(MD->getOperand(0))
-                       : nullptr;
-      if (!Name || Name->getString().empty())
+      ST = getCJLayoutStructType(MD);
+      if (!ST)
         report_fatal_error("CJBarrierLowering: malformed AggType", false);
-      STName = Name->getString();
-      ST = StructType::getTypeByName(C, STName);
-      if (ST && !ST->isSized())
-        report_fatal_error(Twine("CJBarrierLowering: unsized AggType '") +
-                               STName + "'", false);
+      if (!ST->isSized())
+        report_fatal_error("CJBarrierLowering: unsized AggType", false);
     }
 
-    // A non-static barrier can omit AggType, and a metadata-only type name
-    // can disappear when bitcode is serialized. Require a proven layout in
-    // both cases before selecting a runtime bitmap.
+    // A non-static barrier can omit AggType when the copied operands prove
+    // a concrete struct layout of the barrier's size.
     if (!ST) {
       ST = getCopiedStructType(II);
       if (!ST) {
-        std::string Problem = STName.empty() ? "missing AggType"
-                                             : ("AggType '" + STName + "'").str();
-        report_fatal_error("CJBarrierLowering: " + Twine(Problem) + " of '" +
+        report_fatal_error("CJBarrierLowering: missing AggType of '" +
                                II->getCalledFunction()->getName() + "' in '" +
                                II->getFunction()->getName() +
-                               "' names no struct type in this module, and the "
-                               "copy does not prove a struct layout of its size",
+                               "', and the copy does not prove a struct layout "
+                               "of its size",
                            /*gen_crash_diag=*/false);
       }
     }
-    std::string BitMapName = ST->getName().str();
+
+    auto &Info = GCInfo.getOrInsertTypeGCInfo(ST);
+    std::string KeyStr = Info.BMInfo.BMStr;
+    unsigned AlignPad = ((KeyStr.length() + 7) & (~7u)) - KeyStr.length();
+    if (AlignPad != 0)
+      KeyStr.append(AlignPad, '0');
+    std::string BitMapName = ".cj.bitmap.";
+    static constexpr char Hex[] = "0123456789abcdef";
+    for (unsigned I = 0; I < KeyStr.length(); I += 8) {
+      uint8_t Byte = 0;
+      for (unsigned B = 0; B < 8; ++B)
+        if (KeyStr[I + B] == '1')
+          Byte |= static_cast<uint8_t>(1u << B);
+      BitMapName.push_back(Hex[Byte >> 4]);
+      BitMapName.push_back(Hex[Byte & 0xf]);
+    }
 
     Type *DstType = Type::getInt8PtrTy(C);
-    Constant *BitMapGV = M.getGlobalVariable(BitMapName + ".bitmap");
-    if (BitMapGV == nullptr) {
-      auto &Info = GCInfo.getOrInsertTypeGCInfo(ST);
-      BitMapGV =
-          GCInfo.getOrInsertBitMap(Info.BMInfo.BMStr, DstType, BitMapName);
-    } else {
-      BitMapGV = ConstantExpr::getBitCast(BitMapGV, DstType);
-    }
+    Constant *BitMapGV =
+        GCInfo.getOrInsertBitMap(Info.BMInfo.BMStr, DstType, BitMapName);
     assert(BitMapGV && "BitMapGV get or insert fail");
     return BitMapGV;
   }
@@ -1874,19 +1874,24 @@ static uint64_t getTypeInfoObjectBytes(const Value *TIVal,
   if (!GV)
     return 0;
   if (MDNode *Rel = GV->getMetadata("RelatedType")) {
-    if (Rel->getNumOperands() >= 1) {
-      if (auto *Name = dyn_cast_or_null<MDString>(Rel->getOperand(0))) {
-        if (Name->getString().startswith("ObjLayout.")) {
-          if (StructType *ST =
-                  StructType::getTypeByName(GV->getContext(),
-                                            Name->getString())) {
-            if (ST->isSized()) {
-              uint64_t Payload = DL.getTypeAllocSize(ST).getFixedSize();
-              if (Payload <= UINT64_MAX - HeaderBytes)
-                return HeaderBytes + Payload;
-            }
+    if (StructType *ST = getCJLayoutStructType(Rel)) {
+      bool IsFlexibleArrayLayout =
+          ST->getNumElements() == 2 &&
+          isa<ArrayType>(ST->getElementType(1)) &&
+          cast<ArrayType>(ST->getElementType(1))->getNumElements() == 0;
+      bool IsNonClassInit = false;
+      if (GV->hasDefinitiveInitializer()) {
+        if (auto *Data = dyn_cast<ConstantStruct>(GV->getInitializer())) {
+          if (Data->getNumOperands() > CIT_TYPE) {
+            if (auto *Kind = dyn_cast<ConstantInt>(Data->getOperand(CIT_TYPE)))
+              IsNonClassInit = Kind->getSExtValue() != TK_CLASS;
           }
         }
+      }
+      if (!IsFlexibleArrayLayout && !IsNonClassInit && ST->isSized()) {
+        uint64_t Payload = DL.getTypeAllocSize(ST).getFixedSize();
+        if (Payload <= UINT64_MAX - HeaderBytes)
+          return HeaderBytes + Payload;
       }
     }
   }
@@ -4109,55 +4114,6 @@ public:
 
   bool runOnFunction(Function &F) override;
 };
-
-class CJRemoveTypeKeepers : public ModulePass {
-public:
-  static char ID;
-  CJRemoveTypeKeepers() : ModulePass(ID) {}
-
-  bool runOnModule(Module &M) override {
-    SmallPtrSet<GlobalValue *, 4> Keepers;
-    for (Function &F : M) {
-      StringRef Name = F.getName();
-      if (!F.hasLocalLinkage() || !F.hasFnAttribute(Attribute::OptimizeNone) ||
-          !Name.consume_front("0_for_keeping_some_types"))
-        continue;
-      // Full LTO may give the private functions numeric suffixes.
-      unsigned Suffix;
-      if (Name.empty() ||
-          (Name.consume_front(".") && !Name.getAsInteger(10, Suffix)))
-        Keepers.insert(&F);
-    }
-    if (Keepers.empty())
-      return false;
-
-    bool Changed = false;
-    for (bool CompilerUsed : {false, true}) {
-      SmallVector<GlobalValue *, 16> Used;
-      auto *List = collectUsedGlobalVariables(M, Used, CompilerUsed);
-      auto End = std::remove_if(
-          Used.begin(), Used.end(),
-          [&](GlobalValue *GV) { return Keepers.contains(GV); });
-      if (End == Used.end())
-        continue;
-      Used.erase(End, Used.end());
-      List->eraseFromParent();
-      if (CompilerUsed)
-        appendToCompilerUsed(M, Used);
-      else
-        appendToUsed(M, Used);
-      Changed = true;
-    }
-    for (GlobalValue *GV : Keepers) {
-      GV->removeDeadConstantUsers();
-      if (GV->use_empty()) {
-        cast<Function>(GV)->eraseFromParent();
-        Changed = true;
-      }
-    }
-    return Changed;
-  }
-};
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -4166,14 +4122,6 @@ INITIALIZE_PASS_BEGIN(CJBarrierLowering, "cj-barrier-lowering",
                       "Cangjie Barrier Lowering", false, false)
 INITIALIZE_PASS_END(CJBarrierLowering, "cj-barrier-lowering",
                     "Cangjie Barrier Lowering", false, false)
-
-INITIALIZE_PASS(CJRemoveTypeKeepers, "cj-remove-type-keepers",
-                "Remove Cangjie type-keeping functions", false, false)
-
-char CJRemoveTypeKeepers::ID = 0;
-ModulePass *llvm::createCJRemoveTypeKeepersPass() {
-  return new CJRemoveTypeKeepers();
-}
 
 char CJBarrierLowering::ID = 0;
 char &llvm::CJBarrierLoweringID = CJBarrierLowering::ID;

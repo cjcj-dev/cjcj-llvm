@@ -8,7 +8,7 @@ target datalayout = "e-p:64:64-p1:64:64-i64:64"
 
 %Scalar = type { i64 }
 @object.ti = external global i8, !RelatedType !0
-!0 = !{!"Scalar"}
+!0 = !{%Scalar undef}
 
 declare ptr addrspace(1) @CJ_MCC_NewObject(ptr, i32)
 

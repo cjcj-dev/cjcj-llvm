@@ -724,11 +724,8 @@ public:
         bool IsTrue = Branch->getSuccessor(0) == Succ;
         for (GlobalVariable *TI : collectTypeGuardTargets(
                  Branch->getCondition(), IsTrue, Allocation, Cache)) {
-          const MDNode *Related = TI->getMetadata("RelatedType");
-          if (!Related || Related->getNumOperands() != 1 ||
-              !isa_and_nonnull<MDString>(Related->getOperand(0).get()))
-            continue;
-          if (StructType *Layout = getTypeLayoutType(TI))
+          if (StructType *Layout =
+                  getCJLayoutStructType(TI->getMetadata("RelatedType")))
             if (Matches(Layout))
               return true;
         }
@@ -938,8 +935,7 @@ public:
       if (MD) {
         Assert(MD->getNumOperands() == 1,
                "AggType meta's size should be equal to 1!", &Call);
-        auto *Name = dyn_cast_or_null<MDString>(MD->getOperand(0));
-        ST = Name ? StructType::getTypeByName(C, Name->getString()) : nullptr;
+        ST = getCJLayoutStructType(MD);
         Assert(ST && ST->isSized(),
                "Struct barrier AggType must resolve to a sized struct.", &Call);
       } else if (Dst->getType()->isOpaquePointerTy()) {
@@ -974,11 +970,7 @@ public:
       Assert(Metadata->getNumOperands() == 1,
              "llvm.cj.copy.no.ref.struct AggType must name one struct.",
              &Call);
-      auto *TypeName =
-          dyn_cast_or_null<MDString>(Metadata->getOperand(0).get());
-      Assert(TypeName,
-             "llvm.cj.copy.no.ref.struct AggType must be a string.", &Call);
-      auto *ST = StructType::getTypeByName(C, TypeName->getString());
+      auto *ST = getCJLayoutStructType(Metadata);
       Assert(ST && ST->isSized(),
              "llvm.cj.copy.no.ref.struct AggType must resolve to a sized "
              "concrete struct.",
@@ -2259,10 +2251,7 @@ private:
         if (Dst != ArrayAlloca)
           continue;
         const MDNode *Agg = II->getMetadata("AggType");
-        if (!Agg || Agg->getNumOperands() != 1)
-          continue;
-        auto *Name = dyn_cast_or_null<MDString>(Agg->getOperand(0).get());
-        if (!Name || StructType::getTypeByName(C, Name->getString()) != ArrayTy)
+        if (getCJLayoutStructType(Agg) != ArrayTy)
           continue;
         SmallVector<Instruction *, 1> FreshnessAnchors{II};
         if (!hasSafepointCapableCallBeforeLoad(FreshnessAnchors, *DataLoad,
@@ -3448,11 +3437,12 @@ private:
     auto *HeaderTy = dyn_cast<StructType>(HeaderGV->getValueType());
     if (!HeaderTy || HeaderTy->getNumElements() != 18)
       return false;
-    const MDNode *Related = HeaderGV->getMetadata("RelatedType");
-    if (!Related || Related->getNumOperands() != 1)
+    StructType *RelST = getCJLayoutStructType(HeaderGV->getMetadata("RelatedType"));
+    if (!RelST || RelST->getNumElements() != 2)
       return false;
-    auto *RelatedName = dyn_cast<MDString>(Related->getOperand(0));
-    return RelatedName && RelatedName->getString() == "ArrayLayout.UInt8";
+    auto *TailArr = dyn_cast<ArrayType>(RelST->getElementType(1));
+    return TailArr && TailArr->getNumElements() == 0 &&
+           TailArr->getElementType()->isIntegerTy(8);
   }
 
   // Cangjie lowers a known-size aggregate value through an AS0 pointer.  The

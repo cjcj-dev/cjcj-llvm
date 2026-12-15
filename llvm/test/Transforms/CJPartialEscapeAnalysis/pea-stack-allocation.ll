@@ -832,9 +832,9 @@ if.end7983E:                                      ; preds = %if.end7937E
   ret void
 }
 
-!0 = !{!"ArrayLayout.refArray"}
-!1 = !{!"ObjLayout.people"}
-!2 = !{!"ObjLayout.Location"}
-!3 = !{!"ObjLayout.Point"}
-!4 = !{!"ObjLayout.Except"}
-!5 = !{!"ObjLayout.Human"}
+!0 = !{%ArrayLayout.refArray undef}
+!1 = !{%ObjLayout.people undef}
+!2 = !{%ObjLayout.Location undef}
+!3 = !{%ObjLayout.Point undef}
+!4 = !{%ObjLayout.Except undef}
+!5 = !{%ObjLayout.Human undef}

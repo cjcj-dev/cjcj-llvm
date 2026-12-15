@@ -24,8 +24,8 @@
 %TypeInfo = type { ptr, i8, i8, i16, i32, ptr, i32, i8, i8, i16, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
 @array.ti = global %TypeInfo { ptr null, i8 -126, i8 1, i16 0, i32 8, ptr null, i32 0, i8 8, i8 0, i16 0, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null }, !RelatedType !0
 @plain.ti = external global i8, !RelatedType !1
-!0 = !{!"ArrayLayout.Int64"}
-!1 = !{!"Plain"}
+!0 = !{%ArrayLayout.Int64 undef}
+!1 = !{%Plain undef}
 
 define void @from_this(ptr addrspace(1) %this) gc "cangjie" {
   %slot = alloca ptr addrspace(1)
@@ -101,7 +101,7 @@ declare void @llvm.memmove.p0.p1.i64(ptr, ptr addrspace(1), i64, i1 immarg)
 ;--- invalid.ll
 %Plain = type { i64, i64 }
 @ti = external global i8, !RelatedType !0
-!0 = !{!"Plain"}
+!0 = !{%Plain undef}
 
 ; UNKNOWN: Bare memcpy/memmove payload provenance is unknown
 ; UNKNOWN: in function escaped
@@ -167,7 +167,7 @@ declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1 immarg)
 %WithRef = type { i64, ptr addrspace(1) }
 @layout = external global %WithRef
 @ti = external global i8, !RelatedType !0
-!0 = !{!"WithRef"}
+!0 = !{%WithRef undef}
 
 define void @hidden_ref() gc "cangjie" {
   %slot = alloca ptr addrspace(1)

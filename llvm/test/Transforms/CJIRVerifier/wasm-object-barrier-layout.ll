@@ -22,5 +22,5 @@ define void @read_first_field() gc "cangjie" {
 declare void @llvm.cj.memset(ptr, i8, i64, i1)
 declare ptr addrspace(1) @llvm.cj.malloc.object(ptr, i32)
 declare void @llvm.cj.gcread.struct.i64(ptr, ptr addrspace(1), ptr addrspace(1), i64)
-!0 = !{!"List"}
-!1 = !{!"Array"}
+!0 = !{%List undef}
+!1 = !{%Array undef}
