@@ -107,6 +107,12 @@ void DwarfCFIException::beginFunction(const MachineFunction *MF) {
   unsigned LSDAEncoding = TLOF.getLSDAEncoding();
   shouldEmitLSDA = shouldEmitPersonality &&
     LSDAEncoding != dwarf::DW_EH_PE_omit;
+  // Cangjie call-site tables only record call sites that have a landing pad,
+  // and EHStreamer::emitExceptionTable omits CJ_except_table (and its
+  // .Lexception label) when there are none. Do not reference an LSDA from the
+  // CFI in that case, otherwise `.cfi_lsda .Lexception<N>` is left undefined.
+  if (shouldEmitLSDA && !hasLandingPads && F.hasCangjieGC())
+    shouldEmitLSDA = false;
 
   const MCAsmInfo &MAI = *MF->getMMI().getContext().getAsmInfo();
   if (MAI.getExceptionHandlingType() != ExceptionHandling::None)
