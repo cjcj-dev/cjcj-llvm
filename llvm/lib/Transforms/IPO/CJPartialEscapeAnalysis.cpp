@@ -155,68 +155,24 @@ static bool nativeStackLayoutFits(const Module &M, Type *LayoutType,
          SL->getSizeInBytes() >= AllocaSize;
 }
 
-// Collect the byte ranges of every scalar leaf of Ty placed at Offset.
-// Padding is not part of any leaf, so it is neither required nor reported.
-static bool collectLeafRanges(const DataLayout &DL, Type *Ty, uint64_t Offset,
-                              SmallVectorImpl<std::pair<uint64_t, uint64_t>> &R) {
-  const unsigned MaxLeaves = 64;
-  if (auto *ST = dyn_cast<StructType>(Ty)) {
-    const StructLayout *SL = DL.getStructLayout(ST);
-    for (unsigned I = 0, E = ST->getNumElements(); I != E; ++I)
-      if (!collectLeafRanges(DL, ST->getElementType(I),
-                             Offset + SL->getElementOffset(I), R))
-        return false;
-    return true;
-  }
-  if (auto *AT = dyn_cast<ArrayType>(Ty)) {
-    if (AT->getNumElements() > MaxLeaves)
-      return false;
-    uint64_t Stride = DL.getTypeAllocSize(AT->getElementType()).getFixedSize();
-    for (uint64_t I = 0, E = AT->getNumElements(); I != E; ++I)
-      if (!collectLeafRanges(DL, AT->getElementType(), Offset + I * Stride, R))
-        return false;
-    return true;
-  }
-  if (!Ty->isSized() || isa<ScalableVectorType>(Ty) || R.size() >= MaxLeaves)
-    return false;
-  uint64_t Size = DL.getTypeStoreSize(Ty).getFixedSize();
-  if (Size != 0)
-    R.push_back({Offset, Offset + Size});
-  return true;
-}
-
-// Return true if every payload field of the object allocated by NewObj is
+// Return true if every byte cleared by createAllocaInst's payload memset is
 // overwritten by simple stores in NewObj's block before any instruction that
 // may read memory, call, or leak the object. Such an object never observes
 // the contents of a previous loop iteration, so its zeroing can stay hoisted
 // to the loop preheader even when a callee may have modified its fields: no
 // safepoint and no read can see a payload byte that was not rewritten in the
 // current iteration.
-static bool isPayloadFullyReinitialized(CallBase *NewObj) {
+static bool isPayloadFullyReinitialized(CallBase *NewObj, uint32_t AllocaSize) {
   Function *Callee = NewObj->getCalledFunction();
   if (!Callee || !Callee->getName().isCangjieNewObjFunction())
-    return false;
-  GlobalVariable *Klass = getNewKlass(NewObj);
-  if (!Klass)
-    return false;
-  StructType *ST = getTypeLayoutType(Klass);
-  if (!ST || !ST->isSized())
     return false;
   Module &M = *NewObj->getModule();
   const DataLayout &DL = M.getDataLayout();
   const uint64_t Head = getObjectHeadSize(M);
-  const uint64_t PayloadSize = DL.getTypeAllocSize(ST).getFixedSize();
-  SmallVector<std::pair<uint64_t, uint64_t>, 16> Leaves;
-  if (!collectLeafRanges(DL, ST, 0, Leaves))
+  if (AllocaSize <= Head)
     return false;
-  if (Leaves.empty())
-    return true;
-  BitVector Pending(PayloadSize);
-  for (auto &L : Leaves) {
-    if (L.second > PayloadSize)
-      return false;
-    Pending.set(L.first, L.second);
-  }
+  // A nocapture borrower can still access padding through a byte pointer.
+  BitVector Pending(AllocaSize - Head, true);
   auto IsDerivedFromObj = [NewObj](const Value *V) {
     if (!V->getType()->isPtrOrPtrVectorTy())
       return false;
@@ -244,10 +200,14 @@ static bool isPayloadFullyReinitialized(CallBase *NewObj) {
           return false;
         continue;
       }
-      uint64_t Size =
-          DL.getTypeStoreSize(SI->getValueOperand()->getType()).getFixedSize();
-      if (Off.isNegative() || Off.getZExtValue() < Head ||
-          Off.getZExtValue() - Head + Size > PayloadSize)
+      Type *Ty = SI->getValueOperand()->getType();
+      // Aggregate stores need not initialize their internal padding.
+      if (Ty->isAggregateType() || isa<ScalableVectorType>(Ty) ||
+          !DL.typeSizeEqualsStoreSize(Ty))
+        return false;
+      uint64_t Size = DL.getTypeStoreSize(Ty).getFixedSize();
+      if (Off.isNegative() || Off.ugt(AllocaSize) || Off.getZExtValue() < Head ||
+          Size > AllocaSize - Off.getZExtValue())
         return false;
       uint64_t Begin = Off.getZExtValue() - Head;
       Pending.reset(Begin, Begin + Size);
@@ -364,10 +324,11 @@ public:
         {IntegerType::getInt8PtrTy(M->getContext(), 0)});
   }
 
-  void rewrite(Instruction *Old, BasicBlock *NewInstInsertBB) {
+  void rewrite(Instruction *Old, BasicBlock *NewInstInsertBB,
+               bool RefreshHeader = false) {
     OldInst = Old;
     Visited.clear();
-    createNewAllocaInst(NewInstInsertBB);
+    createNewAllocaInst(NewInstInsertBB, RefreshHeader);
     rewriteNewInst();
   }
 
@@ -734,7 +695,7 @@ private:
     }
   }
 
-  void createNewAllocaInst(BasicBlock *NewInstInsertBB) {
+  void createNewAllocaInst(BasicBlock *NewInstInsertBB, bool RefreshHeader) {
     CallBase *I = dyn_cast<CallBase>(OldInst);
     Function *Callee = I->getCalledFunction();
     bool IsArray = !Callee->getName().isCangjieNewObjFunction();
@@ -750,6 +711,17 @@ private:
     if (CGUpdater)
       CGUpdater->removeCallSite(*I);
     createAllocaInst(IRB, IsArray, I);
+    // Payload coverage proves nothing about writes to the object header.
+    // Keep the preheader initialization for GC and restore it on each reuse.
+    if (RefreshHeader) {
+      IRBuilder<> AtAlloc(I);
+      auto *Ptr = AtAlloc.CreateBitCast(
+          NewInst, I->getOperand(0)->getType()->getPointerTo());
+      AtAlloc.CreateStore(I->getOperand(0), Ptr);
+      if (isWasm32Module(*M))
+        AtAlloc.CreateStore(AtAlloc.getInt32(0), AtAlloc.CreateStructGEP(
+            NewInst->getAllocatedType(), NewInst, 1));
+    }
     replaceOldInst(IRB, I);
   }
 
@@ -1324,23 +1296,30 @@ public:
     NonEscapeRewriter Rewriter(CGUpdater, M, RewritePhiIncoming);
     // Decide where each object is initialized before any rewrite inserts
     // stores or memsets next to another allocation.
-    SmallVector<std::pair<Instruction *, BasicBlock *>, 8> ToRewrite;
+    struct RewritePlan {
+      Instruction *Alloc;
+      BasicBlock *InitBB;
+      bool RefreshHeader;
+    };
+    SmallVector<RewritePlan, 8> ToRewrite;
     for (unsigned i = ArgsObjectNum; i < MayReplaceObjectNum + ArgsObjectNum;
          i++) {
       if (!AllLocations[i]->isEscaped()) {
         NewLocation *New = dyn_cast<NewLocation>(AllLocations[i]);
         // Keep initialization at the allocation when its fields are exposed
         // to a call that could leave modified contents for the next iteration,
-        // unless every field is overwritten again before it can be observed.
+        // unless every payload byte is overwritten before it can be observed.
         BasicBlock *InitBB = New->NewInstInsertBB;
         if (InitBB && New->isInfoEscaped() &&
-            !isPayloadFullyReinitialized(cast<CallBase>(New->Val)))
+            !isPayloadFullyReinitialized(cast<CallBase>(New->Val),
+                                         New->AllocaSize))
           InitBB = nullptr;
-        ToRewrite.push_back({cast<Instruction>(New->Val), InitBB});
+        ToRewrite.push_back({cast<Instruction>(New->Val), InitBB,
+                             InitBB && New->isInfoEscaped()});
       }
     }
     for (auto &R : ToRewrite) {
-      Rewriter.rewrite(R.first, R.second);
+      Rewriter.rewrite(R.Alloc, R.InitBB, R.RefreshHeader);
       Changed = true;
     }
 
