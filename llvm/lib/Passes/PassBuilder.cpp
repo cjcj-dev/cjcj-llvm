@@ -1191,7 +1191,11 @@ static void addCangjieFrontendPasses(ModulePassManager &MPM,
 void PassBuilder::addCangjiePreOptPasses(ModulePassManager &MPM,
                                         OptimizationLevel Level) {
   unsigned SpeedupLevel = Level.getSpeedupLevel();
-  MPM.addPass(CJRuntimeLowering());
+  // At -O2+ keep llvm.cj.get.vtable.func as a pure intrinsic through the main
+  // EarlyCSE/GVN/LICM pipeline; addCangjiePostOptPasses lowers it.
+  MPM.addPass(CJRuntimeLowering(
+      SpeedupLevel >= 2 ? CJRuntimeLowering::Mode::DeferVTableFunc
+                        : CJRuntimeLowering::Mode::LowerAll));
   if (EnableCJBarrierSplit)
     MPM.addPass(CJBarrierSplit());
   if (SpeedupLevel >= 2) {
@@ -1203,6 +1207,13 @@ void PassBuilder::addCangjiePreOptPasses(ModulePassManager &MPM,
 void PassBuilder::addCangjiePostOptPasses(ModulePassManager &MPM,
                                          OptimizationLevel Level, bool PreLink) {
   unsigned SpeedupLevel = Level.getSpeedupLevel();
+  // Lower the virtual-call intrinsics deferred by addCangjiePreOptPasses. Run
+  // this before the pre-link early return so that pre-link bitcode is fully
+  // lowered, and before CJSpecificOpt inlines the UpdateVMT fast path. No
+  // LICM/GVN runs after this point, so the invariant func-table loads stay
+  // below CJ_MCC_UpdateVMT.
+  if (SpeedupLevel >= 2)
+    MPM.addPass(CJRuntimeLowering(CJRuntimeLowering::Mode::OnlyVTableFunc));
   // Outlining shrinks bodies, so wait until the last inliner has run.
   // Full and ThinLTO pre-link pipelines leave these tails for the backend.
   if (!PreLink)

@@ -2603,7 +2603,10 @@ void llvm::combineMetadata(Instruction *K, const Instruction *J,
         break;
       case LLVMContext::MD_func_table:
       case LLVMContext::MD_intro_type:
-        // Only set the !IntroType if it is same in both instructions.
+      case LLVMContext::MD_obj_type:
+        // Only keep !IntroType/!FuncTable/!objType if same in both
+        // instructions. A dropped !objType on llvm.cj.get.vtable.func makes
+        // GlobalDCE conservatively keep every candidate slot.
         if (K->getMetadata(Kind) != JMD)
           K->setMetadata(Kind, nullptr);
         break;
@@ -2630,7 +2633,8 @@ void llvm::combineMetadataForCSE(Instruction *K, const Instruction *J,
       LLVMContext::MD_dereferenceable, LLVMContext::MD_cj_agg,
       LLVMContext::MD_dereferenceable_or_null,
       LLVMContext::MD_access_group,    LLVMContext::MD_preserve_access_index,
-      LLVMContext::MD_func_table,      LLVMContext::MD_intro_type,};
+      LLVMContext::MD_func_table,      LLVMContext::MD_intro_type,
+      LLVMContext::MD_obj_type,};
   combineMetadata(K, J, KnownIDs, KDominatesJ);
 }
 
@@ -2720,7 +2724,7 @@ void llvm::patchReplacementInstruction(Instruction *I, Value *Repl) {
       LLVMContext::MD_invariant_group, LLVMContext::MD_nonnull,
       LLVMContext::MD_access_group,    LLVMContext::MD_preserve_access_index,
       LLVMContext::MD_cj_agg,          LLVMContext::MD_func_table,
-      LLVMContext::MD_intro_type,};
+      LLVMContext::MD_intro_type,      LLVMContext::MD_obj_type,};
   combineMetadata(ReplInst, I, KnownIDs, false);
 }
 

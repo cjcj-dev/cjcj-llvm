@@ -36,7 +36,17 @@ void lowerCJMaybeLocalWriteStruct(CallInst &Call, CJStructTypeGCInfo &GCInfo);
 bool cjIntrinsicLowersToSafepointCapableCall(Intrinsic::ID ID);
 
 struct CJRuntimeLowering : public PassInfoMixin<CJRuntimeLowering> {
+  /// LowerAll: lower every intrinsic (default, JIT and -passes=).
+  /// DeferVTableFunc: pre-optimization run at -O2+; keep
+  ///   llvm.cj.get.vtable.func so EarlyCSE/GVN/LICM can CSE and hoist it.
+  /// OnlyVTableFunc: post-optimization run lowering only the deferred
+  ///   llvm.cj.get.vtable.func calls.
+  enum class Mode { LowerAll, DeferVTableFunc, OnlyVTableFunc };
+  explicit CJRuntimeLowering(Mode M = Mode::LowerAll) : LoweringMode(M) {}
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) const;
+
+private:
+  Mode LoweringMode;
 };
 } // namespace llvm
 

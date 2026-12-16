@@ -46,6 +46,8 @@ struct DevirtualCallData {
   SmallVector<IntroTypeCall, 4> GetMtableFuncs;
   SmallVector<IntroTypeLoad, 4> IntroTypeLoads;
   SmallVector<CallInst *, 4> VTableUpdates;
+  // Unlowered llvm.cj.get.vtable.func calls (lowering is deferred at -O2).
+  SmallVector<CallInst *, 4> VTableFuncs;
   SetVector<Function *> FuncPtrs;
 
   void getRelatedFuncTableLoad(Instruction *Inst,
@@ -102,6 +104,10 @@ struct DevirtualCallData {
       auto *CI = dyn_cast<CallInst>(&I);
       if (!CI || CI->getCalledFunction() == nullptr)
         continue;
+      if (CI->getIntrinsicID() == Intrinsic::cj_get_vtable_func) {
+        VTableFuncs.push_back(CI);
+        continue;
+      }
       StringRef Name = CI->getCalledFunction()->getName();
       if (Name == "CJ_MCC_UpdateVMT" && CI->arg_size() == 3 &&
           CI->getType()->isVoidTy() && CI->doesNotThrow() &&
@@ -436,6 +442,21 @@ static bool devirtual(DevirtualCallData &CallData) {
     }
     return Changed;
   };
+  // Virtual call still in intrinsic form: Klass0 is the receiver TypeInfo
+  // (arg 0), Klass1 comes from !IntroType and the FuncTable index is arg 2.
+  for (CallInst *CI : CallData.VTableFuncs) {
+    auto *FuncIdx = dyn_cast<ConstantInt>(CI->getArgOperand(2));
+    MDNode *MDTI = CI->getMetadata(LLVMContext::MD_intro_type);
+    if (!FuncIdx || !MDTI || MDTI->getNumOperands() == 0)
+      continue;
+    auto *IntroName = dyn_cast<MDString>(MDTI->getOperand(0));
+    if (!IntroName)
+      continue;
+    GlobalVariable *Klass0 = findTypeInfoGV(CI->getArgOperand(0));
+    GlobalVariable *Klass1 = CI->getModule()->getGlobalVariable(
+        (IntroName->getString() + ".ti").str(), true);
+    Changed |= DevirtualImpl(Klass0, Klass1, CI, FuncIdx->getZExtValue());
+  }
   if (CallData.GetMtableFuncs.empty() && CallData.IntroTypeLoads.empty())
     return Changed;
 

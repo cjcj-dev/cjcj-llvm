@@ -1559,7 +1559,8 @@ bool SimplifyCFGOpt::HoistThenElseCodeToIf(BranchInst *BI,
                              LLVMContext::MD_preserve_access_index,
                              LLVMContext::MD_cj_agg,
                              LLVMContext::MD_func_table,
-                             LLVMContext::MD_intro_type};
+                             LLVMContext::MD_intro_type,
+                             LLVMContext::MD_obj_type};
       combineMetadata(I1, I2, KnownIDs, true);
 
       // I1 and I2 are being combined into a single instruction.  Its debug

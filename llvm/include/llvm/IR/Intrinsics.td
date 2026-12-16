@@ -647,8 +647,16 @@ def int_cj_get_method_outertype     : Intrinsic<[llvm_ptr_ty],
 def int_cj_get_mtable_func_outertype : Intrinsic<[llvm_ptr_ty, llvm_ptr_ty],
                                                  [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
                                                  []>;
+// Pure lookup of a class virtual method: (ti, vtable slot, func-table index,
+// outer TypeInfo). The lazily initialized extension table it may publish is
+// idempotent, so repeated calls with the same operands return the same value
+// and can be CSE'd / hoisted. It is NOT speculatable: %ti is only valid on
+// paths where the receiver is non-null, so LICM may hoist it only when it is
+// guaranteed to execute. CJRuntimeLowering defers its lowering until after
+// the main scalar/loop pipeline at -O2.
 def int_cj_get_vtable_func          : Intrinsic<[llvm_ptr_ty],
-                                                [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty, llvm_ptr_ty]>;
+                                                [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty, llvm_ptr_ty],
+                                                [IntrNoMem, IntrWillReturn]>;
 // Binds a virtual/interface function pointer with its VFE metadata (objType
 // and FuncTable offset) as explicit intrinsic arguments, so that the metadata
 // survives optimization passes.

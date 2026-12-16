@@ -676,6 +676,32 @@ void CangjieDCE::addCangjieVirtualFunctionDependencies(Module &M) {
       if (!CI)
         continue;
       Function *Callee = CI->getCalledFunction();
+      if (Callee && Callee->getIntrinsicID() == Intrinsic::cj_get_vtable_func) {
+        // Not yet lowered (deferred past the main pipeline): the call itself
+        // is the virtual-call site. arg 2 = FuncTable offset, !objType carries
+        // the static receiver type. Without !objType (e.g. dropped when two
+        // calls with different types were merged) keep every pattern's slot.
+        auto *OffsetCI = dyn_cast<ConstantInt>(CI->getArgOperand(2));
+        if (!OffsetCI)
+          report_fatal_error("FuncTable offset is missing in "
+                             "llvm.cj.get.vtable.func");
+        uint64_t Offset = OffsetCI->getZExtValue();
+        VFETypeNode *CallTree = nullptr;
+        MDNode *ObjMD = CI->getMetadata(LLVMContext::MD_obj_type);
+        if (!ObjMD || !resolveVFEMetaTree(ObjMD, M, CallTree)) {
+          for (auto &RootEntry : Patterns)
+            for (const VFEPattern &P : RootEntry.second)
+              markFuncTableEntry(&F, P, Offset);
+          continue;
+        }
+        auto It = Patterns.find(CallTree->GV);
+        if (It == Patterns.end())
+          continue;
+        for (const VFEPattern &P : It->second)
+          if (matchVFETree(*P.Tree, *CallTree))
+            markFuncTableEntry(&F, P, Offset);
+        continue;
+      }
       if (!Callee || Callee->getIntrinsicID() != Intrinsic::cj_vfe_info)
         continue;
 

@@ -892,6 +892,21 @@ public:
     auto *Callee = getOrInsertRuntimeFunc(CB, true, false,
       // CJ_MCC_UpdateVMT: void(*)(i8*, i8*, i8*)
       FunctionType::get(Type::getVoidTy(C), {Int8PtrTy, Int8PtrTy, Int8PtrTy}, false));
+    // The intrinsic is readnone/willreturn, but CJ_MCC_UpdateVMT is the void
+    // slow path that publishes the extension's function table: it must never
+    // be treated as pure (it would be DCE'd and the invariant table loads
+    // below could be hoisted above it). Keep only nounwind.
+    {
+      AttributeMask Drop;
+      for (Attribute::AttrKind K :
+           {Attribute::ReadNone, Attribute::ReadOnly, Attribute::WriteOnly,
+            Attribute::ArgMemOnly, Attribute::InaccessibleMemOnly,
+            Attribute::InaccessibleMemOrArgMemOnly, Attribute::WillReturn,
+            Attribute::NoSync, Attribute::NoFree, Attribute::Speculatable})
+        Drop.addAttribute(K);
+      Callee->removeFnAttrs(Drop);
+      Callee->addFnAttr(Attribute::NoUnwind);
+    }
     IRB.CreateCall(Callee, {CB->getArgOperand(0), CB->getArgOperand(3), LI1});
 
     StructType *ExtTy = getCJExtensionDefLayout(C);
@@ -1578,7 +1593,9 @@ static bool lowerNativeCopyEarly(CallBase *Call) {
   return true;
 }
 
-static bool runtimeLoweringFunc(Function &F, CJIntrinsicLowering &Lowering) {
+static bool runtimeLoweringFunc(
+    Function &F, CJIntrinsicLowering &Lowering,
+    CJRuntimeLowering::Mode Mode = CJRuntimeLowering::Mode::LowerAll) {
   bool Changed = false;
 
   for (auto I = inst_begin(F); I != inst_end(F);) {
@@ -1587,6 +1604,11 @@ static bool runtimeLoweringFunc(Function &F, CJIntrinsicLowering &Lowering) {
     if (!CI || CI->getCalledFunction() == nullptr) {
       continue;
     }
+    bool IsVTableFunc = CI->getIntrinsicID() == Intrinsic::cj_get_vtable_func;
+    if (Mode == CJRuntimeLowering::Mode::DeferVTableFunc && IsVTableFunc)
+      continue;
+    if (Mode == CJRuntimeLowering::Mode::OnlyVTableFunc && !IsVTableFunc)
+      continue;
     switch (CI->getIntrinsicID()) {
     default:
       break;
@@ -1771,6 +1793,24 @@ static bool runtimeLoweringFunc(Function &F, CJIntrinsicLowering &Lowering) {
 
 PreservedAnalyses CJRuntimeLowering::run(Module &M,
                                          ModuleAnalysisManager &AM) const {
+  if (LoweringMode == Mode::OnlyVTableFunc) {
+    if (CJLTOOpt)
+      return PreservedAnalyses::all();
+    Function *VF =
+        M.getFunction(Intrinsic::getName(Intrinsic::cj_get_vtable_func));
+    if (!VF || VF->use_empty())
+      return PreservedAnalyses::all();
+    CJIntrinsicLowering CJLowering(M);
+    bool Changed = false;
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        Changed |= runtimeLoweringFunc(F, CJLowering, LoweringMode);
+    if (!Changed)
+      return PreservedAnalyses::all();
+    PreservedAnalyses PA;
+    PA.preserve<TargetLibraryAnalysis>();
+    return PA;
+  }
   if (!hasRunCangjieOpt(M))
     M.setModuleFlag(Module::Warning, "Cangjie_OPT",
                     ConstantAsMetadata::get(ConstantInt::get(
@@ -1792,7 +1832,7 @@ PreservedAnalyses CJRuntimeLowering::run(Module &M,
     }
 
     if (!CJLTOOpt && !F.isDeclaration()) {
-      Changed |= runtimeLoweringFunc(F, CJLowering);
+      Changed |= runtimeLoweringFunc(F, CJLowering, LoweringMode);
     }
   }
 
