@@ -1791,8 +1791,54 @@ static bool runtimeLoweringFunc(
   return Changed;
 }
 
+// Imported IR may already carry effects inferred from the pure lookup. Drop
+// them before IPO can use them, and again before expanding surviving lookups.
+static void invalidateLookupEffects(Function &Lookup) {
+  AttributeMask Args, Effects;
+  for (auto K : {Attribute::ReadNone, Attribute::ReadOnly, Attribute::WriteOnly}) {
+    Args.addAttribute(K);
+    Effects.addAttribute(K);
+  }
+  for (auto K : {Attribute::ArgMemOnly, Attribute::InaccessibleMemOnly,
+                 Attribute::InaccessibleMemOrArgMemOnly, Attribute::WillReturn,
+                 Attribute::NoSync, Attribute::NoFree, Attribute::Speculatable})
+    Effects.addAttribute(K);
+
+  auto Clear = [&](auto &F) {
+    F.removeFnAttrs(Effects);
+    for (unsigned I = 0; I != F.arg_size(); ++I)
+      F.removeParamAttrs(I, Args);
+  };
+  SmallVector<Value *, 16> Worklist{&Lookup};
+  SmallPtrSet<Value *, 16> Seen;
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (Use &U : V->uses()) {
+      auto *CB = dyn_cast<CallBase>(U.getUser());
+      if (!CB) {
+        if (isa<GlobalAlias>(U.getUser()) || isa<ConstantExpr>(U.getUser()))
+          Worklist.push_back(U.getUser());
+        continue;
+      }
+      if (!CB->isCallee(&U))
+        continue;
+      if (V != &Lookup)
+        Clear(*CB);
+      Function *Caller = CB->getFunction();
+      Clear(*Caller);
+      Worklist.push_back(Caller);
+    }
+  }
+}
+
 PreservedAnalyses CJRuntimeLowering::run(Module &M,
                                          ModuleAnalysisManager &AM) const {
+  if (!CJLTOOpt)
+    if (auto *VF = M.getFunction(
+            Intrinsic::getName(Intrinsic::cj_get_vtable_func)))
+      invalidateLookupEffects(*VF);
   if (LoweringMode == Mode::OnlyVTableFunc) {
     if (CJLTOOpt)
       return PreservedAnalyses::all();

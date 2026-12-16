@@ -160,6 +160,10 @@ checkFunctionMemoryAccess(Function &F, bool ThisBody, AAResults &AAR,
       if (!Call->hasOperandBundles() && Call->getCalledFunction() &&
           SCCNodes.count(Call->getCalledFunction()))
         continue;
+      // The deferred lookup is locally commonable, but its eventual slow
+      // path publishes a table. Do not export purity across a call boundary.
+      if (Call->getIntrinsicID() == Intrinsic::cj_get_vtable_func)
+        return FMRB_UnknownModRefBehavior;
       FunctionModRefBehavior MRB = AAR.getModRefBehavior(Call);
       ModRefInfo MRI = createModRefInfo(MRB);
 
@@ -733,6 +737,8 @@ determinePointerAccessAttrs(Argument *A,
               Worklist.push_back(&UU);
       }
       
+      if (CB.getIntrinsicID() == Intrinsic::cj_get_vtable_func)
+        return Attribute::None;
       if (CB.doesNotAccessMemory())
         continue;
 
@@ -1706,6 +1712,9 @@ static bool functionWillReturn(const Function &F) {
   // If there are no loops, then the function is willreturn if all calls in
   // it are willreturn.
   return all_of(instructions(F), [](const Instruction &I) {
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      if (CB->getIntrinsicID() == Intrinsic::cj_get_vtable_func)
+        return false;
     return I.willReturn();
   });
 }
