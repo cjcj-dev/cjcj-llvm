@@ -684,6 +684,7 @@ struct ObjectLocation {
   SetVector<ObjectLocation *> EdgesSet;
   SmallDenseMap<ObjectLocation *, int> EdgesMap;
   bool Escaped = false;
+  bool HasSelfReference = false;
   bool Visited = false;
   uint32_t AllocaSize = 0;
   Type *AllocaType = nullptr;
@@ -715,6 +716,12 @@ public:
 
   void insertEdge(ObjectLocation *Loc, int Path) {
     if (Loc == this) {
+      // An opaque reader can obtain this pointer from one of its own fields.
+      if (Path < 0) {
+        HasSelfReference = true;
+        if (EscapeDepth == 0)
+          Escaped = true;
+      }
       return;
     }
 
@@ -756,6 +763,8 @@ public:
   // location's value has been escaped. EscapedDepth is 0 when value load from
   // the value's EscapeDepth is 1.
   int setInfoEscaped(int i) {
+    if (i == 0 && HasSelfReference)
+      i = -1;
     if (i < 0) {
       if (!Escaped) {
         Escaped = true;
@@ -803,6 +812,8 @@ public:
 
   bool setInfoEscapeParam(SetVector<ObjectLocation *> &LocVec,
                           int InfoEscapeDepth) {
+    if (InfoEscapeDepth == 0 && HasSelfReference)
+      InfoEscapeDepth = -1;
     if (InfoEscapeDepth < 0) {
       if (!Escaped) {
         if (isParam() && LocVec.size() == 1 && LocVec[0]->Val == Val) {
@@ -1204,10 +1215,13 @@ public:
     NonEscapeRewriter Rewriter(CGUpdater, M, RewritePhiIncoming);
     for (unsigned i = ArgsObjectNum; i < MayReplaceObjectNum + ArgsObjectNum;
          i++) {
-      // New Obj in loop can't handle now.
       if (!AllLocations[i]->isEscaped()) {
         NewLocation *New = dyn_cast<NewLocation>(AllLocations[i]);
-        Rewriter.rewrite(dyn_cast<Instruction>(New->Val), New->NewInstInsertBB);
+        // Keep initialization at the allocation when its fields are exposed
+        // to a call that could leave modified contents for the next iteration.
+        BasicBlock *InitBB =
+            New->isInfoEscaped() ? nullptr : New->NewInstInsertBB;
+        Rewriter.rewrite(cast<Instruction>(New->Val), InitBB);
         Changed = true;
       }
     }
@@ -1450,13 +1464,32 @@ public:
     }
   }
 
+  static bool canBorrowManagedArgument(CallBase &I, unsigned ArgNo) {
+    // Struct liveness skips writeonly nocapture parameters. A writable field
+    // can hold a root installed by the callee before it reaches a safepoint.
+    return isGCPointerType(I.getArgOperand(ArgNo)->getType()) &&
+           I.doesNotCapture(ArgNo) &&
+           !I.paramHasAttr(ArgNo, Attribute::Returned) &&
+           !I.paramHasAttr(ArgNo, Attribute::WriteOnly);
+  }
+
   void handleCallArgs(CallBase &I) {
     Function *CalledFunction = I.getCalledFunction();
     if (!CalledFunction || CalledFunction->isVarArg() ||
         CalledFunction->isDeclaration() ||
         !CalledFunction->hasEscapeAnalysis() ||
         CalledFunction->arg_size() > MaxSupportArgSize) {
-      escapeAllOperand(&I);
+      // Tail calls can run after the caller's frame is gone. Keep the usual
+      // escape rules for them, including calls reached through loaded aliases.
+      bool UseNoCapture = CalledFunction && CalledFunction->isDeclaration() &&
+                          !CalledFunction->isVarArg() &&
+                          !CalledFunction->isIntrinsic() && !I.isTailCall() &&
+                          !I.getMetadata("IsClosureCall") &&
+                          llvm::any_of(I.args(), [&](const Use &Arg) {
+                            return canBorrowManagedArgument(
+                                I, I.getArgOperandNo(&Arg));
+                          });
+      escapeAllOperand(&I, UseNoCapture ? &I : nullptr);
       return;
     }
     if (SCCFunctions.count(CalledFunction)) {
@@ -1670,7 +1703,7 @@ private:
       }
   }
 
-  void escapeAllOperand(Instruction *I) {
+  void escapeAllOperand(Instruction *I, CallBase *NoCaptureCall = nullptr) {
     unsigned IsClosureCall = 0;
     if (auto CI = dyn_cast<CallInst>(I)) {
       if (CI->getMetadata("IsClosureCall")) {
@@ -1692,9 +1725,21 @@ private:
     for (unsigned i = IsClosureCall; i < I->getNumOperands() - IsClosureCall;
          i++) {
       auto V = I->getOperand(i);
-      if (!mayAccessGCReferences(V))
+      // Other arguments can still capture the object, including through a
+      // native pointer alias of a managed argument.
+      if (!mayAccessGCReferences(V) &&
+          !(NoCaptureCall && V->getType()->isPointerTy()))
         continue;
       if (auto Loc = getOrCreateLocation(V)) {
+        if (NoCaptureCall && i < NoCaptureCall->arg_size() &&
+            canBorrowManagedArgument(*NoCaptureCall, i)) {
+          // The argument itself stays local. The callee can read or overwrite
+          // any reachable reference, and even a readonly callee can return a
+          // reference loaded from the argument.
+          if (!NoCaptureCall->doesNotAccessMemory())
+            Loc->setInfoEscaped(0);
+          continue;
+        }
         markEscaped(Loc, I);
       }
     }
