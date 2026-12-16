@@ -528,17 +528,40 @@ Optional<CheckedSum> matchCheckedSum(Loop &L, ScalarEvolution &SE,
   // arithmetic exit can still throw earlier on the original path.
   const auto *Count = dyn_cast<SCEVConstant>(SE.getExitCount(&L, Latch));
   if (!Count || Count->getAPInt().getActiveBits() > 31 ||
-      Count->getAPInt().getZExtValue() < MinRemainingIterations ||
-      Exit->phis().empty())
+      Count->getAPInt().getZExtValue() < MinRemainingIterations)
     return None;
 
-  auto *ExitIncoming =
-      singleIncomingValue(Exit->phis().begin()->getIncomingValueForBlock(Latch));
-  IntrinsicInst *LastAdd = getCheckedAdd(ExitIncoming, 0);
-  if (!LastAdd) {
-    auto *Inst = dyn_cast<IntrinsicInst>(ExitIncoming);
-    if (Inst && isSignedInt64CheckedAdd(*Inst))
-      LastAdd = Inst;
+  IntrinsicInst *LastAdd = nullptr;
+  if (!Exit->phis().empty()) {
+    auto *ExitIncoming =
+        singleIncomingValue(Exit->phis().begin()->getIncomingValueForBlock(Latch));
+    LastAdd = getCheckedAdd(ExitIncoming, 0);
+    if (!LastAdd) {
+      auto *Inst = dyn_cast<IntrinsicInst>(ExitIncoming);
+      if (Inst && isSignedInt64CheckedAdd(*Inst))
+        LastAdd = Inst;
+    }
+  } else {
+    // Earlier IndVarSimplify / SCEV exit-value rewriting may replace the exit
+    // PHI with a closed-form expression while leaving the loop alive solely for
+    // overflow checks. Recover the unique checked-add accumulator from the
+    // loop header PHIs.
+    for (auto &PHI : L.getHeader()->phis()) {
+      if (!PHI.getType()->isIntegerTy(64))
+        continue;
+      auto *Inc = singleIncomingValue(PHI.getIncomingValueForBlock(Latch));
+      IntrinsicInst *Cand = getCheckedAdd(Inc, 0);
+      if (!Cand) {
+        auto *Inst = dyn_cast<IntrinsicInst>(Inc);
+        if (Inst && isSignedInt64CheckedAdd(*Inst))
+          Cand = Inst;
+      }
+      if (Cand) {
+        if (LastAdd)
+          return None;
+        LastAdd = Cand;
+      }
+    }
   }
   if (!LastAdd)
     return None;
@@ -645,7 +668,7 @@ bool foldCheckedSum(Loop &L, const CheckedSum &Sum, LoopInfo &LI,
   Changed = true;
 
   auto *Exit = latchExit(L);
-  if (!Exit || Exit->phis().empty())
+  if (!Exit)
     return false;
   auto *Preheader = L.getLoopPreheader();
   auto *Branch = Preheader->getTerminator();
