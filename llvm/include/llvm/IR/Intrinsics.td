@@ -483,6 +483,9 @@ def int_cj_copy_struct_field        : Intrinsic<[],
 def int_cj_maybe_local_write_ref    : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty],
                                                 [IntrArgMemOnly, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+// Both maybe-local and demode aggregate writes update the local root registry.
+def int_cj_maybe_local_write_struct : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyptr_ty, llvm_anyint_ty]>;
 def int_cj_maybe_local_write_generic : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_i32_ty],
                                                 [IntrArgMemOnly, IntrWillReturn,

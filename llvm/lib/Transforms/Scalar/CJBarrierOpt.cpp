@@ -709,6 +709,9 @@ private:
         switch (CB->getIntrinsicID()) {
         default:
           break;
+        case Intrinsic::cj_maybe_local_write_struct:
+          // Preserve the local root registry update even on the GC idle path.
+          continue;
         case Intrinsic::cj_gcwrite_ref:
         case Intrinsic::cj_gcwrite_struct:
         case Intrinsic::cj_gcread_ref:

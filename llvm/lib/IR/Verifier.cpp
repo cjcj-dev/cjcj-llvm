@@ -5127,6 +5127,15 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
         Check(!isa<UndefValue>(Arg), "cangjie intrinsic contains the undef operand!", Call);
     break;
   }
+  case Intrinsic::cj_maybe_local_write_struct:
+    Check(isa<CallInst>(Call), "Modal struct write must be a call!", Call);
+    Check(Call.getArgOperand(2)->getType()->getPointerAddressSpace() <= 1,
+          "Struct barrier source must be in addrspace(0) or addrspace(1).",
+          Call);
+    Check(Call.getArgOperand(3)->getType()->getIntegerBitWidth() <=
+              M.getDataLayout().getPointerSizeInBits(0),
+          "Modal struct write size must fit in size_t!", Call);
+    LLVM_FALLTHROUGH;
   case Intrinsic::cj_gcwrite_struct:
   case Intrinsic::cj_gcwrite_static_ref:
   case Intrinsic::cj_gcwrite_static_struct:

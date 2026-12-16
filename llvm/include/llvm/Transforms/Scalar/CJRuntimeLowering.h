@@ -22,7 +22,12 @@
 #include "llvm/IR/PassManager.h"
 
 namespace llvm {
+class CallInst;
+class CJStructTypeGCInfo;
 class Module;
+
+/// Lower the aggregate barrier in both the optimization pipeline and direct llc.
+void lowerCJMaybeLocalWriteStruct(CallInst &Call, CJStructTypeGCInfo &GCInfo);
 
 /// Return whether a Cangjie intrinsic is lowered to a call which can reach a
 /// safepoint.  The answer is derived from the RuntimeLowering and

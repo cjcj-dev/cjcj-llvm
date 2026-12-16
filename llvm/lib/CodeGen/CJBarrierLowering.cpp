@@ -44,6 +44,7 @@
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 #include "llvm/Transforms/Scalar/CJFillMetadata.h"
+#include "llvm/Transforms/Scalar/CJRuntimeLowering.h"
 
 #include <unordered_map>
 
@@ -552,7 +553,7 @@ public:
                                II->getArgOperand(2)}, II);
       break;
     case Intrinsic::cj_gcwrite_struct: {
-      Value *GCTib = getOrInsertGCTib(II);
+      Value *GCTib = GCInfo.getOrInsertStructBarrierGCTib(*II, "CJBarrierLowering");
       Value *Param[6] = {II->getArgOperand(GCWriteStruct::BaseObj),
                          II->getArgOperand(GCWriteStruct::Dst),
                          II->getArgOperand(GCWriteStruct::Size),
@@ -571,7 +572,7 @@ public:
       break;
     }
     case Intrinsic::cj_gcread_struct: {
-      Value *GCTib = getOrInsertGCTib(II);
+      Value *GCTib = GCInfo.getOrInsertStructBarrierGCTib(*II, "CJBarrierLowering");
       Value *Param[5] = {II->getArgOperand(GCReadStruct::Dst),
                          II->getArgOperand(GCReadStruct::BaseObj),
                          II->getArgOperand(GCReadStruct::Src),
@@ -582,7 +583,7 @@ public:
     }
     case Intrinsic::cj_gcread_static_struct:
     case Intrinsic::cj_gcwrite_static_struct: {
-      Value *GCTib = getOrInsertGCTib(II);
+      Value *GCTib = GCInfo.getOrInsertStructBarrierGCTib(*II, "CJBarrierLowering");
       Value *Param[5] = {II->getArgOperand(GCWriteStaticStruct::Dst),
                          II->getArgOperand(GCWriteStaticStruct::Size),
                          II->getArgOperand(GCWriteStaticStruct::Src),
@@ -711,82 +712,6 @@ private:
         cast<Function>(M.getOrInsertFunction(Callee, FuncType).getCallee());
     RTFuncMap.insert({Callee, Func});
     return Func;
-  }
-
-  // Recover the complete named record from native stack or global storage.
-  // All native operands must agree on the layout and the full copy size.
-  StructType *getCopiedStructType(IntrinsicInst *II) const {
-    const DataLayout &DL = M.getDataLayout();
-    auto *Size = dyn_cast<ConstantInt>(getSize(II));
-    if (!Size)
-      return nullptr;
-    StructType *Found = nullptr;
-    for (Value *Arg : {getSource(II), getDest(II)}) {
-      if (Arg->getType()->getPointerAddressSpace() != 0)
-        continue;
-      const Value *Base = Arg->stripPointerCasts();
-      Type *Ty = nullptr;
-      if (auto *AI = dyn_cast<AllocaInst>(Base))
-        Ty = AI->isArrayAllocation() ? nullptr : AI->getAllocatedType();
-      else if (auto *GV = dyn_cast<GlobalVariable>(Base))
-        Ty = GV->getValueType();
-      auto *Cand = dyn_cast_or_null<StructType>(Ty);
-      if (!Cand || !Cand->hasName() || !Cand->isSized())
-        return nullptr;
-      TypeSize Bytes = DL.getTypeAllocSize(Cand);
-      if (Bytes.isScalable() || Size->getValue() != Bytes.getFixedSize() ||
-          (Found && Found != Cand))
-        return nullptr;
-      Found = Cand;
-    }
-    return Found;
-  }
-
-  Constant *getOrInsertGCTib(IntrinsicInst *II) const {
-    StructType *ST = nullptr;
-    if (const MDNode *MD = II->getMetadata(LLVMContext::MD_cj_agg)) {
-      ST = getCJLayoutStructType(MD);
-      if (!ST)
-        report_fatal_error("CJBarrierLowering: malformed AggType", false);
-      if (!ST->isSized())
-        report_fatal_error("CJBarrierLowering: unsized AggType", false);
-    }
-
-    // A non-static barrier can omit AggType when the copied operands prove
-    // a concrete struct layout of the barrier's size.
-    if (!ST) {
-      ST = getCopiedStructType(II);
-      if (!ST) {
-        report_fatal_error("CJBarrierLowering: missing AggType of '" +
-                               II->getCalledFunction()->getName() + "' in '" +
-                               II->getFunction()->getName() +
-                               "', and the copy does not prove a struct layout "
-                               "of its size",
-                           /*gen_crash_diag=*/false);
-      }
-    }
-
-    auto &Info = GCInfo.getOrInsertTypeGCInfo(ST);
-    std::string KeyStr = Info.BMInfo.BMStr;
-    unsigned AlignPad = ((KeyStr.length() + 7) & (~7u)) - KeyStr.length();
-    if (AlignPad != 0)
-      KeyStr.append(AlignPad, '0');
-    std::string BitMapName = ".cj.bitmap.";
-    static constexpr char Hex[] = "0123456789abcdef";
-    for (unsigned I = 0; I < KeyStr.length(); I += 8) {
-      uint8_t Byte = 0;
-      for (unsigned B = 0; B < 8; ++B)
-        if (KeyStr[I + B] == '1')
-          Byte |= static_cast<uint8_t>(1u << B);
-      BitMapName.push_back(Hex[Byte >> 4]);
-      BitMapName.push_back(Hex[Byte & 0xf]);
-    }
-
-    Type *DstType = Type::getInt8PtrTy(C);
-    Constant *BitMapGV =
-        GCInfo.getOrInsertBitMap(Info.BMInfo.BMStr, DstType, BitMapName);
-    assert(BitMapGV && "BitMapGV get or insert fail");
-    return BitMapGV;
   }
 };
 
@@ -4641,13 +4566,18 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
       EnableTaggedPointer && !TT.isArch32Bit() && !CangjieJIT;
   const bool UseGCFastPath = EnableGCFastPath && !TT.isArch32Bit();
 
+  CJStructTypeGCInfo GCInfo(*F.getParent());
   SetVector<CallInst *> Barriers;
   SetVector<GCStatepointInst *> News;
   SetVector<GCStatepointInst *> Safepoints;
 
   for (BasicBlock &BB : F) {
     for (Instruction &I : llvm::make_early_inc_range(BB)) {
-      if (isCJBarrier(&I))
+      auto *CI = dyn_cast<IntrinsicInst>(&I);
+      if (CI && CI->getIntrinsicID() == Intrinsic::cj_maybe_local_write_struct) {
+        lowerCJMaybeLocalWriteStruct(*CI, GCInfo);
+        Changed = true;
+      } else if (isCJBarrier(&I))
         Barriers.insert(cast<CallInst>(&I));
       else if (UseGCFastPath && isNewObj(&I))
         News.insert(cast<GCStatepointInst>(&I));

@@ -128,6 +128,8 @@ public:
   ~CJStructTypeGCInfo() = default;
 
   TypeGCInfo &getOrInsertTypeGCInfo(StructType *ST, bool IsArrayType = false);
+  Constant *getOrInsertStructBarrierGCTib(const CallBase &Call,
+                                         StringRef PassName);
 
 private:
   bool isReferenceType(Type *T) {

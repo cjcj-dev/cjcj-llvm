@@ -159,6 +159,8 @@ const static StdMap<unsigned, RuntimeLoweringInfo> RuntimeMap {
     {Intrinsic::cj_malloc_local_array_generic,
      {"CJ_MCC_NewLocalGenericArray", true}},
     {Intrinsic::cj_maybe_local_write_ref, {"CJ_MCC_MaybeLocalWriteRef", false}},
+    {Intrinsic::cj_maybe_local_write_struct,
+     {"CJ_MCC_MaybeLocalWriteStruct", false}},
     {Intrinsic::cj_maybe_local_write_generic,
      {"CJ_MCC_MaybeLocalWriteGeneric", false}},
     {Intrinsic::cj_demode_write_ref, {"CJ_MCC_DemodeWriteRef", false}}};
@@ -498,6 +500,12 @@ class CJIntrinsicLowering {
 public:
   explicit CJIntrinsicLowering(Module &M)
       : M(M), C(M.getContext()), DL(M.getDataLayout()) {}
+
+  void replaceMaybeLocalWriteStruct(CallInst &Call) {
+    if (!StructGCInfo)
+      StructGCInfo.emplace(M);
+    lowerCJMaybeLocalWriteStruct(Call, *StructGCInfo);
+  }
 
   void replaceWithRuntimeFunc(CallBase *CI, bool GCLeafFunc, bool GCMalloc) {
     CI->setCalledFunction(getOrInsertRuntimeFunc(CI, GCLeafFunc, GCMalloc));
@@ -1152,6 +1160,7 @@ private:
   Module &M;
   LLVMContext &C;
   const DataLayout &DL;
+  Optional<CJStructTypeGCInfo> StructGCInfo;
   SmallVector<CallBase *, 8> DivisionChecks;
   // map intrinsic to runtime API function type.
   DenseMap<StringRef, Function *> RTFuncMap;
@@ -1364,6 +1373,37 @@ private:
   }
 };
 } // namespace
+
+void llvm::lowerCJMaybeLocalWriteStruct(CallInst &Call,
+                                       CJStructTypeGCInfo &GCInfo) {
+  using namespace cangjie;
+  Module &M = *Call.getModule();
+  IRBuilder<> Builder(&Call);
+  Type *RefTy = Builder.getInt8PtrTy(1);
+  Type *SizeTy = M.getDataLayout().getIntPtrType(M.getContext());
+  Constant *GCTib = GCInfo.getOrInsertStructBarrierGCTib(
+      Call, "CJRuntimeLowering");
+  Value *Src = Builder.CreatePointerCast(getSource(&Call), RefTy);
+  Value *Size = Builder.CreateZExtOrTrunc(getSize(&Call), SizeTy);
+  auto *FT = FunctionType::get(
+      Builder.getVoidTy(), {RefTy, RefTy, SizeTy, RefTy, SizeTy, GCTib->getType()},
+      false);
+  StringRef Name = RuntimeMap.at(Intrinsic::cj_maybe_local_write_struct).Name;
+  if (GlobalValue *GV = M.getNamedValue(Name))
+    if (!isa<Function>(GV) || GV->getValueType() != FT)
+      report_fatal_error("incompatible Cangjie runtime declaration: " + Name,
+                         false);
+  Function *Callee = M.declareCJRuntimeFunc(Name, FT, /*GCLeafFunc=*/true);
+  // A declaration in the input module may not carry the leaf attribute yet.
+  Callee->addFnAttr("gc-leaf-function");
+
+  SmallVector<OperandBundleDef, 1> Bundles;
+  Call.getOperandBundlesAsDefs(Bundles);
+  Builder.CreateCall(Callee, {getBaseObj(&Call), getDest(&Call), Size, Src, Size,
+                              GCTib},
+                     Bundles);
+  Call.eraseFromParent();
+}
 
 bool llvm::cjIntrinsicLowersToSafepointCapableCall(Intrinsic::ID ID) {
   auto Runtime = RuntimeMap.find(ID);
@@ -1702,6 +1742,10 @@ static bool runtimeLoweringFunc(Function &F, CJIntrinsicLowering &Lowering) {
       break;
     case Intrinsic::cj_invoke_gc:
       Lowering.replaceWithRuntimeFunc(CI, false, false);
+      Changed = true;
+      break;
+    case Intrinsic::cj_maybe_local_write_struct:
+      Lowering.replaceMaybeLocalWriteStruct(*cast<CallInst>(CI));
       Changed = true;
       break;
     case Intrinsic::cj_maybe_local_write_ref:

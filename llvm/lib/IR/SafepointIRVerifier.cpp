@@ -1219,7 +1219,8 @@ bool llvm::isSafepointCall(CallBase *CB) {
     return true;
   }
   Intrinsic::ID IID = CB->getIntrinsicID();
-  if (isCJWriteBarrierIntrinsic(IID) ||
+  if (IID == Intrinsic::cj_maybe_local_write_struct ||
+      isCJWriteBarrierIntrinsic(IID) ||
       isCJMemcpyIntrinsic(IID) ||
       isCJAtomicIntrinsic(IID)) {
     return false;

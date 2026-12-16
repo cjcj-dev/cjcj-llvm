@@ -17,6 +17,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Triple.h"
 
+#include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -350,6 +351,84 @@ Type *llvm::getCJPointeeType(const Value *V, const Instruction *Site) {
     }
   }
   return getCJTypedPointeeType(cast<PointerType>(V->getType()));
+}
+
+// Recover the complete named record from native stack or global storage.
+// All native operands must agree on the layout and the full copy size.
+static StructType *getCopiedStructType(const CallBase &Call) {
+  using namespace cangjie;
+  const DataLayout &DL = Call.getModule()->getDataLayout();
+  auto *Size = dyn_cast<ConstantInt>(getSize(&Call));
+  if (!Size)
+    return nullptr;
+  StructType *Found = nullptr;
+  for (Value *Arg : {getSource(&Call), getDest(&Call)}) {
+    if (Arg->getType()->getPointerAddressSpace() != 0)
+      continue;
+    const Value *Base = Arg->stripPointerCasts();
+    Type *Ty = nullptr;
+    if (auto *AI = dyn_cast<AllocaInst>(Base))
+      Ty = AI->isArrayAllocation() ? nullptr : AI->getAllocatedType();
+    else if (auto *GV = dyn_cast<GlobalVariable>(Base))
+      Ty = GV->getValueType();
+    auto *Cand = dyn_cast_or_null<StructType>(Ty);
+    if (!Cand || !Cand->hasName() || !Cand->isSized())
+      return nullptr;
+    TypeSize Bytes = DL.getTypeAllocSize(Cand);
+    if (Bytes.isScalable() || Size->getValue() != Bytes.getFixedSize() ||
+        (Found && Found != Cand))
+      return nullptr;
+    Found = Cand;
+  }
+  return Found;
+}
+
+Constant *CJStructTypeGCInfo::getOrInsertStructBarrierGCTib(
+    const CallBase &Call, StringRef PassName) {
+  StructType *ST = nullptr;
+  if (const MDNode *MD = Call.getMetadata(LLVMContext::MD_cj_agg)) {
+    ST = getCJLayoutStructType(MD);
+    if (!ST)
+      report_fatal_error(PassName + ": malformed AggType", false);
+    if (!ST->isSized())
+      report_fatal_error(PassName + ": unsized AggType", false);
+  }
+
+  // A non-static barrier can omit AggType when the copied operands prove
+  // a concrete struct layout of the barrier's size.
+  if (!ST) {
+    ST = getCopiedStructType(Call);
+    if (!ST) {
+      report_fatal_error(PassName + ": missing AggType of '" +
+                             Call.getCalledFunction()->getName() + "' in '" +
+                             Call.getFunction()->getName() +
+                             "', and the copy does not prove a struct layout "
+                             "of its size",
+                         /*gen_crash_diag=*/false);
+    }
+  }
+
+  auto &Info = getOrInsertTypeGCInfo(ST);
+  std::string KeyStr = Info.BMInfo.BMStr;
+  unsigned AlignPad = ((KeyStr.length() + 7) & (~7u)) - KeyStr.length();
+  if (AlignPad != 0)
+    KeyStr.append(AlignPad, '0');
+  std::string BitMapName = ".cj.bitmap.";
+  static constexpr char Hex[] = "0123456789abcdef";
+  for (unsigned I = 0; I < KeyStr.length(); I += 8) {
+    uint8_t Byte = 0;
+    for (unsigned B = 0; B < 8; ++B)
+      if (KeyStr[I + B] == '1')
+        Byte |= static_cast<uint8_t>(1u << B);
+    BitMapName.push_back(Hex[Byte >> 4]);
+    BitMapName.push_back(Hex[Byte & 0xf]);
+  }
+
+  Type *DstType = Type::getInt8PtrTy(M.getContext());
+  Constant *BitMapGV =
+      getOrInsertBitMap(Info.BMInfo.BMStr, DstType, BitMapName);
+  assert(BitMapGV && "BitMapGV get or insert fail");
+  return BitMapGV;
 }
 
 TypeGCInfo &CJStructTypeGCInfo::getOrInsertTypeGCInfo(StructType *ST,

@@ -163,6 +163,7 @@ static constexpr StringLiteral PrivateRuntimeABI[] = {
     "CJ_MCC_IsWrapperClassForAutoEnv",
     "CJ_MCC_MaybeLocalWriteGeneric",
     "CJ_MCC_MaybeLocalWriteRef",
+    "CJ_MCC_MaybeLocalWriteStruct",
     "CJ_MCC_MonitorNotify",
     "CJ_MCC_MonitorNotifyAll",
     "CJ_MCC_MonitorWait",
@@ -293,6 +294,7 @@ static bool isCangjiePrivateIntrinsic(Intrinsic::ID ID) {
   switch (ID) {
   case Intrinsic::cj_gcwrite_ref:
   case Intrinsic::cj_gcwrite_struct:
+  case Intrinsic::cj_maybe_local_write_struct:
   case Intrinsic::cj_gcwrite_static_ref:
   case Intrinsic::cj_gcwrite_static_struct:
   case Intrinsic::cj_gcread_ref:

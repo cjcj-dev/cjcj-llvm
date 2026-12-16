@@ -1954,7 +1954,8 @@ bool StructLiveAnalysis::visitMemoryIntrinsic(
     return true;
   }
   // cj.gcwrite.struct(AS(1) *basePtr, AS(1) *dstPtr, anyAS *srcPtr, size)
-  case Intrinsic::cj_gcwrite_struct: {
+  case Intrinsic::cj_gcwrite_struct:
+  case Intrinsic::cj_maybe_local_write_struct: {
     uint64_t MemSize = getConstantMemorySize(getSize(II));
     addGCFieldsByMemory(getSource(II), AllocaUses, MemSize);
     return true;
