@@ -33,6 +33,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
@@ -168,28 +169,17 @@ bool findAllocaInsts(Value *V, SetVector<Value *> &BaseSet, bool HasArg) {
 }
 } // end namespace llvm
 
-static void
-prepareStructData(Function &F, SetVector<Value *> &AllStructs,
-                  SmallSetVector<Value *, 8> &CallStructSet,
-                  MapVector<Value *, Instruction *> &StructToMemsetMap,
-                  SmallSet<Value *, 8> &InsertedMemset) {
+static void collectCallStructs(Function &F, const SetVector<Value *> &Structs,
+                               SmallPtrSetImpl<Value *> &CallStructs) {
   for (auto &I : instructions(F)) {
-    if (auto MI = dyn_cast<MemSetInst>(&I)) {
-      Value *Base = findMemoryBasePointer(MI->getArgOperand(0));
-      if (InsertedMemset.contains(MI) && AllStructs.count(Base)) {
-        StructToMemsetMap[Base] = MI;
-      }
-    }
-    if (auto CB = dyn_cast<CallBase>(&I)) {
-      if (isa<IntrinsicInst>(CB))
-        continue;
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || isa<IntrinsicInst>(CB))
+      continue;
 
-      for (unsigned ArgIdx = 0; ArgIdx < CB->arg_size(); ++ArgIdx) {
-        Value *Base = findMemoryBasePointer(CB->getArgOperand(ArgIdx));
-        if (AllStructs.count(Base)) {
-          CallStructSet.insert(Base);
-        }
-      }
+    for (Value *Arg : CB->args()) {
+      Value *Base = findMemoryBasePointer(Arg);
+      if (Structs.count(Base))
+        CallStructs.insert(Base);
     }
   }
 }
@@ -285,111 +275,135 @@ static Optional<GCWrite> getGCWrite(Instruction &I, const DataLayout &DL,
   return Write;
 }
 
-using StructDefineTy = MapVector<Value *, SetVector<Instruction *>>;
-static void computeStructDefineSet(BasicBlock &BB, StructDefineTy &StructDefs,
-                                   AllocaAnalysisData &AllocaData) {
-  const DataLayout &DL = BB.getModule()->getDataLayout();
-  for (Instruction &I : BB) {
-    auto Write = getGCWrite(I, DL, /*RequireZero=*/false);
-    if (!Write || !AllocaData.Structs.count(Write->AI))
-      continue;
-    const auto &Layout = AllocaData.StructLayoutGCPtrMap[Write->AI];
-    if (coversAllGCFields(*Write, Layout, DL.getPointerSize(1)))
-      StructDefs[Write->AI].insert(&I);
+static bool isGCInitializingWrite(const Instruction &I, const DataLayout &DL) {
+  if (auto *SI = dyn_cast<StoreInst>(&I)) {
+    const Value *V = SI->getValueOperand();
+    auto *C = dyn_cast<ConstantInt>(V);
+    bool ZeroFill = C && C->isZero() && DL.typeSizeEqualsStoreSize(V->getType());
+    return SI->isSimple() && !isa<UndefValue>(V) &&
+           (isGCPointerType(V->getType()) || ZeroFill);
   }
+  if (auto *MI = dyn_cast<MemSetInst>(&I)) {
+    auto *Byte = dyn_cast<ConstantInt>(MI->getValue());
+    auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+    return !MI->isVolatile() && Byte && Byte->isZero() && Len &&
+           Len->getValue().getActiveBits() <= 64;
+  }
+  return false;
 }
 
-// Some redundant memsets can be deleted after liveness variable analysis.
-static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
-                                PostDominatorTree &PostDT,
-                                AllocaAnalysisData &AllocaData,
-                                SmallSet<Value *, 8> &InsertedMemset,
-                                SmallSet<Value *, 8> &StackPointeeObjects) {
-  SetVector<Value *> &AllStructs = AllocaData.Structs;
-  if (InsertedMemset.empty() || AllStructs.empty()) {
+// An incoming argument cannot refer to this invocation's fresh stack object.
+// Only trust a non-volatile memcpy of the whole object from that argument.
+static bool isFullObjectArgumentCopy(const Instruction &I, const AllocaInst &AI,
+                                     uint64_t ObjectSize) {
+  auto *Copy = dyn_cast<MemCpyInst>(&I);
+  if (!Copy || Copy->isVolatile() ||
+      Copy->getRawDest()->stripPointerCasts() != &AI ||
+      getConstantMemorySize(Copy->getLength()) != ObjectSize)
+    return false;
+
+  const Value *Src = Copy->getRawSource();
+  while (auto *BC = dyn_cast<BitCastOperator>(Src))
+    Src = BC->getOperand(0);
+  return isa<Argument>(Src);
+}
+
+// The layout map enumerates structs and arrays recursively. GC vector lanes
+// have no entries, so we cannot prove coverage for a layout containing them.
+static bool hasKnownGCLayout(Type *Ty) {
+  if (auto *ST = dyn_cast<StructType>(Ty))
+    return llvm::all_of(ST->elements(), hasKnownGCLayout);
+  if (auto *AT = dyn_cast<ArrayType>(Ty))
+    return hasKnownGCLayout(AT->getElementType());
+  return !Ty->isVectorTy() || !containsGCPtrType(Ty);
+}
+
+static bool isOutsideObject(const Value *Ptr, const AllocaInst &AI) {
+  const Value *Base = getUnderlyingObject(Ptr);
+  return Base != &AI && isa<GlobalVariable, AllocaInst>(Base);
+}
+
+static bool canSkipBeforeGCSlotOverwrite(const Instruction &I,
+                                         const AllocaInst &AI) {
+  if (auto *Copy = dyn_cast<MemTransferInst>(&I))
+    return isOutsideObject(Copy->getRawSource(), AI);
+  if (auto *Load = dyn_cast<LoadInst>(&I))
+    return isOutsideObject(Load->getPointerOperand(), AI);
+  if (isa<DbgInfoIntrinsic>(I))
+    return true;
+  if (auto *CB = dyn_cast<CallBase>(&I)) {
+    // This intrinsic is a GC leaf and reads only its argument's memory.
+    auto *II = dyn_cast<IntrinsicInst>(CB);
+    return II && II->getIntrinsicID() == Intrinsic::cj_gcread_static_ref &&
+           II->onlyAccessesArgMemory() && !II->mayWriteToMemory() &&
+           isOutsideObject(II->getArgOperand(0), AI);
+  }
+  return !I.mayReadFromMemory();
+}
+
+static bool areGCSlotsOverwritten(MemSetInst &Init, AllocaInst &AI,
+                                  const MapVector<uint64_t, bool> &Layout,
+                                  const DataLayout &DL) {
+  auto *ST = dyn_cast<StructType>(AI.getAllocatedType());
+  if (!ST || AI.isArrayAllocation() || !hasKnownGCLayout(ST))
+    return false;
+  uint64_t ObjectSize = DL.getStructLayout(ST)->getSizeInBytes();
+  if (getConstantMemorySize(Init.getLength()) != ObjectSize)
+    return false;
+
+  SmallVector<uint64_t, 8> Pending;
+  for (const auto &Field : Layout)
+    if (Field.second)
+      Pending.push_back(Field.first);
+  if (Pending.empty())
+    return false;
+
+  // Walk in program order within this lifetime and basic block. Each write
+  // must cover the full width of a slot before a read or safepoint observes it.
+  unsigned SlotSize = DL.getPointerSize(1);
+  for (Instruction *I = Init.getNextNode(); I; I = I->getNextNode()) {
+    if (isGCInitializingWrite(*I, DL)) {
+      auto Write = getGCWrite(*I, DL, /*RequireZero=*/false);
+      if (!Write || Write->AI != &AI)
+        continue;
+      llvm::erase_if(Pending, [&](uint64_t Field) {
+        return Write->covers(Field, SlotSize);
+      });
+      if (Pending.empty())
+        return true;
+    } else if (isFullObjectArgumentCopy(*I, AI, ObjectSize)) {
+      return true;
+    } else if (!canSkipBeforeGCSlotOverwrite(*I, AI)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+static void eliminateDeadMemset(Function &F, const AllocaAnalysisData &Data,
+                                const SmallSet<Value *, 8> &InsertedMemset,
+                                const SmallSet<Value *, 8> &StackPointeeObjects) {
+  if (InsertedMemset.empty() || Data.Structs.empty())
     return;
-  }
 
-  SmallSetVector<Value *, 8> CallStructSet;
-  MapVector<Value *, Instruction *> StructToMemsetMap;
-  prepareStructData(F, AllStructs, CallStructSet, StructToMemsetMap,
-                    InsertedMemset);
-
-  if (StructToMemsetMap.empty())
-    return;
-
-  // record map <Struct, Set<Struct Defines>>
-  MapVector<Value *, SetVector<Instruction *>> StructDefs;
-
-  for (BasicBlock &BB : F) {
-    if (!StructLives.KillSet[&BB].empty()) {
-      computeStructDefineSet(BB, StructDefs, AllocaData);
-    }
-  }
-
-  SmallSetVector<Instruction *, 8> DeadMemsets;
-  SmallSetVector<Value *, 8> RecordAIs;
-
-  for (auto &P : StructDefs) {
-    Value *V = P.first;
-    // The zero initializer of a stack pointee is required for GC safety: the
-    // object is reported live at safepoints because another stack object
-    // references it, so a safepoint between the memset and a post-dominating
-    // redefinition would scan uninitialized memory.  Never delete it.
-    if (StackPointeeObjects.count(V))
+  SmallPtrSet<Value *, 8> CallStructs;
+  collectCallStructs(F, Data.Structs, CallStructs);
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  SmallVector<MemSetInst *, 8> DeadMemsets;
+  for (Value *V : InsertedMemset) {
+    auto *MI = cast<MemSetInst>(V);
+    auto *AI = dyn_cast<AllocaInst>(MI->getRawDest()->stripPointerCasts());
+    // Stack pointees can be reported live through another stack object.
+    if (!AI || StackPointeeObjects.count(AI) || CallStructs.count(AI))
       continue;
-    // If this AI does not have memset, or as the parameter of the call
-    // instruction.do nothing.
-    if (!StructToMemsetMap.count(V) || CallStructSet.count(V))
-      continue;
-
-    assert(P.second.size() > 0 && "The AI has no definition point!");
-    // If the AI definition point is only memset, do nothing.
-    if (P.second.size() == 1)
-      continue;
-
-    Instruction *MI = StructToMemsetMap[V];
-    bool CanDominate = true;
-    for (auto Def : P.second) {
-      // If the define point cannot post-dominates the memset inst, we need
-      // this memset inst.
-      if (Def != MI && !PostDT.dominates(Def, MI)) {
-        CanDominate = false;
-        break;
-      }
-    }
-
-    // A later definition can post-dominate a safepoint that still reports
-    // the original slot. Require an overwrite before any possible observer.
-    bool Overwritten = false;
-    if (CanDominate) {
-      for (Instruction *I = MI->getNextNode(); I; I = I->getNextNode()) {
-        if (P.second.count(I) && !I->mayReadFromMemory()) {
-          Overwritten = true;
-          break;
-        }
-        if (isa<CallBase>(I) || I->mayReadFromMemory())
-          break;
-      }
-    }
-    if (Overwritten) {
-      DeadMemsets.insert(MI);
-      RecordAIs.insert(V);
-    }
+    auto Layout = Data.StructLayoutGCPtrMap.find(AI);
+    if (Layout != Data.StructLayoutGCPtrMap.end() &&
+        areGCSlotsOverwritten(*MI, *AI, Layout->second, DL))
+      DeadMemsets.push_back(MI);
   }
-
-#ifndef NDEBUG
-  if (RecordAIs.size() > 0) {
-    LLVM_DEBUG(dbgs() << "Statepoint-print: Memset Opt\n");
-    LLVM_DEBUG(dbgs() << "  Function: " << F.getName() << "\n");
-    LLVM_DEBUG(dbgs() << "  Number of optimized memsets: " << RecordAIs.size()
-                      << "\n");
-    for (auto V : RecordAIs)
-      LLVM_DEBUG(dbgs() << "    " << *V << "\n");
-  }
-#endif
-
-  for (Instruction *MI : DeadMemsets) {
+  for (MemSetInst *MI : DeadMemsets) {
+    LLVM_DEBUG(dbgs() << "Statepoint-print: Removing redundant memset in "
+                      << F.getName() << ": " << *MI << '\n');
     MI->eraseFromParent();
   }
 }
@@ -794,7 +808,7 @@ void StructLiveAnalysis::insertInitializerAfterLifetime(Value *V,
     CallInst *Call = IRB.CreateMemSet(CI->getArgOperand(1), IRB.getInt8(0),
                                      Size, Align(8), false);
     Call->setDebugLoc(CI->getDebugLoc());
-    InsertedMemset.insert(CI);
+    InsertedMemset.insert(Call);
   } else if (AllocaType->isPointerTy()) {
     StoreInst *SI = IRB.CreateStore(
         ConstantPointerNull::get(cast<PointerType>(AllocaType)), AI);
@@ -2422,8 +2436,8 @@ void LivenessData::computeGCFieldLiveness(
 
   // Eliminate dead cjmemset. Only works at O2, because cjdb needs it at O0.
   if (OptLevel == 2) {
-    eliminateDeadMemset(StructLA.Data, F, PostDT, AllocaData,
-                        StructLA.InsertedMemset, StructLA.StackPointeeObjects);
+    eliminateDeadMemset(F, AllocaData, StructLA.InsertedMemset,
+                        StructLA.StackPointeeObjects);
   }
 }
 

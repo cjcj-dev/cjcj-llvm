@@ -25,7 +25,6 @@
 namespace llvm {
 
 class DominatorTree;
-class PostDominatorTree;
 class Function;
 class Module;
 class TargetTransformInfo;
@@ -35,8 +34,8 @@ struct CJRewriteStatepoint : public PassInfoMixin<CJRewriteStatepoint> {
   CJRewriteStatepoint(unsigned OptLevel = 0) : OptLevel(OptLevel) {};
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 
-  bool runOnFunction(Function &F, DominatorTree &, PostDominatorTree &,
-                     TargetTransformInfo &, const TargetLibraryInfo &);
+  bool runOnFunction(Function &F, DominatorTree &, TargetTransformInfo &,
+                     const TargetLibraryInfo &);
   unsigned OptLevel;
 };
 

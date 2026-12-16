@@ -24,7 +24,6 @@
 #include "llvm/ADT/Triple.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
-#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
@@ -155,10 +154,9 @@ PreservedAnalyses CJRewriteStatepoint::run(Module &M,
       continue;
 
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
-    auto &PostDT = FAM.getResult<PostDominatorTreeAnalysis>(F);
     auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
     auto &TLI = FAM.getResult<TargetLibraryAnalysis>(F);
-    Changed |= runOnFunction(F, DT, PostDT, TTI, TLI);
+    Changed |= runOnFunction(F, DT, TTI, TLI);
   }
 
   M.addModuleFlag(Module::Warning, "HasRewrittenStatepoint", true);
@@ -221,10 +219,8 @@ public:
       const TargetLibraryInfo &TLI =
           getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F);
       auto &DT = getAnalysis<DominatorTreeWrapperPass>(F).getDomTree();
-      auto &PostDT =
-          getAnalysis<PostDominatorTreeWrapperPass>(F).getPostDomTree();
 
-      Changed |= Impl.runOnFunction(F, DT, PostDT, TTI, TLI);
+      Changed |= Impl.runOnFunction(F, DT, TTI, TLI);
     }
 
     M.addModuleFlag(Module::Warning, "HasRewrittenStatepoint", true);
@@ -243,7 +239,6 @@ public:
     // We add and rewrite a bunch of instructions, but don't really do much
     // else.  We could in theory preserve a lot more analyses here.
     AU.addRequired<DominatorTreeWrapperPass>();
-    AU.addRequired<PostDominatorTreeWrapperPass>();
     AU.addRequired<TargetTransformInfoWrapperPass>();
     AU.addRequired<TargetLibraryInfoWrapperPass>();
   }
@@ -2634,7 +2629,6 @@ normalizeUndefOrPoisonInLiveValues(ArrayRef<SafepointRecord> Records) {
 }
 
 static bool insertParsePoints(Function &F, DominatorTree &DT,
-                              PostDominatorTree &PostDT,
                               TargetTransformInfo &TTI,
                               SmallVectorImpl<CallBase *> &ToUpdate,
                               DefiningValueMapTy &DVCache,
@@ -2674,7 +2668,7 @@ static bool insertParsePoints(Function &F, DominatorTree &DT,
   SmallVector<SafepointRecord, 64> Records(ToUpdate.size());
 
   // Prepare records for Liveness Variable Analysis
-  LivenessData Data(F, DT, PostDT, OptLevel, AllocaData, ToUpdate);
+  LivenessData Data(F, DT, OptLevel, AllocaData, ToUpdate);
 
   // A) Identify all gc pointers which are statically live at the given call
   // site.
@@ -3148,7 +3142,6 @@ static bool markReceiverField(GetElementPtrInst &GEP, const DataLayout &DL) {
 }
 
 bool CJRewriteStatepoint::runOnFunction(Function &F, DominatorTree &DT,
-                                        PostDominatorTree &PostDT,
                                         TargetTransformInfo &TTI,
                                         const TargetLibraryInfo &TLI) {
   assert(!F.isDeclaration() && !F.empty() &&
@@ -3308,7 +3301,7 @@ bool CJRewriteStatepoint::runOnFunction(Function &F, DominatorTree &DT,
   IsKnownBaseMapTy KnownBases;
 
   if (!ParsePointNeeded.empty())
-    MadeChange |= insertParsePoints(F, DT, PostDT, TTI, ParsePointNeeded,
+    MadeChange |= insertParsePoints(F, DT, TTI, ParsePointNeeded,
                                     DVCache, KnownBases, OptLevel);
 
   return MadeChange;

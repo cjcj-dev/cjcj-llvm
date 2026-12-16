@@ -907,6 +907,11 @@ public:
       NewInstInsertBB = PreHeader;
   }
 
+  // Recompute field escape relationships for objects promoted on an earlier
+  // CGSCC visit using the same edge semantics as heap allocations.
+  NewLocation(AllocaInst *AI, unsigned LoopDepth)
+      : ObjectLocation(NewLoc, AI, AI->getFunction(), LoopDepth) {}
+
   bool isNew() const override { return true; }
 
   int EscapeEdge(ObjectLocation &Src, int Path) override {
@@ -1100,6 +1105,22 @@ public:
       }
     }
     MayReplaceObjectNum = AllLocations.size() - ArgsObjectNum;
+
+    for (Function *Func : SCCFunctions) {
+      LoopInfo &LI = LookupLoopInfo(*Func);
+      for (BasicBlock &BB : *Func) {
+        for (Instruction &I : BB) {
+          auto *AI = dyn_cast<AllocaInst>(&I);
+          if (!AI || !AI->getMetadata("ea_val"))
+            continue;
+          auto *Loc = new NewLocation(AI, LI.getLoopDepth(&BB));
+          AllLocations.push_back(Loc);
+          ValueToLocMap[AI] = Loc;
+          enqueueUsers(AI);
+        }
+      }
+    }
+    ObjectLocationsEnd = AllLocations.size();
 
 #ifndef NDEBUG
     doPrintFuncObjects(AllLocations);
@@ -1526,6 +1547,7 @@ public:
         visitMemCpyOrMove(I);
         return;
       case Intrinsic::memset:
+      case Intrinsic::cj_memset: // Initializes previously promoted objects.
       case Intrinsic::lifetime_start:
       case Intrinsic::lifetime_end:
         return;
@@ -1618,6 +1640,10 @@ private:
   unsigned ArgsObjectNum = 0;
 
   unsigned MayReplaceObjectNum = 0;
+
+  // Parameters, heap allocations and promoted allocas participate in edge
+  // propagation. Only the heap allocation range is eligible for rewriting.
+  unsigned ObjectLocationsEnd = 0;
 
   SmallVector<Instruction *, 8> Queue;
 
@@ -1820,7 +1846,7 @@ private:
     deleteTempLocs();
 
     SmallVector<ObjectLocation *, 8> EscapedLoc;
-    for (unsigned i = 0; i < ArgsObjectNum + MayReplaceObjectNum; i++) {
+    for (unsigned i = 0; i < ObjectLocationsEnd; i++) {
       EscapedLoc.push_back(AllLocations[i]);
     }
     if (HeapLoc != nullptr) {
@@ -1841,12 +1867,12 @@ private:
     // These locations may have interdependent relationships. To minimize
     // compilation time as much as possible, nodes with fewer reachable edges
     // need to be processed first
-    llvm::sort(AllLocations.begin() + ArgsObjectNum + MayReplaceObjectNum,
+    llvm::sort(AllLocations.begin() + ObjectLocationsEnd,
                AllLocations.end(), [](ObjectLocation *L, ObjectLocation *R) {
                  return L->EdgesSet.size() < R->EdgesSet.size();
                });
-    for (unsigned Index = ArgsObjectNum + MayReplaceObjectNum;
-         Index < AllLocations.size(); Index++) {
+    for (unsigned Index = ObjectLocationsEnd; Index < AllLocations.size();
+         Index++) {
       ObjectLocation *CurLoc = AllLocations[Index];
       CurLoc->passEdges(true);
       AllLocations[Index] = nullptr;
@@ -3646,6 +3672,7 @@ public:
         visitMemCpyOrMove(CI);
         return;
       case Intrinsic::memset:
+      case Intrinsic::cj_memset:
       case Intrinsic::lifetime_start:
       case Intrinsic::lifetime_end:
         return;

@@ -20,7 +20,6 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Analysis/PostDominators.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
@@ -397,17 +396,16 @@ private:
 struct LivenessData {
   Function &F;
   DominatorTree &DT;
-  PostDominatorTree &PostDT;
   unsigned OptLevel;
   AllocaAnalysisData &AllocaData;
   SmallVectorImpl<CallBase *> &ToUpdate;
   GCLiveAnalysis *GCLA = nullptr;
 
-  LivenessData(Function &F, DominatorTree &DT, PostDominatorTree &PostDT,
-               unsigned OptLevel, AllocaAnalysisData &AllocaData,
+  LivenessData(Function &F, DominatorTree &DT, unsigned OptLevel,
+               AllocaAnalysisData &AllocaData,
                SmallVectorImpl<CallBase *> &ToUpdate)
-      : F(F), DT(DT), PostDT(PostDT), OptLevel(OptLevel),
-        AllocaData(AllocaData), ToUpdate(ToUpdate) {
+      : F(F), DT(DT), OptLevel(OptLevel), AllocaData(AllocaData),
+        ToUpdate(ToUpdate) {
     GCLA = new GCLiveAnalysis(F, DT);
   }
 
