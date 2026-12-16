@@ -16,6 +16,7 @@
 #include "llvm/Transforms/IPO/CJPartialEscapeAnalysis.h"
 
 #include "queue"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -28,6 +29,7 @@
 #include "llvm/Analysis/LazyCallGraph.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -151,6 +153,113 @@ static bool nativeStackLayoutFits(const Module &M, Type *LayoutType,
   const StructLayout *SL = M.getDataLayout().getStructLayout(Natural);
   return SL->getElementOffset(1) >= ObjectHeadSize &&
          SL->getSizeInBytes() >= AllocaSize;
+}
+
+// Collect the byte ranges of every scalar leaf of Ty placed at Offset.
+// Padding is not part of any leaf, so it is neither required nor reported.
+static bool collectLeafRanges(const DataLayout &DL, Type *Ty, uint64_t Offset,
+                              SmallVectorImpl<std::pair<uint64_t, uint64_t>> &R) {
+  const unsigned MaxLeaves = 64;
+  if (auto *ST = dyn_cast<StructType>(Ty)) {
+    const StructLayout *SL = DL.getStructLayout(ST);
+    for (unsigned I = 0, E = ST->getNumElements(); I != E; ++I)
+      if (!collectLeafRanges(DL, ST->getElementType(I),
+                             Offset + SL->getElementOffset(I), R))
+        return false;
+    return true;
+  }
+  if (auto *AT = dyn_cast<ArrayType>(Ty)) {
+    if (AT->getNumElements() > MaxLeaves)
+      return false;
+    uint64_t Stride = DL.getTypeAllocSize(AT->getElementType()).getFixedSize();
+    for (uint64_t I = 0, E = AT->getNumElements(); I != E; ++I)
+      if (!collectLeafRanges(DL, AT->getElementType(), Offset + I * Stride, R))
+        return false;
+    return true;
+  }
+  if (!Ty->isSized() || isa<ScalableVectorType>(Ty) || R.size() >= MaxLeaves)
+    return false;
+  uint64_t Size = DL.getTypeStoreSize(Ty).getFixedSize();
+  if (Size != 0)
+    R.push_back({Offset, Offset + Size});
+  return true;
+}
+
+// Return true if every payload field of the object allocated by NewObj is
+// overwritten by simple stores in NewObj's block before any instruction that
+// may read memory, call, or leak the object. Such an object never observes
+// the contents of a previous loop iteration, so its zeroing can stay hoisted
+// to the loop preheader even when a callee may have modified its fields: no
+// safepoint and no read can see a payload byte that was not rewritten in the
+// current iteration.
+static bool isPayloadFullyReinitialized(CallBase *NewObj) {
+  Function *Callee = NewObj->getCalledFunction();
+  if (!Callee || !Callee->getName().isCangjieNewObjFunction())
+    return false;
+  GlobalVariable *Klass = getNewKlass(NewObj);
+  if (!Klass)
+    return false;
+  StructType *ST = getTypeLayoutType(Klass);
+  if (!ST || !ST->isSized())
+    return false;
+  Module &M = *NewObj->getModule();
+  const DataLayout &DL = M.getDataLayout();
+  const uint64_t Head = getObjectHeadSize(M);
+  const uint64_t PayloadSize = DL.getTypeAllocSize(ST).getFixedSize();
+  SmallVector<std::pair<uint64_t, uint64_t>, 16> Leaves;
+  if (!collectLeafRanges(DL, ST, 0, Leaves))
+    return false;
+  if (Leaves.empty())
+    return true;
+  BitVector Pending(PayloadSize);
+  for (auto &L : Leaves) {
+    if (L.second > PayloadSize)
+      return false;
+    Pending.set(L.first, L.second);
+  }
+  auto IsDerivedFromObj = [NewObj](const Value *V) {
+    if (!V->getType()->isPtrOrPtrVectorTy())
+      return false;
+    SmallVector<const Value *, 4> Objs;
+    getUnderlyingObjects(V, Objs, nullptr, 0);
+    return llvm::any_of(Objs, [NewObj](const Value *O) {
+      return O == NewObj ||
+             (!isa<Constant>(O) && !isa<Argument>(O) && !isa<CallBase>(O) &&
+              !isa<LoadInst>(O) && !isa<AllocaInst>(O));
+    });
+  };
+  for (Instruction *I = NewObj->getNextNode(); I; I = I->getNextNode()) {
+    if (isa<DbgInfoIntrinsic>(I))
+      continue;
+    if (auto *SI = dyn_cast<StoreInst>(I)) {
+      if (!SI->isSimple() || IsDerivedFromObj(SI->getValueOperand()))
+        return false;
+      Value *Ptr = SI->getPointerOperand();
+      APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+      const Value *Base = Ptr->stripAndAccumulateConstantOffsets(
+          DL, Off, /*AllowNonInbounds=*/true);
+      if (Base != NewObj) {
+        // A store through an unknown pointer cannot read the object.
+        if (IsDerivedFromObj(Ptr))
+          return false;
+        continue;
+      }
+      uint64_t Size =
+          DL.getTypeStoreSize(SI->getValueOperand()->getType()).getFixedSize();
+      if (Off.isNegative() || Off.getZExtValue() < Head ||
+          Off.getZExtValue() - Head + Size > PayloadSize)
+        return false;
+      uint64_t Begin = Off.getZExtValue() - Head;
+      Pending.reset(Begin, Begin + Size);
+      if (Pending.none())
+        return true;
+      continue;
+    }
+    if (I->isTerminator() || I->mayReadOrWriteMemory() ||
+        I->mayHaveSideEffects() || isa<CallBase>(I) || isa<PHINode>(I))
+      return false;
+  }
+  return false;
 }
 
 void setEscapeMeta(Instruction *I) {
@@ -1213,17 +1322,26 @@ public:
     recordParamEscapeInfos();
     bool Changed = false;
     NonEscapeRewriter Rewriter(CGUpdater, M, RewritePhiIncoming);
+    // Decide where each object is initialized before any rewrite inserts
+    // stores or memsets next to another allocation.
+    SmallVector<std::pair<Instruction *, BasicBlock *>, 8> ToRewrite;
     for (unsigned i = ArgsObjectNum; i < MayReplaceObjectNum + ArgsObjectNum;
          i++) {
       if (!AllLocations[i]->isEscaped()) {
         NewLocation *New = dyn_cast<NewLocation>(AllLocations[i]);
         // Keep initialization at the allocation when its fields are exposed
-        // to a call that could leave modified contents for the next iteration.
-        BasicBlock *InitBB =
-            New->isInfoEscaped() ? nullptr : New->NewInstInsertBB;
-        Rewriter.rewrite(cast<Instruction>(New->Val), InitBB);
-        Changed = true;
+        // to a call that could leave modified contents for the next iteration,
+        // unless every field is overwritten again before it can be observed.
+        BasicBlock *InitBB = New->NewInstInsertBB;
+        if (InitBB && New->isInfoEscaped() &&
+            !isPayloadFullyReinitialized(cast<CallBase>(New->Val)))
+          InitBB = nullptr;
+        ToRewrite.push_back({cast<Instruction>(New->Val), InitBB});
       }
+    }
+    for (auto &R : ToRewrite) {
+      Rewriter.rewrite(R.first, R.second);
+      Changed = true;
     }
 
     Rewriter.setStructAS1Flag();
