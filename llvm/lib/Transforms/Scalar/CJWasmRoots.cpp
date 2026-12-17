@@ -30,7 +30,9 @@
 //   publishes the root of GEP/cast chains. A PHI/select with a non-inbounds or
 //   inttoptr leaf also publishes that leaf's base when the base is an object
 //   start dominating the site or a published PHI selects the corresponding
-//   object start on every incoming edge.
+//   object start on every incoming edge. A direct merge of predecessor-local
+//   derived addresses may receive a synthesized base PHI when every incoming
+//   leaf identifies an object start on its edge.
 // I-BACKEND: this is the last IR pass; only llc follows, and the calls it
 //   introduces are libc/compiler-rt leaves that do not allocate managed memory.
 //
@@ -273,6 +275,17 @@ bool dominatesSite(const DominatorTree &DT, const Value *V,
   return I && DT.dominates(I, At);
 }
 
+bool dominatesEdge(const DominatorTree &DT, const Value *V, BasicBlock *Pred) {
+  if (isa<Argument>(V))
+    return true;
+  auto *I = dyn_cast<Instruction>(V);
+  return I && DT.dominates(I, Pred->getTerminator());
+}
+
+bool published(const BitVector &Pub, unsigned Id) {
+  return Id < Pub.size() && Pub.test(Id);
+}
+
 // SimplifyCFG can sink both an object and its field address into parallel
 // PHIs. An incoming base need only dominate its edge if the published base
 // PHI selects that same object on every edge.
@@ -281,7 +294,7 @@ bool hasPublishedBasePhi(PHINode &Derived, const BitVector &Pub,
   for (PHINode &Base : Derived.getParent()->phis()) {
     unsigned Id = L.indexOf(&Base);
     if (&Base == &Derived || !managed(Base.getType()) || Id == ~0u ||
-        !Pub.test(Id))
+        !published(Pub, Id))
       continue;
     bool Matches = true;
     for (unsigned I = 0; I < Derived.getNumIncomingValues(); ++I) {
@@ -303,8 +316,11 @@ bool hasPublishedBasePhi(PHINode &Derived, const BitVector &Pub,
 // that chain is published at the same site. With DT, a base that is an object
 // start dominating At but no longer live there (its only use is the derived
 // address) is appended to Publish instead: publishing it keeps the object
-// alive (rule 4 stores chain roots, not derived addresses).
-bool mergedLeavesCovered(Value *R, const BitVector &Pub, const RootLiveness &L,
+// alive (rule 4 stores chain roots, not derived addresses). For a direct PHI
+// merge, a predecessor-local base can be represented by a newly created base
+// PHI when all incoming leaves are derived addresses and their object starts
+// dominate their incoming edges.
+bool mergedLeavesCovered(Value *R, BitVector &Pub, RootLiveness &L,
                          const DominatorTree *DT = nullptr,
                          const Instruction *At = nullptr,
                          SmallVectorImpl<unsigned> *Publish = nullptr) {
@@ -312,22 +328,28 @@ bool mergedLeavesCovered(Value *R, const BitVector &Pub, const RootLiveness &L,
     if (hasPublishedBasePhi(*P, Pub, L))
       return true;
 
+  struct ArmValue {
+    Value *V;
+    Value *Merge;
+    BasicBlock *InBB;
+  };
   SmallPtrSet<Value *, 16> Seen;
-  SmallVector<Value *, 16> Work;
+  SmallVector<ArmValue, 16> Work;
   auto Push = [&](Value *M) {
     if (auto *P = dyn_cast<PHINode>(M))
-      for (Value *In : P->incoming_values())
-        Work.push_back(In);
+      for (unsigned I = 0; I < P->getNumIncomingValues(); ++I)
+        Work.push_back({P->getIncomingValue(I), M, P->getIncomingBlock(I)});
     else if (auto *S = dyn_cast<SelectInst>(M)) {
-      Work.push_back(S->getTrueValue());
-      Work.push_back(S->getFalseValue());
+      Work.push_back({S->getTrueValue(), M, nullptr});
+      Work.push_back({S->getFalseValue(), M, nullptr});
     }
   };
   Seen.insert(R);
   Push(R);
   while (!Work.empty()) {
-    Value *V = Work.pop_back_val();
-    if (!Seen.insert(V).second)
+    ArmValue Arm = Work.pop_back_val();
+    Value *V = Arm.V;
+    if (V == R || (Arm.Merge != R && !Seen.insert(V).second))
       continue;
     bool Suspicious = false;
     Value *Cur = V;
@@ -350,10 +372,72 @@ bool mergedLeavesCovered(Value *R, const BitVector &Pub, const RootLiveness &L,
       unsigned Id = L.indexOf(Cur);
       if (Id == ~0u)
         return false;
-      if (!Pub.test(Id)) {
-        if (!DT || !objectStart(Cur) || !dominatesSite(*DT, Cur, At))
-          return false;
-        Publish->push_back(Id);
+      if (!published(Pub, Id)) {
+        if (DT && objectStart(Cur) && dominatesSite(*DT, Cur, At)) {
+          Pub.set(Id);
+          Publish->push_back(Id);
+        } else {
+          // A predecessor-local object can still be covered when this is a
+          // direct arm of R. Materialize the corresponding base PHI so the
+          // object root selected on each edge is published at the join.
+          auto *RP = dyn_cast<PHINode>(R);
+          if (!DT || !RP || Arm.Merge != R || !Arm.InBB ||
+              !objectStart(Cur))
+            return false;
+          PHINode *BasePhi = nullptr;
+          for (PHINode &P : RP->getParent()->phis()) {
+            unsigned PId = L.indexOf(&P);
+            if (&P == RP || !managed(P.getType()) || PId == ~0u)
+              continue;
+            bool Matches = true;
+            for (unsigned I = 0; I < RP->getNumIncomingValues(); ++I) {
+              Value *Leaf = RP->getIncomingValue(I);
+              Value *Base = rootOf(Leaf);
+              if (!objectStart(Base) ||
+                  P.getIncomingValueForBlock(RP->getIncomingBlock(I)) !=
+                      Base) {
+                Matches = false;
+                break;
+              }
+            }
+            if (Matches) {
+              BasePhi = &P;
+              break;
+            }
+            if (published(Pub, PId))
+              return false;
+          }
+          if (BasePhi) {
+            unsigned BaseId = L.indexOf(BasePhi);
+            if (!published(Pub, BaseId)) {
+              Pub.resize(std::max(Pub.size(), BaseId + 1));
+              Pub.set(BaseId);
+              Publish->push_back(BaseId);
+            }
+          }
+          if (!BasePhi) {
+            SmallVector<std::pair<Value *, BasicBlock *>, 8> Bases;
+            for (unsigned I = 0; I < RP->getNumIncomingValues(); ++I) {
+              Value *Leaf = RP->getIncomingValue(I);
+              Value *Base = rootOf(Leaf);
+              bool Derived = Base != Leaf || isa<IntToPtrInst>(Leaf);
+              if (!Derived || !objectStart(Base) ||
+                  !dominatesEdge(*DT, Base, RP->getIncomingBlock(I)))
+                return false;
+              Bases.push_back({Base, RP->getIncomingBlock(I)});
+            }
+            BasePhi = PHINode::Create(RP->getType(), Bases.size(),
+                                      RP->getName() + ".base", &*RP);
+            for (const auto &Base : Bases)
+              BasePhi->addIncoming(Base.first, Base.second);
+            unsigned BaseId = L.Values.size();
+            L.Index[BasePhi] = BaseId;
+            L.Values.push_back(BasePhi);
+            Pub.resize(BaseId + 1);
+            Pub.set(BaseId);
+            Publish->push_back(BaseId);
+          }
+        }
       }
     }
     if (Seen.insert(Cur).second || Cur == V)
@@ -474,7 +558,7 @@ bool emitFrame(Function &F, Constant *RootTop) {
 
   DenseMap<const Value *, SmallVector<SmallVector<unsigned, 4>, 2>> Leaves;
   size_t Capacity = 0;
-  for (const Site &S : Sites) {
+  for (Site &S : Sites) {
     size_t Count = 0;
     for (unsigned Id : S.Pub.set_bits()) {
       Value *V = L.Values[Id];
