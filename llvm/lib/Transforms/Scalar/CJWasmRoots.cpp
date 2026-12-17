@@ -32,7 +32,10 @@
 //   start dominating the site or a published PHI selects the corresponding
 //   object start on every incoming edge. A direct merge of predecessor-local
 //   derived addresses may receive a synthesized base PHI when every incoming
-//   leaf identifies an object start on its edge.
+//   leaf identifies an object start on its edge. An edge whose leaf addresses a
+//   stack-allocated object (an alloca cast to AS1) needs no heap base: the
+//   object is not collected, its bytes are scanned as a range, and the runtime
+//   ignores non-heap slot words; the base PHI then selects that stack object.
 // I-BACKEND: this is the last IR pass; only llc follows, and the calls it
 //   introduces are libc/compiler-rt leaves that do not allocate managed memory.
 //
@@ -286,6 +289,24 @@ bool published(const BitVector &Pub, unsigned Id) {
   return Id < Pub.size() && Pub.test(Id);
 }
 
+Value *stripPointerCastsOnly(Value *V) {
+  while (isa<BitCastOperator>(V) || isa<AddrSpaceCastOperator>(V))
+    V = cast<Operator>(V)->getOperand(0);
+  return V;
+}
+
+// Whether BaseIn, the value a base PHI selects on the edge of the derived
+// incoming Leaf, names the object Leaf addresses: the object start Leaf is
+// derived from, or the stack object (alloca) Leaf is derived from. Escape
+// analysis leaves scalar-replaced objects as `addrspacecast (alloca)`; such an
+// edge has no heap object whose liveness the base would have to carry.
+bool baseNamesLeafObject(Value *BaseIn, Value *Leaf) {
+  Value *Root = rootOf(Leaf);
+  if (objectStart(Root))
+    return BaseIn == Root;
+  return isa<AllocaInst>(Root) && stripPointerCastsOnly(BaseIn) == Root;
+}
+
 // SimplifyCFG can sink both an object and its field address into parallel
 // PHIs. An incoming base need only dominate its edge if the published base
 // PHI selects that same object on every edge.
@@ -298,9 +319,9 @@ bool hasPublishedBasePhi(PHINode &Derived, const BitVector &Pub,
       continue;
     bool Matches = true;
     for (unsigned I = 0; I < Derived.getNumIncomingValues(); ++I) {
-      Value *Root = rootOf(Derived.getIncomingValue(I));
-      if (!objectStart(Root) ||
-          Base.getIncomingValueForBlock(Derived.getIncomingBlock(I)) != Root) {
+      if (!baseNamesLeafObject(
+              Base.getIncomingValueForBlock(Derived.getIncomingBlock(I)),
+              Derived.getIncomingValue(I))) {
         Matches = false;
         break;
       }
@@ -391,11 +412,9 @@ bool mergedLeavesCovered(Value *R, BitVector &Pub, RootLiveness &L,
               continue;
             bool Matches = true;
             for (unsigned I = 0; I < RP->getNumIncomingValues(); ++I) {
-              Value *Leaf = RP->getIncomingValue(I);
-              Value *Base = rootOf(Leaf);
-              if (!objectStart(Base) ||
-                  P.getIncomingValueForBlock(RP->getIncomingBlock(I)) !=
-                      Base) {
+              if (!baseNamesLeafObject(
+                      P.getIncomingValueForBlock(RP->getIncomingBlock(I)),
+                      RP->getIncomingValue(I))) {
                 Matches = false;
                 break;
               }
