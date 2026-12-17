@@ -66,7 +66,7 @@ public:
 
   bool isWasmData() const {
     return Kind.isGlobalWriteableData() || Kind.isReadOnly() ||
-           Kind.isThreadLocal();
+           Kind.isCJReadOnly() || Kind.isThreadLocal();
   }
 
   bool isUnique() const { return UniqueID != ~0U; }
