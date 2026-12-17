@@ -24,11 +24,7 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       Pers ? dyn_cast<GlobalValue>(Pers->stripPointerCasts()) : nullptr;
   if (!F || !F->getValueType() || !F->getValueType()->isFunctionTy())
     return EHPersonality::Unknown;
-  // ThinLTO promotes local personality functions to ".llvm.<hash>"-suffixed
-  // globals; classify the promoted copy like the original.
-  StringRef Name = F->getName();
-  Name = Name.substr(0, Name.find(".llvm."));
-  return StringSwitch<EHPersonality>(Name)
+  EHPersonality Known = StringSwitch<EHPersonality>(F->getName())
       .Case("__gnat_eh_personality", EHPersonality::GNU_Ada)
       .Case("__gxx_personality_v0", EHPersonality::GNU_CXX)
       .Case("__gxx_personality_seh0", EHPersonality::GNU_CXX)
@@ -48,6 +44,22 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       .Case("__gxx_wasm_personality_v0", EHPersonality::Wasm_CXX)
       .Case("__xlcxx_personality_v1", EHPersonality::XL_CXX)
       .Default(EHPersonality::Unknown);
+  if (Known != EHPersonality::Unknown)
+    return Known;
+
+  // ThinLTO promotes a local Cangjie personality function to
+  // "<name>.llvm.<decimal hash>" (ModuleSummaryIndex.h, getGlobalNameForLocal).
+  // Classify only that exact shape of a known Cangjie personality name. Any
+  // other ".llvm." name, including custom personalities of other languages,
+  // stays Unknown so that its personality is still force-emitted.
+  std::pair<StringRef, StringRef> Parts = F->getName().rsplit(".llvm.");
+  StringRef Base = Parts.first;
+  StringRef Hash = Parts.second;
+  if (Hash.empty() || Hash.find_first_not_of("0123456789") != StringRef::npos)
+    return EHPersonality::Unknown;
+  if (Base == "__cj_personality_v0$" || Base == "__cj_personality_v0")
+    return EHPersonality::Cangjie;
+  return EHPersonality::Unknown;
 }
 
 StringRef llvm::getEHPersonalityName(EHPersonality Pers) {
