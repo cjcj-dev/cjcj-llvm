@@ -210,6 +210,48 @@ static bool hasMatchingAllocationSize(const Instruction *Allocation,
           (TI && TI->hasAttribute("NotModifiableClass")));
 }
 
+namespace {
+// Capture tracker for stack-backed objects. Constructor receivers are usually
+// not marked nocapture, so a call that passes the object as the receiver of a
+// constructor is accepted only when the constructor body itself is known not
+// to capture it. Every other capture rejects the object.
+struct StackObjectCaptureTracker : public CaptureTracker {
+  bool Captured = false;
+
+  void tooManyUses() override { Captured = true; }
+
+  bool captured(const Use *U) override {
+    if (isNonCapturingConstructorReceiver(*U))
+      return false;
+    Captured = true;
+    return true;
+  }
+
+private:
+  static bool isNonCapturingConstructorReceiver(const Use &U) {
+    const auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB || !CB->isArgOperand(&U) || CB->getArgOperandNo(&U) != 0)
+      return false;
+    const Function *Callee = CB->getCalledFunction();
+    if (!Callee || !Callee->getName().contains("<init>") ||
+        !Callee->hasExactDefinition() || Callee->isVarArg() ||
+        Callee->arg_empty() ||
+        CB->getFunctionType() != Callee->getFunctionType())
+      return false;
+    // Only look one level deep: a receiver passed on to another call without
+    // nocapture counts as captured.
+    return !PointerMayBeCaptured(Callee->getArg(0), /*ReturnCaptures=*/true,
+                                 /*StoreCaptures=*/true);
+  }
+};
+} // namespace
+
+static bool mayBeCapturedStackObject(const AllocaInst *Allocation) {
+  StackObjectCaptureTracker Tracker;
+  PointerMayBeCaptured(Allocation, &Tracker);
+  return Tracker.Captured;
+}
+
 void CJObjectReuseOpt::collectNoEscapeValue(Function &F,
                                           CandidateReuseMap &HeapVars,
                                           CandidateReuseMap &StackVars) {
@@ -253,14 +295,15 @@ void CJObjectReuseOpt::collectNoEscapeValue(Function &F,
         if (!Allocation || !hasMatchingAllocationSize(Allocation, ByteSize, DL))
           continue;
 
-        // Reuse rewrites the whole heap allocation, so every pointer derived
-        // from it must stay local, not just the receiver: the allocation
-        // itself or a sibling cast of it may be stored, returned or passed to
-        // a capturing call while the receiver only reaches the constructor.
-        bool IsStack = isa<AllocaInst>(Allocation);
-        if (!IsStack &&
-            PointerMayBeCaptured(Allocation, /*ReturnCaptures=*/true,
-                                 /*StoreCaptures=*/true))
+        // Reuse rewrites the whole allocation, so every pointer derived from
+        // it must stay local, not just the receiver: the allocation itself or
+        // a sibling cast of it may be stored, returned or passed to a
+        // capturing call while the receiver only reaches the constructor.
+        auto *StackAllocation = dyn_cast<AllocaInst>(Allocation);
+        bool IsStack = StackAllocation != nullptr;
+        if (IsStack ? mayBeCapturedStackObject(StackAllocation)
+                    : PointerMayBeCaptured(Allocation, /*ReturnCaptures=*/true,
+                                           /*StoreCaptures=*/true))
           continue;
 
         uint64_t BitSize = ByteSize * BYTE_BIT_WIDTH;
