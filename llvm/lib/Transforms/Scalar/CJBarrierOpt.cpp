@@ -24,6 +24,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -58,6 +59,13 @@ static cl::opt<bool> EnableHeapRefReadCSE(
     cl::desc("Remove gcread.ref barriers made redundant by a dominating "
              "gcread.ref of the same slot with no intervening safepoint or "
              "potential write on any path"),
+    cl::init(true), cl::Hidden);
+
+static cl::opt<bool> EnableHeapRefStoreForward(
+    "cj-heap-ref-store-forward",
+    cl::desc("Forward the value stored by a dominating gcwrite.ref to a "
+             "gcread.ref of the same slot when no path between them contains "
+             "a safepoint or a potential write of the slot"),
     cl::init(true), cl::Hidden);
 
 static cl::opt<unsigned> HeapRefReadCSEBlockBudget(
@@ -1964,6 +1972,18 @@ static bool optimizeStaticRefReads(Function &F) {
 // A read that is redundant with a read before a loop is also removed when the
 // loop body is free of the above, which covers loop-invariant field reads
 // without speculatively hoisting anything.
+//
+// The same walk also forwards stores: a gcwrite.ref(V, BaseObj, FieldPtr) that
+// dominates a gcread.ref(BaseObj, FieldPtr) with every path between them free
+// of the above makes the read return V. V is a reference the mutator already
+// holds, i.e. it went through a load barrier, came from an allocation, or is
+// null, so it is valid for the current GC phase; with no safepoint in between
+// the phase cannot advance, and with no potential write in between the slot
+// still holds V from this thread's point of view (a racing unordered write by
+// another thread may be ignored, exactly as for plain LLVM store forwarding).
+// Only gcwrite.ref with explicit Strong strength is used as a source: an
+// Unknown-strength store resolves the referent strength at runtime and
+// NoKeepAlive is weak, so a later strong read need not observe V.
 
 // Fail-closed proof that [PtrA, PtrA + SizeA) and [PtrB, PtrB + SizeB) never
 // overlap: both must reduce to the same SSA base with constant offsets.
@@ -2076,7 +2096,22 @@ static bool isHeapRefReadAvailable(CallInst *Dom, CallInst *Use,
   return true;
 }
 
+// Returns true if W is a gcwrite.ref whose stored value may be forwarded to a
+// later gcread.ref of the same (BaseObj, FieldPtr). Only explicitly Strong
+// writes qualify: Unknown strength (no operand or i32 0) is resolved by the
+// runtime and may take the weak-referent path, and NoKeepAlive is weak.
+static bool isForwardableHeapRefWrite(const CallInst *W) {
+  using cangjie::GCWriteRef;
+  if (W->getIntrinsicID() != Intrinsic::cj_gcwrite_ref || W->arg_size() != 4)
+    return false;
+  const auto *S =
+      dyn_cast<ConstantInt>(W->getArgOperand(GCWriteRef::Strength));
+  return S && S->getZExtValue() == GCWriteRef::Strong;
+}
+
 static bool optimizeHeapRefReads(Function &F) {
+  using cangjie::GCReadRef;
+  using cangjie::GCWriteRef;
   if (!EnableHeapRefReadCSE || F.isDeclaration() || F.empty())
     return false;
 
@@ -2092,34 +2127,52 @@ static bool optimizeHeapRefReads(Function &F) {
 
   const DataLayout &DL = F.getParent()->getDataLayout();
   DominatorTree DT(F);
-  // Reads that are still live, keyed by (BaseObj, FieldPtr) and kept in RPO
-  // order. Keys are read at visit time so chains such as
-  // gcread(gcread(o, f), g) are canonicalized once the inner read is removed.
+  // Reads that are still live and forwardable writes, keyed by
+  // (BaseObj, FieldPtr) and kept in RPO order. Keys are read at visit time so
+  // chains such as gcread(gcread(o, f), g) are canonicalized once the inner
+  // read is removed.
   DenseMap<std::pair<Value *, Value *>, SmallVector<CallInst *, 4>> Avail;
-  // Only the closest few dominating reads are tried, bounding compile time.
+  // Only the closest few dominating reads or writes are tried, bounding
+  // compile time.
   constexpr unsigned MaxCandidates = 4;
   bool Changed = false;
 
   ReversePostOrderTraversal<Function *> RPOT(&F);
   for (BasicBlock *BB : RPOT) {
     for (Instruction &I : make_early_inc_range(*BB)) {
-      auto *Read = dyn_cast<CallInst>(&I);
-      if (!Read || Read->getIntrinsicID() != Intrinsic::cj_gcread_ref ||
-          Read->arg_size() != 2)
+      auto *CI = dyn_cast<CallInst>(&I);
+      if (!CI)
         continue;
-      auto &Reads = Avail[{Read->getArgOperand(0), Read->getArgOperand(1)}];
-      CallInst *Leader = nullptr;
+      if (EnableHeapRefStoreForward && isForwardableHeapRefWrite(CI)) {
+        Avail[{CI->getArgOperand(GCWriteRef::BaseObj),
+               CI->getArgOperand(GCWriteRef::FieldPtr)}]
+            .push_back(CI);
+        continue;
+      }
+      if (CI->getIntrinsicID() != Intrinsic::cj_gcread_ref ||
+          CI->arg_size() != 2)
+        continue;
+      CallInst *Read = CI;
+      auto &Reads = Avail[{Read->getArgOperand(GCReadRef::BaseObj),
+                           Read->getArgOperand(GCReadRef::FieldPtr)}];
+      Value *Leader = nullptr;
       unsigned Tried = 0;
       for (CallInst *Cand : llvm::reverse(Reads)) {
         if (Tried == MaxCandidates)
           break;
-        if (Cand->getType() != Read->getType() ||
-            Cand->getCalledFunction() != Read->getCalledFunction() ||
+        // A write candidate provides its stored value (fetched now, since an
+        // earlier replacement may have rewritten the operand); a read
+        // candidate provides itself.
+        bool IsWrite = Cand->getIntrinsicID() == Intrinsic::cj_gcwrite_ref;
+        Value *Avl = IsWrite ? Cand->getArgOperand(GCWriteRef::Val) : Cand;
+        if (Avl->getType() != Read->getType() ||
+            (!IsWrite &&
+             Cand->getCalledFunction() != Read->getCalledFunction()) ||
             !DT.dominates(Cand, Read))
           continue;
         ++Tried;
         if (isHeapRefReadAvailable(Cand, Read, DL)) {
-          Leader = Cand;
+          Leader = Avl;
           break;
         }
       }
