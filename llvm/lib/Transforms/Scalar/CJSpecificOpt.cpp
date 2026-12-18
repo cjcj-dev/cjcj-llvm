@@ -17,6 +17,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/Triple.h"
+#include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CJIntrinsics.h"
@@ -88,13 +89,13 @@ extern cl::opt<bool> CangjieJIT;
 extern cl::opt<unsigned> CangjieStackCheckSize;
 } // namespace llvm
 
+// Any reachable cycle, natural or irreducible, has a DFS retreating edge.
+// LoopInfo only models natural loops, so an irreducible cycle would look
+// loop-free and the function would lose its safepoint polls.
 static bool hasLoopInCangjieFunc(Function &F) {
-  DominatorTree DT;
-  DT.recalculate(F);
-  LoopInfoBase<llvm::BasicBlock, llvm::Loop> loopInfo;
-  loopInfo.releaseMemory();
-  loopInfo.analyze(DT);
-  return !loopInfo.empty();
+  SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 8> Backedges;
+  FindFunctionBackedges(F, Backedges);
+  return !Backedges.empty();
 }
 
 static bool markfastCall(Function &F) {
