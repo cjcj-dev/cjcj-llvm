@@ -1651,6 +1651,9 @@ public:
       escapeUnmanagedAddress(V, I);
       return;
     }
+    if (isa<ConstantPointerNull>(V)) {
+      return;
+    }
     Value *P = I.getPointerOperand();
     if (isUndefOrPoison(V)) {
       if (ObjectLocation *Loc = getOrCreateLocation(P))
@@ -1724,6 +1727,9 @@ public:
   }
 
   void visitReturnInst(ReturnInst &I) {
+    if (I.getNumOperands() == 0) {
+      return;
+    }
     Value *Ret = I.getOperand(0);
     if (!isGCPointerType(Ret->getType())) {
       escapeUnmanagedAddress(Ret, I);
@@ -1897,7 +1903,8 @@ private:
   void handleGCWrite(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
+        isa<ConstantPointerNull>(V)) {
       return;
     }
 
@@ -1928,7 +1935,8 @@ private:
   void handleGCWriteStatic(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
+        isa<ConstantPointerNull>(V)) {
       return;
     }
 
@@ -3332,7 +3340,8 @@ public:
   void handleGCWrite(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
+        isa<ConstantPointerNull>(V)) {
       return;
     }
     Value *P = II->getOperand(2);
@@ -3352,7 +3361,8 @@ public:
   void handleGCWriteStatic(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
+        isa<ConstantPointerNull>(V)) {
       return;
     }
     if (isUndefOrPoison(V)) {
@@ -3360,7 +3370,8 @@ public:
         setEscaped(Loc, II->getParent());
       return;
     }
-    setEscaped(GCPtr::create(V, *this, LI), II->getParent());
+    if (GCPtr *Loc = GCPtr::create(V, *this, LI))
+      setEscaped(Loc, II->getParent());
     StoreRelations[II->getParent()][II->getOperand(1)].insert(V);
   }
 
@@ -3816,6 +3827,9 @@ public:
     Value *V = SI.getValueOperand();
     if (!containsGCPtrType(V->getType())) {
       escapeUnmanagedAddress(V, SI.getParent());
+      return;
+    }
+    if (isa<ConstantPointerNull>(V)) {
       return;
     }
     if (isUndefOrPoison(V)) {

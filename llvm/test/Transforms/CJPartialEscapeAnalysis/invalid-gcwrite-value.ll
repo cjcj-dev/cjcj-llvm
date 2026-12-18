@@ -11,6 +11,17 @@ target datalayout = "e-m:e-p:64:64-p1:64:64-i64:64-n8:16:32:64-S128-ni:1:10:20"
 
 declare i8 addrspace(1)* @CJ_MCC_NewObject(i8*, i32)
 declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*)
+declare void @llvm.cj.gcwrite.static.ref(i8 addrspace(1)*, i8 addrspace(1)**)
+
+@static_slot = global i8 addrspace(1)* null
+
+; CHECK-LABEL: define void @null_gcwrite_static(
+; CHECK: @llvm.cj.gcwrite.static.ref(i8 addrspace(1)* null
+define void @null_gcwrite_static() gc "cangjie" {
+entry:
+  call void @llvm.cj.gcwrite.static.ref(i8 addrspace(1)* null, i8 addrspace(1)** @static_slot)
+  ret void
+}
 
 ; CHECK-LABEL: define void @invalid_store(
 ; CHECK: call i8 addrspace(1)* @CJ_MCC_NewObject
