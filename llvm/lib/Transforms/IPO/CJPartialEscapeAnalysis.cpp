@@ -1758,6 +1758,18 @@ public:
     enqueueUsers(&EVT);
   }
 
+  // An equality test against null only observes that the pointer is
+  // non-null. Neither a heap allocation nor its promoted alloca is ever null,
+  // so the result is unchanged by promotion and the object is not published.
+  // Other comparisons can observe pointer identity, which a single alloca
+  // reused across loop iterations does not preserve, so they still escape.
+  void visitICmpInst(ICmpInst &I) {
+    if (I.isEquality() && (isa<ConstantPointerNull>(I.getOperand(0)) ||
+                           isa<ConstantPointerNull>(I.getOperand(1))))
+      return;
+    escapeAllOperand(&I);
+  }
+
   void visitInstruction(Instruction &I) { escapeAllOperand(&I); }
 
 private:
