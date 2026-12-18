@@ -192,6 +192,7 @@ CJSimpleRangeAnalysisPass::extractConditionState(BranchInst *BI,
     CS.BV = BV;
     CS.IsFP = true;
     CS.FPDiff = FPDiff;
+    CS.FPViaFAdd = BV != CmpLHS;
     CS.FPCI = Parsed.second;
     CS.Pred = Pred;
     CS.PredCR = CR;
@@ -277,33 +278,81 @@ CJSimpleRangeAnalysisPass::getCRs(const ConditionState &Prev,
     return {PrevCR, CurrCR};
   }
 
-  // Double FP path: map ordered FP predicates with integer-valued bounds to
-  // 64-bit signed integer ranges.
-  DenseMap<unsigned, CmpInst::Predicate> FP2Int = {
-      {static_cast<unsigned>(CmpInst::FCMP_OLE), CmpInst::ICMP_SLE},
-      {static_cast<unsigned>(CmpInst::FCMP_OLT), CmpInst::ICMP_SLT},
-      {static_cast<unsigned>(CmpInst::FCMP_OGE), CmpInst::ICMP_SGE},
-      {static_cast<unsigned>(CmpInst::FCMP_OGT), CmpInst::ICMP_SGT},
-      {static_cast<unsigned>(CmpInst::FCMP_OEQ), CmpInst::ICMP_EQ},
-      {static_cast<unsigned>(CmpInst::FCMP_ONE), CmpInst::ICMP_NE}};
-  if (Prev.Pred >= CmpInst::FCMP_OEQ && Prev.Pred <= CmpInst::FCMP_ONE &&
-      Curr.Pred >= CmpInst::FCMP_OEQ && Curr.Pred <= CmpInst::FCMP_ONE) {
-    int64_t PrevValue = Prev.FPCI - Prev.FPDiff;
-    int64_t CurrValue = Curr.FPCI - Curr.FPDiff;
-    ConstantRange CurrCR = ConstantRange::makeExactICmpRegion(
-        FP2Int[Curr.Pred], APInt(BIT_WIDTH_64, CurrValue));
-    ConstantRange PrevCR = ConstantRange::getFull(BIT_WIDTH_64);
-    if (!LookupCachedPrev(PrevCR)) {
-      PrevCR = ConstantRange::makeExactICmpRegion(
-          FP2Int[Prev.Pred], APInt(BIT_WIDTH_64, PrevValue));
-      if (Prev.PredCR == ConditionResult::FALSE)
-        PrevCR = PrevCR.inverse();
-    }
-    return {PrevCR, CurrCR};
-  }
-
   return {ConstantRange::getFull(BIT_WIDTH_64),
           ConstantRange::getFull(BIT_WIDTH_64)};
+}
+
+// Double conditions are reasoned about through a monotone "half-integer"
+// encoding of the base value into i64: an integer-valued double k is encoded
+// as 2*k and every value strictly between k and k+1 as 2*k+1. Values whose
+// magnitude is far beyond the int32 constants accepted here saturate, so every
+// ordered compare against such a constant is decided exactly by the encoding.
+// NaN has no encoding and is tracked separately; every predicate handled here
+// is ordered and therefore false for NaN.
+//
+// A condition on fl(Base + Diff) is translated back to Base. Whenever the
+// compared value is reached through fadds (even ones whose constants sum to
+// zero), rounding may move a non-integer value onto a neighbouring integer, so
+// the encoded Base is only known up to +-1 and the region is widened by one in
+// each direction. The result is an over-approximation of
+// the set of base values that take the requested edge.
+static constexpr int64_t FP_CODE_LIMIT = int64_t(1) << 62;
+
+static CmpInst::Predicate getFPIntPredicate(CmpInst::Predicate Pred) {
+  switch (Pred) {
+  case CmpInst::FCMP_OEQ:
+    return CmpInst::ICMP_EQ;
+  case CmpInst::FCMP_OGT:
+    return CmpInst::ICMP_SGT;
+  case CmpInst::FCMP_OGE:
+    return CmpInst::ICMP_SGE;
+  case CmpInst::FCMP_OLT:
+    return CmpInst::ICMP_SLT;
+  case CmpInst::FCMP_OLE:
+    return CmpInst::ICMP_SLE;
+  case CmpInst::FCMP_ONE:
+    return CmpInst::ICMP_NE;
+  default:
+    return CmpInst::BAD_ICMP_PREDICATE;
+  }
+}
+
+CJSimpleRangeAnalysisPass::FPRegion
+CJSimpleRangeAnalysisPass::getFPEdgeRegion(const ConditionState &CS,
+                                           bool OnTrueEdge) {
+  CmpInst::Predicate IntPred = getFPIntPredicate(CS.Pred);
+  if (IntPred == CmpInst::BAD_ICMP_PREDICATE)
+    return {ConstantRange::getFull(BIT_WIDTH_64), true};
+  // On non-NaN values an ordered predicate is false exactly when the inverse
+  // integer predicate holds on the encoding.
+  if (!OnTrueEdge)
+    IntPred = CmpInst::getInversePredicate(IntPred);
+  auto MakeAPInt = [](int64_t V) {
+    return APInt(BIT_WIDTH_64, static_cast<uint64_t>(V), /*isSigned=*/true);
+  };
+  ConstantRange Window(MakeAPInt(-FP_CODE_LIMIT), MakeAPInt(FP_CODE_LIMIT));
+  ConstantRange R =
+      ConstantRange::makeExactICmpRegion(IntPred, MakeAPInt(2 * CS.FPCI))
+          .intersectWith(Window)
+          .sub(ConstantRange(MakeAPInt(2 * CS.FPDiff)));
+  if (CS.FPViaFAdd)
+    R = R.add(ConstantRange(MakeAPInt(-1), MakeAPInt(2)));
+  return {R, !OnTrueEdge};
+}
+
+CJSimpleRangeAnalysisPass::FPRegion
+CJSimpleRangeAnalysisPass::getFPPrevRegion(const ConditionState &Prev) {
+  bool OnTrueEdge = Prev.PredCR != ConditionResult::FALSE;
+  auto BBIt = BBValueCRs.find(Prev.BB);
+  if (BBIt != BBValueCRs.end()) {
+    auto ValIt = BBIt->second.find(Prev.BV);
+    if (ValIt != BBIt->second.end()) {
+      const TermCR &Cached = ValIt->second;
+      return OnTrueEdge ? FPRegion{Cached.TCR, Cached.TNaN}
+                        : FPRegion{Cached.FCR, Cached.FNaN};
+    }
+  }
+  return getFPEdgeRegion(Prev, OnTrueEdge);
 }
 
 void CJSimpleRangeAnalysisPass::rewriteUses(
@@ -398,10 +447,23 @@ CJSimpleRangeAnalysisPass::getConditionResult(const ConditionState &Prev,
   if (!Prev.BV || Prev.BV != Curr.BV || Prev.IsFP != Curr.IsFP ||
       Prev.BV->getType() != Curr.BV->getType())
     return ConditionResult::UNKNOWN;
+  assert(Prev.PredCR != ConditionResult::UNKNOWN);
+  if (Prev.IsFP) {
+    FPRegion Known = getFPPrevRegion(Prev);
+    if (Known.R.isFullSet() || (Known.R.isEmptySet() && !Known.MayBeNaN))
+      return ConditionResult::UNKNOWN;
+    // TRUE needs every reaching value, NaN included, to satisfy Curr; ordered
+    // predicates are never satisfied by NaN.
+    if (!Known.MayBeNaN &&
+        getFPEdgeRegion(Curr, false).R.inverse().contains(Known.R))
+      return ConditionResult::TRUE;
+    if (getFPEdgeRegion(Curr, true).R.inverse().contains(Known.R))
+      return ConditionResult::FALSE;
+    return ConditionResult::UNKNOWN;
+  }
   std::pair<ConstantRange, ConstantRange> CRs = getCRs(Prev, Curr);
   const ConstantRange &PrevCR = CRs.first;
   const ConstantRange &CurrCR = CRs.second;
-  assert(Prev.PredCR != ConditionResult::UNKNOWN);
   if (PrevCR.isFullSet() || PrevCR.isEmptySet() || CurrCR.isFullSet())
     return ConditionResult::UNKNOWN;
   if (CurrCR.contains(PrevCR))
@@ -426,6 +488,20 @@ void CJSimpleRangeAnalysisPass::updateBBValueCRs(
     if (!CS.BV || CurrCS.BV != CS.BV || CS.IsFP != CurrCS.IsFP ||
         CS.BV->getType() != CurrCS.BV->getType() || PredBB != Single)
       continue;
+    if (CurrCS.IsFP) {
+      FPRegion Known = getFPPrevRegion(CS);
+      if (Known.R.isFullSet() && Known.MayBeNaN)
+        return;
+      FPRegion T = getFPEdgeRegion(CurrCS, true);
+      FPRegion F = getFPEdgeRegion(CurrCS, false);
+      auto &ValMap = BBValueCRs[BB];
+      ValMap.erase(CurrCS.BV);
+      ValMap.try_emplace(CurrCS.BV, T.R.intersectWith(Known.R),
+                         F.R.intersectWith(Known.R),
+                         Known.MayBeNaN && T.MayBeNaN,
+                         Known.MayBeNaN && F.MayBeNaN);
+      continue;
+    }
     std::pair<ConstantRange, ConstantRange> CRs = getCRs(CS, CurrCS);
     const ConstantRange &PredCR = CRs.first;
     const ConstantRange &CurrCR = CRs.second;

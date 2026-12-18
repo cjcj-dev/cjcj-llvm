@@ -39,11 +39,22 @@ struct CJSimpleRangeAnalysisPass
   // Currently, only BBs with a single predecessor are recorded, because of the
   // combinatorial explosion that occurs when there are multiple predecessors
   // and multiple successors.
+  // For double base values the ranges are over the half-integer encoding (see
+  // getFPEdgeRegion), and TNaN/FNaN record whether NaN may reach each edge.
   struct TermCR {
     ConstantRange TCR;
     ConstantRange FCR;
-    TermCR(ConstantRange T, ConstantRange F)
-        : TCR(std::move(T)), FCR(std::move(F)) {}
+    bool TNaN = true;
+    bool FNaN = true;
+    TermCR(ConstantRange T, ConstantRange F, bool TN = true, bool FN = true)
+        : TCR(std::move(T)), FCR(std::move(F)), TNaN(TN), FNaN(FN) {}
+  };
+
+  // Over-approximation of the values a double base value may hold: encoded
+  // non-NaN values in R, plus NaN if MayBeNaN.
+  struct FPRegion {
+    ConstantRange R;
+    bool MayBeNaN;
   };
   DenseMap<BasicBlock *, DenseMap<Value *, TermCR>> BBValueCRs;
 
@@ -54,6 +65,7 @@ struct CJSimpleRangeAnalysisPass
     APInt CI = APInt(1, 0);   // integer cmp RHS constant at exact width W
     int64_t FPDiff = 0;       // double FP integer-valued diff
     int64_t FPCI = 0;         // double FP integer-valued cmp RHS
+    bool FPViaFAdd = false;   // double FP compared value is not BV itself
     CmpInst::Predicate Pred = CmpInst::Predicate::BAD_ICMP_PREDICATE;
     ConditionResult PredCR = ConditionResult::UNKNOWN;
     BasicBlock *BB = nullptr; // BB to which this condition state belongs
@@ -74,6 +86,10 @@ struct CJSimpleRangeAnalysisPass
 
   std::pair<ConstantRange, ConstantRange> getCRs(const ConditionState &Prev,
                                                  const ConditionState &Curr);
+
+  FPRegion getFPEdgeRegion(const ConditionState &CS, bool OnTrueEdge);
+
+  FPRegion getFPPrevRegion(const ConditionState &Prev);
 
   void rewriteUses(BasicBlock *BB, BasicBlock *NewBB,
                    DenseMap<Instruction *, Instruction *> &InstMapping);
