@@ -465,6 +465,16 @@ bool loopFPComputationOpt(Function &F, LoopInfo &LI, ScalarEvolution &SE) {
           continue;
         }
 
+        // sitofp never produces -0.0, so the i64 rewrite cannot represent an
+        // induction that starts at -0.0: a zero step (fsub -0.0, 0.0 or
+        // fadd -0.0, -0.0) keeps -0.0 in the original loop but yields +0.0
+        // after the rewrite. From any other integral start an exact
+        // round-to-nearest fadd/fsub never produces -0.0, so rejecting this
+        // single start value is sufficient.
+        if (cast<ConstantFP>(InitialVal)->getValueAPF().isNegZero()) {
+          continue;
+        }
+
         // Check the use of FP.
         bool HasUnsignedSat = false;
         if (!checkFPUse(PHI, L, LatchVal, HasUnsignedSat)) {
