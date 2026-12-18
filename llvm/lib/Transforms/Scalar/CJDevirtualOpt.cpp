@@ -452,6 +452,13 @@ static bool tryInferSubType(DevirtualCallData &CallData) {
       if (ED.WhereCondFn != nullptr) {
         continue;
       }
+      // The extension def is looked up by origin type names, which drop the
+      // type arguments of generic instances (both I<Int64> and I<String> map
+      // to "I<T>"). It only proves the relation if its interface is exactly
+      // Klass1. A generic interface is computed at runtime by InterfaceFn
+      // and can not be compared here.
+      if (!ED.IsInterfaceTypeInfo || ED.InterfaceTypeInfo != Klass1)
+        continue;
     } else if (K1.isFunction()) {
       Result = isFunctionSubType(K0, K1);
     } else {
