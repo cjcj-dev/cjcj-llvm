@@ -40,7 +40,7 @@
 #include <limits>
 #include <sstream>
 #include <utility>
-#include <securec.h>
+#include <cstring>
 #include <regex>
 
 // On Windows, transitive dependencies pull in <Windows.h>, which defines a
@@ -161,8 +161,10 @@ Status HdcClient::Connect() {
   if (error.Success()) {
     error = ReadAllBytes(&handshake, sizeof(handshake));
     if (error.Success()) {
-      memset_s(handshake.connectKey, sizeof(handshake.connectKey), 0, sizeof(handshake.connectKey));
-      memcpy_s(handshake.connectKey, sizeof(handshake.connectKey), m_device_id.c_str(), m_device_id.size());
+      std::memset(handshake.connectKey, 0, sizeof(handshake.connectKey));
+      if (m_device_id.size() <= sizeof(handshake.connectKey)) {
+        std::memcpy(handshake.connectKey, m_device_id.data(), m_device_id.size());
+      }
       m_conn->Write(&handshake, sizeof(handshake), status, &error);
     }
   }
@@ -787,8 +789,12 @@ Status HdcClient::SendMessage(llvm::StringRef packet, const bool reconnect) {
   const unsigned vector_size = 128;
   llvm::SmallVector<char, vector_size> message(msg_len + sizeof(unsigned), 0);
   unsigned len = htonl(msg_len);
-  memcpy_s(message.data(), message.size(), &len, sizeof(len));
-  memcpy_s(message.data() + sizeof(len), message.size() - sizeof(len), packet.data(), packet.size());
+  if (message.size() >= sizeof(len)) {
+    std::memcpy(message.data(), &len, sizeof(len));
+  }
+  if (!packet.empty() && message.size() - sizeof(len) >= packet.size()) {
+    std::memcpy(message.data() + sizeof(len), packet.data(), packet.size());
+  }
 
   ConnectionStatus status;
   m_conn->Write(message.data(), message.size(), status, &error);

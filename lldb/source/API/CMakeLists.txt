@@ -110,12 +110,9 @@ add_lldb_library(liblldb SHARED ${option_framework}
   ${option_install_prefix}
 )
 
-# set rpath to link boundscheck indirectly
+# Let liblldb resolve sibling dylibs (e.g. the Cangjie frontend) next to it.
 if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
   target_link_options(liblldb PRIVATE "-Wl,-rpath,@loader_path")
-else()
-  string(REPLACE "AMD64" "x86_64" ARCH_NAME "${CMAKE_SYSTEM_PROCESSOR}")
-  target_link_directories(lldbPluginExpressionParserCangjie PUBLIC ${CMAKE_SOURCE_DIR}/../utils/boundscheck/lib/${ARCH_NAME})
 endif()
 
 # lib/pythonX.Y/dist-packages/lldb/_lldb.so is a symlink to lib/liblldb.so,
