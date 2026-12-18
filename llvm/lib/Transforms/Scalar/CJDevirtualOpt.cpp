@@ -237,6 +237,27 @@ static GlobalVariable *getExtensionDef(GlobalVariable *Any,
   return M->getGlobalVariable(ExtensionDefName, true);
 }
 
+// Find the extension def through which Klass0 implements Klass1, if it can be
+// identified at compile time. The def is looked up by origin type names, which
+// drop the type arguments of generic instances (both I<Int64> and I<String> map
+// to "I<T>"), so the def found by name only describes Klass1 if it stores a
+// concrete interface TypeInfo that is exactly Klass1. A generic interface is
+// computed at runtime by an interface function and a where condition decides
+// at runtime whether the def applies at all; neither can be resolved here.
+static GlobalVariable *getExactExtensionDef(GlobalVariable *Klass0,
+                                            GlobalVariable *Klass1) {
+  GlobalVariable *EDGV = getExtensionDef(Klass0, Klass1);
+  if (EDGV == nullptr || !isWellFormedExtensionDef(EDGV))
+    return nullptr;
+  auto *Data = cast<ConstantStruct>(EDGV->getInitializer());
+  if (!Data->getOperand(ET_WHERE_COND_FN)->isNullValue())
+    return nullptr;
+  ExtensionDefData ED(EDGV);
+  if (!ED.IsInterfaceTypeInfo || ED.InterfaceTypeInfo != Klass1)
+    return nullptr;
+  return EDGV;
+}
+
 // Result of the subtype inference that is done at compile time. `Unknown` means
 // that the relation can not be decided from the type info metadata that is
 // visible in this module, e.g. when a type info is declared in another module.
@@ -440,24 +461,9 @@ static bool tryInferSubType(DevirtualCallData &CallData) {
     TypeInfo K1(Klass1);
     SubTypeResult Result = SubTypeResult::SubType;
     if (K0.isInterface() || K1.isInterface()) {
-      // If it find the extensionDef of klass, the subType is true.
-      // Otherwise, the subtype is unknown.
-      // Only fold when the interface type is concrete and has no where-cond.
-      GlobalVariable *EDGV = getExtensionDef(Klass0, Klass1);
-      if (EDGV == nullptr || !EDGV->hasInitializer())
-        continue;
-      if (!isWellFormedExtensionDef(EDGV))
-        continue;
-      ExtensionDefData ED(EDGV);
-      if (ED.WhereCondFn != nullptr) {
-        continue;
-      }
-      // The extension def is looked up by origin type names, which drop the
-      // type arguments of generic instances (both I<Int64> and I<String> map
-      // to "I<T>"). It only proves the relation if its interface is exactly
-      // Klass1. A generic interface is computed at runtime by InterfaceFn
-      // and can not be compared here.
-      if (!ED.IsInterfaceTypeInfo || ED.InterfaceTypeInfo != Klass1)
+      // If it finds the extension def of Klass0 for Klass1, the subtype is
+      // true. Otherwise, the subtype is unknown.
+      if (getExactExtensionDef(Klass0, Klass1) == nullptr)
         continue;
     } else if (K1.isFunction()) {
       Result = isFunctionSubType(K0, K1);
@@ -509,8 +515,11 @@ static bool devirtual(DevirtualCallData &CallData) {
                           Instruction *I, uint64_t FuncIndex) {
     if (Klass0 == nullptr || Klass1 == nullptr)
       return false;
-    GlobalVariable *ED = getExtensionDef(Klass0, Klass1);
-    if (ED == nullptr || !ED->hasInitializer())
+    // The function table of a def that does not exactly describe Klass1 (a
+    // generic interface, another instance of the interface or a where
+    // condition) may hold the implementation of another interface.
+    GlobalVariable *ED = getExactExtensionDef(Klass0, Klass1);
+    if (ED == nullptr)
       return false;
     ExtensionDefData Data(ED);
     if (FuncIndex >= Data.FuncTableSize)
