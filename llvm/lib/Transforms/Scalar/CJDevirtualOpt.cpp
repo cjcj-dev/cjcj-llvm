@@ -140,30 +140,83 @@ static void replaceIsSubType(CallBase *CI, bool Result) {
   CI->eraseFromParent();
 }
 
-static std::string getOriginTypeName(GlobalVariable *GV) {
+static bool isWellFormedTypeInfo(GlobalVariable *GV) {
+  if (!GV || !GV->hasInitializer())
+    return false;
+  auto *Data = dyn_cast<ConstantStruct>(GV->getInitializer());
+  if (!Data || Data->getNumOperands() < CIT_MAX)
+    return false;
+  auto *Kind = dyn_cast<ConstantInt>(Data->getOperand(CIT_TYPE));
+  if (!Kind)
+    return false;
+  int64_t Value = Kind->getSExtValue();
+  return Value >= TK_CLASS && Value < TK_MAX;
+}
+
+static bool hasTypeInfoList(GlobalVariable *GV, unsigned OperandIndex,
+                            unsigned Count) {
+  if (!isWellFormedTypeInfo(GV))
+    return false;
+  auto *Data = cast<ConstantStruct>(GV->getInitializer());
+  if (OperandIndex >= Data->getNumOperands())
+    return false;
+  auto *ListGV = dyn_cast<GlobalVariable>(
+      Data->getOperand(OperandIndex)->stripPointerCasts());
+  if (!ListGV || !ListGV->hasInitializer())
+    return false;
+  auto *List = dyn_cast<Constant>(ListGV->getInitializer());
+  if (!List || List->getNumOperands() < Count)
+    return false;
+  for (unsigned I = 0; I < Count; ++I)
+    if (!dyn_cast<GlobalVariable>(List->getOperand(I)->stripPointerCasts()))
+      return false;
+  return true;
+}
+
+static bool isWellFormedExtensionDef(GlobalVariable *GV) {
+  if (!GV || !GV->hasInitializer())
+    return false;
+  auto *Data = dyn_cast<ConstantStruct>(GV->getInitializer());
+  if (!Data || Data->getNumOperands() < ET_FUNC_TABLE + 1)
+    return false;
+  for (unsigned I = ET_TYPE_PARAM_COUNT; I <= ET_FUNC_TABLE_SIZE; ++I)
+    if (!isa<ConstantInt>(Data->getOperand(I)))
+      return false;
+  return true;
+}
+
+static bool getOriginTypeName(GlobalVariable *GV, std::string &Result) {
+  if (!isWellFormedTypeInfo(GV))
+    return false;
   if (!GV->hasAttribute("CFileKlass")) {
     std::string Name = GV->getName().str();
     size_t Pos = Name.rfind(".ti");
-    if (Pos == std::string::npos) {
-      report_fatal_error("Incorrect type info name!");
-    }
-    return Name.substr(0, Pos);
+    if (Pos == std::string::npos)
+      return false;
+    Result = Name.substr(0, Pos);
+    return true;
   }
-  TypeInfo TI(GV);
-  if (GlobalVariable *TT = TI.getTypeTemplate()) {
+  auto *Data = cast<ConstantStruct>(GV->getInitializer());
+  Constant *GenericFrom = Data->getOperand(CIT_GENERIC_FROM);
+  GlobalVariable *TT = nullptr;
+  if (!GenericFrom->isNullValue())
+    TT = dyn_cast<GlobalVariable>(GenericFrom->stripPointerCasts());
+  if (!GenericFrom->isNullValue() && !TT)
+    return false;
+  if (TT && TT->hasInitializer()) {
     std::string Name = TT->getName().str();
     size_t Pos = Name.rfind(".tt");
-    if (Pos == std::string::npos) {
-      report_fatal_error("Incorrect type template name!");
-    }
-    return Name.substr(0, Pos) + "<T>";
+    if (Pos == std::string::npos)
+      return false;
+    Result = Name.substr(0, Pos) + "<T>";
+    return true;
   } else {
     std::string Name = GV->getName().str();
     size_t Pos = Name.rfind(".ti");
-    if (Pos == std::string::npos) {
-      report_fatal_error("Incorrect type info name!");
-    }
-    return Name.substr(0, Pos);
+    if (Pos == std::string::npos)
+      return false;
+    Result = Name.substr(0, Pos);
+    return true;
   }
 }
 
@@ -174,8 +227,11 @@ static GlobalVariable *getExtensionDef(GlobalVariable *Any,
   if (!Any->hasInitializer() || !Interface->hasInitializer())
     return nullptr;
 
-  std::string TypeStr1 = getOriginTypeName(Any);
-  std::string TypeStr2 = getOriginTypeName(Interface);
+  std::string TypeStr1;
+  std::string TypeStr2;
+  if (!getOriginTypeName(Any, TypeStr1) ||
+      !getOriginTypeName(Interface, TypeStr2))
+    return nullptr;
   std::string ExtensionDefName = TypeStr1 + "_ed_" + TypeStr2;
   Module *M = Any->getParent();
   return M->getGlobalVariable(ExtensionDefName, true);
@@ -197,7 +253,7 @@ static SubTypeResult isSubType(GlobalVariable *Klass0, GlobalVariable *Klass1) {
 
   // The type info is declared in another module, its kind, fields, type args
   // and super class are not available here.
-  if (!Klass0->hasInitializer() || !Klass1->hasInitializer())
+  if (!isWellFormedTypeInfo(Klass0) || !isWellFormedTypeInfo(Klass1))
     return SubTypeResult::Unknown;
 
   TypeInfo K0(Klass0);
@@ -218,10 +274,19 @@ static SubTypeResult isSubType(GlobalVariable *Klass0, GlobalVariable *Klass1) {
     if (!K1.isTuple())
       return SubTypeResult::NotSubType;
 
+    auto *K0FieldNumValue =
+        dyn_cast<ConstantInt>(K0.Data->getOperand(CIT_FIELD_NUM));
+    auto *K1FieldNumValue =
+        dyn_cast<ConstantInt>(K1.Data->getOperand(CIT_FIELD_NUM));
+    if (!K0FieldNumValue || !K1FieldNumValue)
+      return SubTypeResult::Unknown;
     unsigned K0FieldNum = K0.getFieldNum();
     unsigned K1FieldNum = K1.getFieldNum();
     if (K0FieldNum != K1FieldNum)
       return SubTypeResult::NotSubType;
+    if (!hasTypeInfoList(Klass0, CIT_FIELD, K0FieldNum) ||
+        !hasTypeInfoList(Klass1, CIT_FIELD, K1FieldNum))
+      return SubTypeResult::Unknown;
 
     for (unsigned i = 0; i < K0FieldNum; ++i) {
       SubTypeResult Result = isSubType(K0.getField(i), K1.getField(i));
@@ -231,19 +296,27 @@ static SubTypeResult isSubType(GlobalVariable *Klass0, GlobalVariable *Klass1) {
     return SubTypeResult::SubType;
   }
   case TK_FUNC: {
-    report_fatal_error("Should not reach here.");
-    return SubTypeResult::NotSubType;
+    return SubTypeResult::Unknown;
   }
   case TK_CFUNC: {
     if (K1.Kind != TK_CFUNC)
       return SubTypeResult::NotSubType;
 
+    auto *K0TypeArgNum =
+        dyn_cast<ConstantInt>(K0.Data->getOperand(CIT_TYPE_ARG_NUM));
+    auto *K1TypeArgNum =
+        dyn_cast<ConstantInt>(K1.Data->getOperand(CIT_TYPE_ARG_NUM));
+    if (!K0TypeArgNum || !K1TypeArgNum)
+      return SubTypeResult::Unknown;
     unsigned TypeArgNum = K0.getTypeArgNum();
     if (TypeArgNum != K1.getTypeArgNum())
       return SubTypeResult::NotSubType;
 
-    assert(TypeArgNum > 0 &&
-           "The number of the function type arg should be more than 0.");
+    if (TypeArgNum == 0)
+      return SubTypeResult::Unknown;
+    if (!hasTypeInfoList(Klass0, CIT_TYPE_ARG, TypeArgNum) ||
+        !hasTypeInfoList(Klass1, CIT_TYPE_ARG, TypeArgNum))
+      return SubTypeResult::Unknown;
 
     // Note: the first of TypeArgs is the return type.
     constexpr unsigned ReturnTypeIdx = 0;
@@ -276,6 +349,14 @@ static SubTypeResult isSubType(GlobalVariable *Klass0, GlobalVariable *Klass1) {
       if (!SuperKlass->hasInitializer())
         return SubTypeResult::Unknown;
 
+      auto *SuperData = dyn_cast<ConstantStruct>(SuperKlass->getInitializer());
+      if (!SuperData || SuperData->getNumOperands() <= CIT_SUPER)
+        return SubTypeResult::Unknown;
+      Constant *SuperRef = SuperData->getOperand(CIT_SUPER);
+      if (!SuperRef->isNullValue() &&
+          !isa<GlobalVariable>(SuperRef->stripPointerCasts()))
+        return SubTypeResult::Unknown;
+
       TypeInfo Super(SuperKlass);
       SuperKlass = Super.getSuperOrComponent();
     }
@@ -283,9 +364,9 @@ static SubTypeResult isSubType(GlobalVariable *Klass0, GlobalVariable *Klass1) {
   }
   default:
     if (K0.isInterface() || K1.isInterface())
-      report_fatal_error("The interface type is processed in subtype.!");
+      return SubTypeResult::Unknown;
 
-    return SubTypeResult::NotSubType;
+    return SubTypeResult::Unknown;
   }
   return SubTypeResult::NotSubType;
 }
@@ -303,7 +384,7 @@ static SubTypeResult isFunctionSubType(TypeInfo &K0, TypeInfo &K1) {
 
   // The super class can be declared in another module, then its content is
   // unknown here.
-  if (!Super->hasInitializer())
+  if (!isWellFormedTypeInfo(Super))
     return SubTypeResult::Unknown;
 
   TypeInfo SuperTI(Super);
@@ -312,6 +393,16 @@ static SubTypeResult isFunctionSubType(TypeInfo &K0, TypeInfo &K1) {
 
   // Now, `SuperTI` and `K1` both are Closure type.
   // Get function type from Closure type, i.e., typeArgs[0]:
+  auto *K0SuperArgs =
+      dyn_cast<ConstantInt>(SuperTI.Data->getOperand(CIT_TYPE_ARG_NUM));
+  auto *K0Args = dyn_cast<ConstantInt>(K0.Data->getOperand(CIT_TYPE_ARG_NUM));
+  auto *K1Args = dyn_cast<ConstantInt>(K1.Data->getOperand(CIT_TYPE_ARG_NUM));
+  if (!K0SuperArgs || !K0Args || !K1Args || K0SuperArgs->getZExtValue() == 0 ||
+      K0Args->getZExtValue() == 0 || K1Args->getZExtValue() == 0 ||
+      !hasTypeInfoList(Super, CIT_TYPE_ARG, 1) ||
+      !hasTypeInfoList(K0.GV, CIT_TYPE_ARG, 1) ||
+      !hasTypeInfoList(K1.GV, CIT_TYPE_ARG, 1))
+    return SubTypeResult::Unknown;
   GlobalVariable *K0FuncTI = SuperTI.getTypeArg(0);
   GlobalVariable *K1FuncTI = K1.getTypeArg(0);
   K0.resetTypeInfo(K0FuncTI);
@@ -342,7 +433,7 @@ static bool tryInferSubType(DevirtualCallData &CallData) {
       continue;
     }
 
-    if (!Klass0->hasInitializer() || !Klass1->hasInitializer())
+    if (!isWellFormedTypeInfo(Klass0) || !isWellFormedTypeInfo(Klass1))
       continue;
 
     TypeInfo K0(Klass0);
@@ -354,6 +445,8 @@ static bool tryInferSubType(DevirtualCallData &CallData) {
       // Only fold when the interface type is concrete and has no where-cond.
       GlobalVariable *EDGV = getExtensionDef(Klass0, Klass1);
       if (EDGV == nullptr || !EDGV->hasInitializer())
+        continue;
+      if (!isWellFormedExtensionDef(EDGV))
         continue;
       ExtensionDefData ED(EDGV);
       if (ED.WhereCondFn != nullptr) {

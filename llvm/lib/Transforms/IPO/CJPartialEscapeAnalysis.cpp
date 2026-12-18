@@ -415,7 +415,7 @@ private:
   // longer "atomic", it is possible for load to occur before store.
   void removeInvariantLoad(Instruction *I) {
     if (!(isa<PHINode>(I) || isa<LoadInst>(I) || isa<SelectInst>(I)))
-      report_fatal_error("error instruction");
+      return;
     if (isa<LoadInst>(I)) {
       I->setMetadata(LLVMContext::MD_invariant_load, nullptr);
       return;
@@ -1100,12 +1100,9 @@ void doPrintFuncObjects(SmallVectorImpl<ObjectLocation *> &AllLocations) {
 // 2. object size bigger than threshold.
 // 3. escape as function's params.
 
-// Values that can never legally be stored into a GC reference field.
-static bool isValueInvalid(Value *V) {
-  if (V->getValueID() == llvm::Value::UndefValueVal) {
-    report_fatal_error("store/gcwrite an undef value!");
-  }
-  return V->getValueID() == llvm::Value::ConstantPointerNullVal;
+// Values whose contents cannot be safely analyzed as a GC reference.
+static bool isUndefOrPoison(Value *V) {
+  return isa<UndefValue>(V) || isa<PoisonValue>(V);
 }
 
 static bool mayAccessGCReferences(Value *V) {
@@ -1629,10 +1626,15 @@ public:
 
   void visitStoreInst(StoreInst &I) {
     Value *V = I.getValueOperand();
-    if (!containsGCPtrType(V->getType()) || isValueInvalid(V)) {
+    if (!containsGCPtrType(V->getType())) {
       return;
     }
     Value *P = I.getPointerOperand();
+    if (isUndefOrPoison(V)) {
+      if (ObjectLocation *Loc = getOrCreateLocation(P))
+        markEscaped(Loc, &I);
+      return;
+    }
     if (isa<StructType>(V->getType())) {
       handleMemcpyOrWriteAgg(&I, P, V);
       return;
@@ -1859,17 +1861,24 @@ private:
   void handleGCWrite(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
-        isValueInvalid(V)) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
       return;
     }
 
     Value *P = II->getOperand(2); // 2: direct store pointer
+    if (isUndefOrPoison(V)) {
+      if (ObjectLocation *Loc = getOrCreateLocation(P))
+        markEscaped(Loc, II);
+      return;
+    }
     auto VLoc = getOrCreateLocation(V);
     auto PLoc = getOrCreateLocation(P);
     if (VLoc == nullptr)
       return;
-    assert(PLoc != nullptr && "PLoc is null when handle GCWrite!");
+    if (PLoc == nullptr) {
+      markEscaped(VLoc, II);
+      return;
+    }
     if (VLoc->LoopDepth > PLoc->LoopDepth) {
       VLoc->Escaped = true;
       VLoc->EscapedInst = II;
@@ -1883,11 +1892,15 @@ private:
   void handleGCWriteStatic(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
-        isValueInvalid(V)) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
       return;
     }
 
+    if (isUndefOrPoison(V)) {
+      if (ObjectLocation *Loc = getOrCreateLocation(II->getOperand(1)))
+        markEscaped(Loc, II);
+      return;
+    }
     auto Loc = getOrCreateLocation(V);
     if (!Loc)
       return;
@@ -3283,11 +3296,15 @@ public:
   void handleGCWrite(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
-        isValueInvalid(V)) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
       return;
     }
     Value *P = II->getOperand(2);
+    if (isUndefOrPoison(V)) {
+      if (GCPtr *Loc = GCPtr::create(P, *this, LI))
+        setEscaped(Loc, II->getParent());
+      return;
+    }
     handleWrite(P, V, II->getParent());
   }
 
@@ -3299,8 +3316,12 @@ public:
   void handleGCWriteStatic(IntrinsicInst *II) {
     Value *V = II->getOperand(0);
     Type *T = V->getType();
-    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1 ||
-        isValueInvalid(V)) {
+    if (!T->isPointerTy() || T->getPointerAddressSpace() != 1) {
+      return;
+    }
+    if (isUndefOrPoison(V)) {
+      if (GCPtr *Loc = GCPtr::create(II->getOperand(1), *this, LI))
+        setEscaped(Loc, II->getParent());
       return;
     }
     setEscaped(GCPtr::create(V, *this, LI), II->getParent());
@@ -3749,7 +3770,12 @@ public:
 
   void visitStoreInst(StoreInst &SI) {
     Value *V = SI.getValueOperand();
-    if (!containsGCPtrType(V->getType()) || isValueInvalid(V)) {
+    if (!containsGCPtrType(V->getType())) {
+      return;
+    }
+    if (isUndefOrPoison(V)) {
+      if (GCPtr *Loc = GCPtr::create(SI.getPointerOperand(), *this, LI))
+        setEscaped(Loc, SI.getParent());
       return;
     }
     if (isa<StructType>(V->getType())) {
