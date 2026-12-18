@@ -38,6 +38,15 @@ findCallsAtConstantOffset(SmallVectorImpl<DevirtCallSite> &DevirtCalls,
     if (isa<BitCastInst>(User)) {
       findCallsAtConstantOffset(DevirtCalls, HasNonCallUses, User, Offset, CI,
                                 DT);
+    } else if (auto *II = dyn_cast<IntrinsicInst>(User);
+               II && II->getIntrinsicID() == Intrinsic::cj_vfe_info &&
+               U.getOperandNo() == 0) {
+      // Cangjie wraps the loaded function table slot in llvm.cj.vfe.info to
+      // carry VFE metadata. It returns its first operand unchanged, so look
+      // through it to the real indirect call instead of treating the
+      // intrinsic call itself as the virtual call site.
+      findCallsAtConstantOffset(DevirtCalls, HasNonCallUses, II, Offset, CI,
+                                DT);
     } else if (auto *CI = dyn_cast<CallInst>(User)) {
       DevirtCalls.push_back({Offset, *CI});
     } else if (auto *II = dyn_cast<InvokeInst>(User)) {

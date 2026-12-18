@@ -69,6 +69,15 @@ cl::opt<std::string> InputFileName("cj-ic-input-file",
                                    cl::init("./ProfileOutput.txt"));
 cl::opt<bool> EnableCJNewArrayFast("enable-cangjie-new-array-fastpath",
                                    cl::init(true), cl::ReallyHidden);
+// Tier-3 ThinLTO whole-program devirtualization
+// (docs/design/thinlto_wpd_devirtualization.md 3.3). Only the LTO driver path
+// may turn this on: the emitted llvm.public.type.test is resolved by the LTO
+// link (to llvm.type.test under whole-program visibility, to true otherwise),
+// so non-LTO code generation must never see it.
+cl::opt<bool> CJWPDTypeTests(
+    "cj-wpd-type-tests", cl::init(false), cl::Hidden,
+    cl::desc("Emit llvm.public.type.test + llvm.assume on Cangjie class "
+             "function table loads for whole-program devirtualization"));
 } // namespace llvm
 
 namespace {
@@ -857,6 +866,33 @@ public:
     }
   }
 
+  // Under LTO, tell whole-program devirtualization that the function table
+  // pointer \p FuncTable points into a `.ft` table carrying
+  // `!type !{i64 0, !"_CJT.vt.<I>"}`, where I is the call's `!IntroType`:
+  //   %t = call i1 @llvm.public.type.test(ptr %ft, metadata !"_CJT.vt.<I>")
+  //   call void @llvm.assume(i1 %t)
+  // The slot load that follows is then the constant-offset load WPD matches.
+  // This must come after CJ_MCC_UpdateVMT, which publishes the table.
+  void emitWPDTypeTest(IRBuilder<> &IRB, CallBase *CB, Value *FuncTable) {
+    MDNode *IntroMD = CB->getMetadata(LLVMContext::MD_intro_type);
+    if (!IntroMD || IntroMD->getNumOperands() == 0)
+      return;
+    auto *IntroName = dyn_cast<MDString>(IntroMD->getOperand(0));
+    if (!IntroName || IntroName->getString().empty())
+      return;
+    LLVMContext &Ctx = CB->getContext();
+    Module *M = CB->getModule();
+    MDString *TypeId =
+        MDString::get(Ctx, ("_CJT.vt." + IntroName->getString()).str());
+    Function *TypeTestFn =
+        Intrinsic::getDeclaration(M, Intrinsic::public_type_test);
+    Value *Ptr = IRB.CreateBitCast(FuncTable, IRB.getInt8PtrTy());
+    CallInst *Test = IRB.CreateCall(
+        TypeTestFn, {Ptr, MetadataAsValue::get(Ctx, TypeId)});
+    Function *AssumeFn = Intrinsic::getDeclaration(M, Intrinsic::assume);
+    IRB.CreateCall(AssumeFn, {Test});
+  }
+
   // %0 = getelementptr i8, i8* %ti, i32 72
   // %1 = bitcast i8* %0 to i8***
   // %2 = load i8**, i8*** %1
@@ -917,6 +953,8 @@ public:
     auto *LI2 = IRB.CreateLoad(TableTy, BS2);
     LI2->setMetadata(LLVMContext::MD_invariant_load,
                      MDNode::get(CB->getContext(), {}));
+    if (CJWPDTypeTests)
+      emitWPDTypeTest(IRB, CB, LI2);
     auto *GEP3 = IRB.CreateGEP(Int8PtrTy, LI2, CB->getArgOperand(2));
     auto *LI3 = IRB.CreateLoad(Int8PtrTy, GEP3);
     LI3->setMetadata(LLVMContext::MD_intro_type,
