@@ -253,15 +253,22 @@ void CJObjectReuseOpt::collectNoEscapeValue(Function &F,
         if (!Allocation || !hasMatchingAllocationSize(Allocation, ByteSize, DL))
           continue;
 
+        // Reuse rewrites the whole heap allocation, so every pointer derived
+        // from it must stay local, not just the receiver: the allocation
+        // itself or a sibling cast of it may be stored, returned or passed to
+        // a capturing call while the receiver only reaches the constructor.
         bool IsStack = isa<AllocaInst>(Allocation);
-        if (IsStack || !PointerMayBeCaptured(Addr, true, true)) {
-          uint64_t BitSize = ByteSize * BYTE_BIT_WIDTH;
-          (IsStack ? StackVars : HeapVars)[BitSize].push_back(CB);
+        if (!IsStack &&
+            PointerMayBeCaptured(Allocation, /*ReturnCaptures=*/true,
+                                 /*StoreCaptures=*/true))
+          continue;
+
+        uint64_t BitSize = ByteSize * BYTE_BIT_WIDTH;
+        (IsStack ? StackVars : HeapVars)[BitSize].push_back(CB);
 #ifndef NDEBUG
-          LLVM_DEBUG(dbgs() << "BitSize: " << std::to_string(BitSize)
-                            << ", no escape CB:" << *CB << "\n");
+        LLVM_DEBUG(dbgs() << "BitSize: " << std::to_string(BitSize)
+                          << ", no escape CB:" << *CB << "\n");
 #endif
-        }
       }
     }
   }
