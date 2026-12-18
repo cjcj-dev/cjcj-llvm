@@ -1134,6 +1134,17 @@ static bool isNullEqualityCheck(const ICmpInst &I) {
                             isa<ConstantPointerNull>(I.getOperand(1)));
 }
 
+// A pointer outside the GC address space that still points into a managed
+// object, for example after an addrspacecast out of addrspace(1). The store
+// and return handlers only follow managed values, so storing or returning
+// such a pointer would otherwise capture the object unnoticed.
+static bool isUnmanagedAddressOfManagedObject(Value *V) {
+  if (!V->getType()->isPointerTy() || isGCPointerType(V->getType()))
+    return false;
+  Value *Base = findMemoryBasePointer(V);
+  return Base != V && isGCPointerType(Base->getType());
+}
+
 class EADepthImpl : public InstVisitor<EADepthImpl> {
   // Befriend the base class so it can delegate to private visit methods.
   friend class InstVisitor<EADepthImpl>;
@@ -1637,6 +1648,7 @@ public:
   void visitStoreInst(StoreInst &I) {
     Value *V = I.getValueOperand();
     if (!containsGCPtrType(V->getType())) {
+      escapeUnmanagedAddress(V, I);
       return;
     }
     Value *P = I.getPointerOperand();
@@ -1698,6 +1710,13 @@ public:
     handleCallArgs(I);
   }
 
+  void escapeUnmanagedAddress(Value *V, Instruction &I) {
+    if (!isUnmanagedAddressOfManagedObject(V))
+      return;
+    if (ObjectLocation *Loc = getOrCreateLocation(V))
+      markEscaped(Loc, &I);
+  }
+
   void visitMemCpyOrMove(Instruction &I) {
     Value *P = I.getOperand(0);
     Value *V = I.getOperand(1);
@@ -1707,6 +1726,7 @@ public:
   void visitReturnInst(ReturnInst &I) {
     Value *Ret = I.getOperand(0);
     if (!isGCPointerType(Ret->getType())) {
+      escapeUnmanagedAddress(Ret, I);
       return;
     }
     auto Loc = getOrCreateLocation(Ret);
@@ -3617,6 +3637,14 @@ public:
     }
   }
 
+  void escapeUnmanagedAddress(Value *V, BasicBlock *BB) {
+    if (!isUnmanagedAddressOfManagedObject(V))
+      return;
+    int Offset = 0;
+    if (GCPtr *P = GCPtr::create(getBaseValue(V, Offset), *this, LI))
+      setEscaped(P, BB);
+  }
+
   // If both GP1 and GP2 are not in a loop, should not call this functon.
   bool isInSameLoop(GCPtr *GP1, GCPtr *GP2) {
     assert(GP1->LoopDepth + GP2->LoopDepth > 0);
@@ -3787,6 +3815,7 @@ public:
   void visitStoreInst(StoreInst &SI) {
     Value *V = SI.getValueOperand();
     if (!containsGCPtrType(V->getType())) {
+      escapeUnmanagedAddress(V, SI.getParent());
       return;
     }
     if (isUndefOrPoison(V)) {
@@ -3885,6 +3914,8 @@ public:
       if (RetPtr != nullptr) {
         setEscaped(RetPtr, I.getParent());
       }
+    } else {
+      escapeUnmanagedAddress(Ret, I.getParent());
     }
   }
 
@@ -3900,7 +3931,77 @@ public:
     handleLoad(V, &EVT);
   }
 
+  // GEPs and pointer casts derive an address within the same object.
+  // getBaseValue folds them into their base, so every consumer of the derived
+  // pointer is checked against that base and the cast itself is not a use. A
+  // vector GEP, however, yields addresses that the operand-based handlers
+  // below cannot follow, so it escapes.
+  void visitGetElementPtrInst(GetElementPtrInst &GEP) {
+    if (GEP.getType()->isVectorTy())
+      escapeAllOperand(&GEP);
+  }
+  void visitBitCastInst(BitCastInst &BC) {}
+  void visitAddrSpaceCastInst(AddrSpaceCastInst &ASC) {}
+
+  // An integer-to-pointer cast is not a use of any object by itself. When
+  // getBaseValue maps it back to a tracked pointer (see visitPtrToIntInst),
+  // consumers of the result are checked against that pointer.
+  void visitIntToPtrInst(IntToPtrInst &I) {}
+
+  // Converting an object address to an integer exposes it to integer
+  // arithmetic, comparisons and stores that this analysis does not track. In
+  // particular, an integer compare of addresses from different iterations
+  // would wrongly become equal once a loop allocation is hoisted to a single
+  // alloca. Only the forms that getBaseValue maps straight back to the same
+  // object stay transparent.
+  void visitPtrToIntInst(PtrToIntInst &I) {
+    if (isRecoveredAsSameObject(I))
+      return;
+    escapeAllOperand(&I);
+  }
+
+  // Control flow that cannot consume a managed pointer.
+  void visitBranchInst(BranchInst &I) {}
+  void visitSwitchInst(SwitchInst &I) {}
+  void visitIndirectBrInst(IndirectBrInst &I) {}
+  void visitUnreachableInst(UnreachableInst &I) {}
+
+  // Fail closed: any instruction without a dedicated handler above (for
+  // example atomicrmw, cmpxchg, freeze, insertvalue, insertelement, va_arg or
+  // callbr) escapes every managed pointer it consumes, and its own result if
+  // that is a managed pointer, as EADepthImpl does.
+  void visitInstruction(Instruction &I) { escapeAllOperand(&I); }
+
 private:
+  static bool isGCIntToPtr(const User *U) {
+    return isa<IntToPtrInst>(U) && isGCPointerType(U->getType());
+  }
+
+  // True if every use of the integer address feeds back into a managed
+  // pointer to the same object, either directly through inttoptr or through
+  // the uncolour peel inttoptr(and(ptrtoint P, AddressMask)). getBaseValue
+  // resolves both forms to P.
+  static bool isRecoveredAsSameObject(PtrToIntInst &I) {
+    if (I.use_empty())
+      return false;
+    for (User *U : I.users()) {
+      if (isGCIntToPtr(U))
+        continue;
+      auto *BO = dyn_cast<BinaryOperator>(U);
+      if (!BO || BO->getOpcode() != Instruction::And || BO->use_empty())
+        return false;
+      auto *Mask = dyn_cast<ConstantInt>(BO->getOperand(1));
+      if (!Mask)
+        Mask = dyn_cast<ConstantInt>(BO->getOperand(0));
+      if (!Mask || !(Mask->getValue().isMask() ||
+                     Mask->getZExtValue() == 0x0000FFFFFFFFFFFFULL))
+        return false;
+      if (!all_of(BO->users(), isGCIntToPtr))
+        return false;
+    }
+    return true;
+  }
+
   CallGraphUpdater &CGUpdater;
 
   Module *M;
