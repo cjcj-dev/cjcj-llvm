@@ -46,6 +46,7 @@
 #include "llvm/Transforms/Scalar/CJRSSCE.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
 #define DEBUG_TYPE "cj-generic-intrinsic-opt"
@@ -85,6 +86,20 @@ static bool isStackToStackCopy(Value *Src, Value *Dst) {
   return false;
 }
 
+// A generic field pointer addresses a field (or array element) inside the
+// object rooted at \p Base, not the payload start. It only inherits the object
+// start alignment through a constant offset from \p Base, and never more than
+// the payload side claims (\p MaxAlign). Otherwise only claim what can be
+// proven about the field pointer itself.
+static Align getFieldAlign(Value *Field, Value *Base, Align MaxAlign,
+                           const DataLayout &DL, const Instruction *CxtI) {
+  int64_t Offset = 0;
+  const Value *FieldBase = GetPointerBaseWithConstantOffset(Field, Offset, DL);
+  if (FieldBase->stripPointerCasts() == Base->stripPointerCasts())
+    return commonAlignment(MaxAlign, static_cast<uint64_t>(Offset));
+  return getKnownAlignment(Field, DL, CxtI);
+}
+
 static void lowerToMemcpy(CallInst *CI, Value *SizeOp,
                           MemorySSAUpdater &MSSAU) {
   IRBuilder<> IRB(CI);
@@ -95,6 +110,7 @@ static void lowerToMemcpy(CallInst *CI, Value *SizeOp,
   const uint32_t HeadSize = getObjectHeadSize(*CI->getModule());
   // The payload is only as aligned as the 8-byte object start allows.
   const Align PayloadAlign = commonAlignment(Align(8), HeadSize);
+  const DataLayout &DL = CI->getModule()->getDataLayout();
 
   switch (CI->getIntrinsicID()) {
   default:
@@ -111,15 +127,21 @@ static void lowerToMemcpy(CallInst *CI, Value *SizeOp,
   case Intrinsic::cj_gcread_generic: {
     Idxs.push_back(ConstantInt::get(I32Ty, HeadSize));
     Value *DstPtr = IRB.CreateGEP(I8Ty, CI->getArgOperand(0), {Idxs});
-    NewInst = IRB.CreateMemCpy(DstPtr, PayloadAlign, CI->getArgOperand(2),
-                               PayloadAlign, SizeOp);
+    Value *FieldPtr = CI->getArgOperand(2);
+    Align FieldAlign = getFieldAlign(FieldPtr, CI->getArgOperand(1),
+                                     PayloadAlign, DL, CI);
+    NewInst = IRB.CreateMemCpy(DstPtr, PayloadAlign, FieldPtr, FieldAlign,
+                               SizeOp);
     break;
   }
   case Intrinsic::cj_gcwrite_generic: {
     Idxs.push_back(ConstantInt::get(I32Ty, HeadSize));
     Value *SrcPtr = IRB.CreateGEP(I8Ty, CI->getArgOperand(2), {Idxs});
-    NewInst = IRB.CreateMemCpy(CI->getArgOperand(1), PayloadAlign, SrcPtr,
-                               PayloadAlign, SizeOp);
+    Value *FieldPtr = CI->getArgOperand(1);
+    Align FieldAlign = getFieldAlign(FieldPtr, CI->getArgOperand(0),
+                                     PayloadAlign, DL, CI);
+    NewInst = IRB.CreateMemCpy(FieldPtr, FieldAlign, SrcPtr, PayloadAlign,
+                               SizeOp);
     break;
   }
   }
