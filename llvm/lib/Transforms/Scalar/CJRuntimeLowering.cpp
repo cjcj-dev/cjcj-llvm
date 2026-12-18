@@ -23,6 +23,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TypeMetadataUtils.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/CJIntrinsics.h"
@@ -883,7 +884,9 @@ public:
     LLVMContext &Ctx = CB->getContext();
     Module *M = CB->getModule();
     MDString *TypeId =
-        MDString::get(Ctx, ("_CJT.vt." + IntroName->getString()).str());
+        MDString::get(Ctx, (Twine(CJFuncTableTypeIdPrefix) +
+                            IntroName->getString())
+                               .str());
     Function *TypeTestFn =
         Intrinsic::getDeclaration(M, Intrinsic::public_type_test);
     Value *Ptr = IRB.CreateBitCast(FuncTable, IRB.getInt8PtrTy());

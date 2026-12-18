@@ -14,6 +14,7 @@
 #ifndef LLVM_ANALYSIS_TYPEMETADATAUTILS_H
 #define LLVM_ANALYSIS_TYPEMETADATAUTILS_H
 
+#include "llvm/ADT/StringRef.h"
 #include <cstdint>
 
 namespace llvm {
@@ -25,6 +26,7 @@ class Constant;
 class Function;
 class DominatorTree;
 class Instruction;
+class Metadata;
 class Module;
 
 /// The type of CFI jumptable needed for a function.
@@ -80,6 +82,17 @@ Constant *getPointerAtOffset(Constant *I, uint64_t Offset, Module &M,
 /// Finds the same "relative pointer" pattern as described above, where the
 /// target is `F`, and replaces the entire pattern with a constant zero.
 void replaceRelativePointerUsersWithZero(Function *F);
+
+/// Prefix of the type identifiers carried by Cangjie class function tables
+/// (`.ft` globals, `!type !{i64 0, !"_CJT.vt.<I>"}`) and tested on lowered
+/// Cangjie virtual calls, where <I> is the call's `!IntroType`.
+constexpr StringLiteral CJFuncTableTypeIdPrefix("_CJT.vt.");
+
+/// Returns true if \p TypeId names a Cangjie function table type. The table
+/// pointer such a type is tested on may be a runtime-allocated copy of a `.ft`
+/// global (CJ_MCC_UpdateVMT), so only the slot contents of the `.ft` globals,
+/// not their addresses or the memory around them, describe it.
+bool isCJFuncTableTypeId(const Metadata *TypeId);
 
 } // namespace llvm
 

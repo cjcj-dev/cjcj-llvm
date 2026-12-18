@@ -16,6 +16,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 
 using namespace llvm;
@@ -223,4 +224,9 @@ void llvm::replaceRelativePointerUsersWithZero(Function *F) {
           ConstantInt::get(SubExpr->getType(), 0));
     }
   }
+}
+
+bool llvm::isCJFuncTableTypeId(const Metadata *TypeId) {
+  auto *Name = dyn_cast_or_null<MDString>(TypeId);
+  return Name && Name->getString().startswith(CJFuncTableTypeIdPrefix);
 }

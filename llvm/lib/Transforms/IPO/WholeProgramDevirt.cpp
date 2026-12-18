@@ -2244,7 +2244,14 @@ bool DevirtModule::run() {
     if (tryFindVirtualCallTargets(TargetsForSlot, TypeMemberInfos,
                                   S.first.ByteOffset, ExportSummary)) {
 
-      if (!trySingleImplDevirt(ExportSummary, TargetsForSlot, S.second, Res)) {
+      // A Cangjie function table pointer may be a runtime-allocated copy of a
+      // `.ft` global (CJ_MCC_UpdateVMT), so only its slot contents are known.
+      // Virtual constant propagation (bytes stored around the global), unique
+      // return values (address comparison) and branch funnels (address
+      // dispatch) all rely on the table being the global itself, so only
+      // single-implementation devirtualization is done for these slots.
+      if (!trySingleImplDevirt(ExportSummary, TargetsForSlot, S.second, Res) &&
+          !isCJFuncTableTypeId(S.first.TypeID)) {
         DidVirtualConstProp |=
             tryVirtualConstProp(TargetsForSlot, S.second, Res, S.first);
 
