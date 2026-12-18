@@ -2680,7 +2680,9 @@ static bool shouldKeepConcreteBack(CJEscapeAnalysis &EA, GCPtr *P, int Back) {
 }
 
 void CJEscapeAnalysis::setInfoEscaped(GCPtr *GP, BasicBlock *BB) {
-  assert(GP && "CJEscapeAnalysis::setInfoEscaped GCPtr should not be nullptr!");
+  if (!GP) {
+    return;
+  }
   GP->setInfoEscaped();
   if (!EscapeBBInfo[BB].count(GP)) {
     EscapeBBInfo[BB][GP] = NotEscape;
@@ -3633,8 +3635,9 @@ public:
   void escapeAllOperand(Instruction *I) {
     int Offset = 0;
     if (isGCPointerType(I->getType())) {
-      GCPtr *PI = GCPtr::create(I, *this, LI);
-      setEscaped(PI, I->getParent());
+      if (GCPtr *PI = GCPtr::create(I, *this, LI)) {
+        setEscaped(PI, I->getParent());
+      }
     }
 
     for (unsigned Idx = 0; Idx < I->getNumOperands(); Idx++) {

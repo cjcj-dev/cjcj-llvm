@@ -52,6 +52,9 @@ public:
 
   // Record that P is fully escaped in BB
   void setEscaped(GCPtr *P, BasicBlock *BB) {
+    if (!P) {
+      return;
+    }
     if (!EscapeBBInfo[BB].count(P) || EscapeBBInfo[BB][P] < Escaped) {
       EscapeBBInfo[BB][P] = Escaped;
     }
