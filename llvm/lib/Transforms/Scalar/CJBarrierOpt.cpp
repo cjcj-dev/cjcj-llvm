@@ -53,6 +53,18 @@ static cl::opt<bool> EnableStaticRefCSE(
     cl::desc("Forward dominating and merged gcread.static.ref values"),
     cl::init(true), cl::Hidden);
 
+static cl::opt<bool> EnableHeapRefReadCSE(
+    "cj-heap-ref-read-cse",
+    cl::desc("Remove gcread.ref barriers made redundant by a dominating "
+             "gcread.ref of the same slot with no intervening safepoint or "
+             "potential write on any path"),
+    cl::init(true), cl::Hidden);
+
+static cl::opt<unsigned> HeapRefReadCSEBlockBudget(
+    "cj-heap-ref-read-cse-block-budget",
+    cl::desc("Maximum number of blocks scanned per gcread.ref CSE query"),
+    cl::init(64), cl::Hidden);
+
 const static DenseSet<StringRef> NewMallocArrayFunc {
     "CJ_MCC_NewArray", "CJ_MCC_NewArray8", "CJ_MCC_NewArray16",
     "CJ_MCC_NewArray32", "CJ_MCC_NewArray64", "CJ_MCC_NewObjArray"
@@ -1933,6 +1945,196 @@ static bool optimizeStaticRefReads(Function &F) {
   return Changed;
 }
 
+// Heap read-barrier CSE for llvm.cj.gcread.ref.
+//
+// A gcread.ref R is replaced by an earlier gcread.ref D of the same
+// (BaseObj, FieldPtr) pair only when D dominates R and *every* CFG path from D
+// to R is free of:
+//   1. anything that may reach a GC safepoint. Under ZGC-style colored
+//      pointers, relocation and the good-color flip only happen at safepoints,
+//      so a reference loaded through the barrier stays valid until the next
+//      one. Every non-intrinsic call is a potential safepoint after
+//      PlaceSafepoints (polls, allocations, runtime and user calls);
+//   2. anything that may write the field slot: stores, gcwrite/memory
+//      intrinsics, atomics, fences, and ordered or volatile loads.
+// The check is fail-closed. Only reads of other slots, debug/lifetime/assume
+// markers, non-writing generic LLVM intrinsics, and plain stores or
+// gcwrite.ref to a provably disjoint constant offset from the same base are
+// allowed in between.
+// A read that is redundant with a read before a loop is also removed when the
+// loop body is free of the above, which covers loop-invariant field reads
+// without speculatively hoisting anything.
+
+// Fail-closed proof that [PtrA, PtrA + SizeA) and [PtrB, PtrB + SizeB) never
+// overlap: both must reduce to the same SSA base with constant offsets.
+static bool isProvablyDisjointHeapSlot(const Value *PtrA, uint64_t SizeA,
+                                       const Value *PtrB, uint64_t SizeB,
+                                       const DataLayout &DL) {
+  if (!PtrA->getType()->isPointerTy() || !PtrB->getType()->isPointerTy())
+    return false;
+  APInt OffA(DL.getIndexTypeSizeInBits(PtrA->getType()), 0);
+  APInt OffB(DL.getIndexTypeSizeInBits(PtrB->getType()), 0);
+  const Value *BaseA = PtrA->stripAndAccumulateConstantOffsets(
+      DL, OffA, /*AllowNonInbounds=*/true);
+  const Value *BaseB = PtrB->stripAndAccumulateConstantOffsets(
+      DL, OffB, /*AllowNonInbounds=*/true);
+  if (BaseA != BaseB || OffA.getBitWidth() != OffB.getBitWidth() ||
+      !OffA.isSignedIntN(64) || !OffB.isSignedIntN(64))
+    return false;
+  return rangesDisjoint(OffA.getSExtValue(), SizeA, OffB.getSExtValue(), SizeB);
+}
+
+// Returns false only if I provably neither reaches a GC safepoint nor writes
+// the RefSize bytes at FieldPtr.
+static bool mayKillHeapRefRead(const Instruction &I, const Value *FieldPtr,
+                               uint64_t RefSize, const DataLayout &DL) {
+  if (isa<FenceInst>(I) || isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))
+    return true;
+  if (const auto *LI = dyn_cast<LoadInst>(&I))
+    return !LI->isUnordered();
+  if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+    if (!SI->isUnordered())
+      return true;
+    uint64_t StoreSize =
+        DL.getTypeStoreSize(SI->getValueOperand()->getType()).getFixedSize();
+    return !isProvablyDisjointHeapSlot(SI->getPointerOperand(), StoreSize,
+                                       FieldPtr, RefSize, DL);
+  }
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (!CB)
+    return I.mayWriteToMemory();
+  // Any non-intrinsic call (including indirect calls, inline asm, polls and
+  // gc-leaf runtime helpers) is treated as a potential safepoint/clobber.
+  const auto *II = dyn_cast<IntrinsicInst>(CB);
+  if (!II)
+    return true;
+  switch (II->getIntrinsicID()) {
+  case Intrinsic::cj_gcread_ref:
+  case Intrinsic::cj_gcread_static_ref:
+  case Intrinsic::dbg_declare:
+  case Intrinsic::dbg_value:
+  case Intrinsic::dbg_label:
+  case Intrinsic::lifetime_start:
+  case Intrinsic::lifetime_end:
+  case Intrinsic::assume:
+  case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+    return false;
+  case Intrinsic::cj_gcwrite_ref:
+    // Value, BaseObj, FieldPtr.
+    return !isProvablyDisjointHeapSlot(CB->getArgOperand(2), RefSize, FieldPtr,
+                                       RefSize, DL);
+  default:
+    break;
+  }
+  // Other Cangjie intrinsics may be lowered to runtime calls; keep them as
+  // barriers to the optimization.
+  if (II->getCalledFunction()->getName().startswith("llvm.cj."))
+    return true;
+  return !(CB->doesNotAccessMemory() || CB->onlyReadsMemory());
+}
+
+// Checks every path from Dom (which must dominate Use) to Use, walking
+// backwards from Use until the block of Dom is reached.
+static bool isHeapRefReadAvailable(CallInst *Dom, CallInst *Use,
+                                   const DataLayout &DL) {
+  const Value *FieldPtr = Use->getArgOperand(1);
+  uint64_t RefSize = DL.getTypeStoreSize(Use->getType()).getFixedSize();
+  auto RangeIsClean = [&](BasicBlock::iterator It, BasicBlock::iterator End) {
+    for (; It != End; ++It)
+      if (mayKillHeapRefRead(*It, FieldPtr, RefSize, DL))
+        return false;
+    return true;
+  };
+
+  BasicBlock *DomBB = Dom->getParent();
+  BasicBlock *UseBB = Use->getParent();
+  // Dom dominates Use within one block, so Dom precedes Use and any path that
+  // leaves the block re-executes Dom before reaching Use.
+  if (DomBB == UseBB)
+    return RangeIsClean(std::next(Dom->getIterator()), Use->getIterator());
+
+  if (!RangeIsClean(UseBB->begin(), Use->getIterator()))
+    return false;
+  SmallVector<BasicBlock *, 16> Worklist(predecessors(UseBB));
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  while (!Worklist.empty()) {
+    BasicBlock *BB = Worklist.pop_back_val();
+    if (!Visited.insert(BB).second)
+      continue;
+    if (Visited.size() > HeapRefReadCSEBlockBudget)
+      return false;
+    if (BB == DomBB) {
+      if (!RangeIsClean(std::next(Dom->getIterator()), DomBB->end()))
+        return false;
+      continue;
+    }
+    if (!RangeIsClean(BB->begin(), BB->end()))
+      return false;
+    Worklist.append(pred_begin(BB), pred_end(BB));
+  }
+  return true;
+}
+
+static bool optimizeHeapRefReads(Function &F) {
+  if (!EnableHeapRefReadCSE || F.isDeclaration() || F.empty())
+    return false;
+
+  bool HasRead = false;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::cj_gcread_ref) {
+        HasRead = true;
+        break;
+      }
+  if (!HasRead)
+    return false;
+
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  DominatorTree DT(F);
+  // Reads that are still live, keyed by (BaseObj, FieldPtr) and kept in RPO
+  // order. Keys are read at visit time so chains such as
+  // gcread(gcread(o, f), g) are canonicalized once the inner read is removed.
+  DenseMap<std::pair<Value *, Value *>, SmallVector<CallInst *, 4>> Avail;
+  // Only the closest few dominating reads are tried, bounding compile time.
+  constexpr unsigned MaxCandidates = 4;
+  bool Changed = false;
+
+  ReversePostOrderTraversal<Function *> RPOT(&F);
+  for (BasicBlock *BB : RPOT) {
+    for (Instruction &I : make_early_inc_range(*BB)) {
+      auto *Read = dyn_cast<CallInst>(&I);
+      if (!Read || Read->getIntrinsicID() != Intrinsic::cj_gcread_ref ||
+          Read->arg_size() != 2)
+        continue;
+      auto &Reads = Avail[{Read->getArgOperand(0), Read->getArgOperand(1)}];
+      CallInst *Leader = nullptr;
+      unsigned Tried = 0;
+      for (CallInst *Cand : llvm::reverse(Reads)) {
+        if (Tried == MaxCandidates)
+          break;
+        if (Cand->getType() != Read->getType() ||
+            Cand->getCalledFunction() != Read->getCalledFunction() ||
+            !DT.dominates(Cand, Read))
+          continue;
+        ++Tried;
+        if (isHeapRefReadAvailable(Cand, Read, DL)) {
+          Leader = Cand;
+          break;
+        }
+      }
+      if (!Leader) {
+        Reads.push_back(Read);
+        continue;
+      }
+      Read->replaceAllUsesWith(Leader);
+      Read->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 } // namespace
 
 static bool optCJBarrierModule(Module &M,
@@ -1948,6 +2150,7 @@ static bool optCJBarrierModule(Module &M,
       BarriersCheck BC(&F, &LI);
       Changed |= BC.run();
       Changed |= optimizeStaticRefReads(F);
+      Changed |= optimizeHeapRefReads(F);
     }
   }
   return Changed;
