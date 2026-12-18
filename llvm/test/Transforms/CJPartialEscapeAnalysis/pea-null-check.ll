@@ -1,5 +1,5 @@
 ; RUN: opt -opaque-pointers -passes='cgscc(cj-pea),verify' -S %s | FileCheck %s
-; RUN: opt -opaque-pointers -passes='cgscc(cj-pea),verify' -cj-disable-partial-ea -S %s | FileCheck %s --check-prefixes=CHECK,NOPEA
+; RUN: opt -opaque-pointers -passes='cgscc(cj-pea),verify' -cj-disable-partial-ea -S %s | FileCheck %s
 
 ; An equality test against null does not publish an allocation, so it must not
 ; mark the object escaped, neither locally nor in a callee's parameter summary.
@@ -156,9 +156,9 @@ some:
 ; Comparing against another pointer observes identity. A hoisted loop alloca
 ; would make objects from different iterations compare equal.
 ; CHECK-LABEL: define i1 @compare_with_other(
-; NOPEA: call ptr addrspace(1) @CJ_MCC_NewObject(
-; NOPEA-NOT: alloca { ptr, %Holder }
-; NOPEA: icmp eq ptr addrspace(1) %object, %other
+; CHECK-NOT: alloca { ptr, %Holder }
+; CHECK: %object = call ptr addrspace(1) @CJ_MCC_NewObject(
+; CHECK: icmp eq ptr addrspace(1) %object, %other
 define i1 @compare_with_other(i64 %v, ptr addrspace(1) %other) gc "cangjie" {
   %object = call ptr addrspace(1) @CJ_MCC_NewObject(ptr @holder.ti, i32 16)
   %field = getelementptr inbounds i8, ptr addrspace(1) %object, i64 8
@@ -168,9 +168,9 @@ define i1 @compare_with_other(i64 %v, ptr addrspace(1) %other) gc "cangjie" {
 }
 
 ; CHECK-LABEL: define i1 @compare_across_iterations(
-; NOPEA-NOT: alloca { ptr, %Holder }
-; NOPEA: %obj = call ptr addrspace(1) @CJ_MCC_NewObject(
-; NOPEA: icmp eq ptr addrspace(1) %obj, %prev
+; CHECK-NOT: alloca { ptr, %Holder }
+; CHECK: %obj = call ptr addrspace(1) @CJ_MCC_NewObject(
+; CHECK: icmp eq ptr addrspace(1) %obj, %prev
 define i1 @compare_across_iterations(i64 %n) gc "cangjie" {
 entry:
   br label %loop

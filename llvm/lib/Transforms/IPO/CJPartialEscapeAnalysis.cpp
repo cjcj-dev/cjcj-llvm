@@ -1124,6 +1124,16 @@ static bool mayAccessGCReferences(Value *V) {
   return !BaseType || containsGCPtrType(BaseType);
 }
 
+// An equality test against null only observes that the pointer is non-null.
+// Neither a heap allocation nor its promoted alloca is ever null, so the
+// result is unchanged by promotion and the object is not published. Other
+// comparisons can observe pointer identity, which a single alloca reused
+// across loop iterations does not preserve, so they must escape.
+static bool isNullEqualityCheck(const ICmpInst &I) {
+  return I.isEquality() && (isa<ConstantPointerNull>(I.getOperand(0)) ||
+                            isa<ConstantPointerNull>(I.getOperand(1)));
+}
+
 class EADepthImpl : public InstVisitor<EADepthImpl> {
   // Befriend the base class so it can delegate to private visit methods.
   friend class InstVisitor<EADepthImpl>;
@@ -1758,14 +1768,8 @@ public:
     enqueueUsers(&EVT);
   }
 
-  // An equality test against null only observes that the pointer is
-  // non-null. Neither a heap allocation nor its promoted alloca is ever null,
-  // so the result is unchanged by promotion and the object is not published.
-  // Other comparisons can observe pointer identity, which a single alloca
-  // reused across loop iterations does not preserve, so they still escape.
   void visitICmpInst(ICmpInst &I) {
-    if (I.isEquality() && (isa<ConstantPointerNull>(I.getOperand(0)) ||
-                           isa<ConstantPointerNull>(I.getOperand(1))))
+    if (isNullEqualityCheck(I))
       return;
     escapeAllOperand(&I);
   }
@@ -3859,6 +3863,15 @@ public:
       }
     }
     handleCallArgs(CI);
+  }
+
+  // Unlike most unhandled instructions, an identity comparison must escape:
+  // promotion replaces every dynamic instance of a loop allocation with one
+  // hoisted alloca, so objects from different iterations would compare equal.
+  void visitICmpInst(ICmpInst &I) {
+    if (isNullEqualityCheck(I))
+      return;
+    escapeAllOperand(&I);
   }
 
   // if not has any new. skip this func
