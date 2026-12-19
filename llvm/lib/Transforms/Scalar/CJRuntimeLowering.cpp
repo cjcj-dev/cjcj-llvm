@@ -62,12 +62,6 @@ extern cl::opt<bool> CJLTOOpt;
 extern cl::opt<bool> CangjieJIT;
 extern cl::opt<bool> CJPipeline;
 
-cl::opt<bool> IVCallInstrEnable("iv-call-instrument-enable", cl::init(false));
-
-cl::opt<std::string> InputFileName("cj-ic-input-file",
-                                   cl::desc("Specify the input file"),
-                                   cl::value_desc("filename"),
-                                   cl::init("./ProfileOutput.txt"));
 cl::opt<bool> EnableCJNewArrayFast("enable-cangjie-new-array-fastpath",
                                    cl::init(true), cl::ReallyHidden);
 // Tier-3 ThinLTO whole-program devirtualization

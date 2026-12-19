@@ -339,7 +339,6 @@ cl::opt<bool> PrintPipelinePasses(
              "(best-effort only)."));
 extern cl::opt<bool> CJPipeline;
 extern cl::opt<bool> EnableCJBarrierSplit;
-extern cl::opt<bool> IVCallInstrEnable;
 } // namespace llvm
 
 namespace {
