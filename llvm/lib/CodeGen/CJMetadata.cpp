@@ -566,25 +566,41 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
     StringRef PACKAGEID = dyn_cast<MDString>(MD)->getString();
     DescSymbol = Context.getOrCreateSymbol(".Lmethod_desc." + PACKAGEID + "." +
                                            FuncName->getName());
-    // A return poll has already removed the frame containing the descriptor.
-    // Publish the same startPC used by the poll, without an entry prefix.
-    // The image loader sorts these relocated pairs to build its PC index;
-    // source order is not address order after linking multiple objects.
-    OS.pushSection();
-    OS.switchSection(Context.getMachOSection(
-        "__CJ_METADATA", "__cjfuncmap", MachO::S_ATTR_LIVE_SUPPORT,
-        SectionKind::getReadOnly()));
-    OS.emitValueToAlignment(8);
-    // A linker-visible local label makes each pair its own dead-strip atom.
-    // Live code keeps its pair, which in turn keeps the matching descriptor.
-    OS.emitLabel(Context.createLinkerPrivateTempSymbol());
-    OS.emitSymbolValue(FuncBegin, 8);
-    OS.emitSymbolValue(DescSymbol, 8);
-    OS.popSection();
   } else {
     DescSymbol =
         Context.getOrCreateSymbol(".Lmethod_desc." + FuncName->getName());
   }
+
+  // Every managed function contributes a relocated {startPC, descriptor}
+  // record.  The runtime consumes this table on all native object formats.
+  // Keep the record width equal to the target pointer width so the table is
+  // also valid for 32-bit Cangjie targets.
+  MCSection *FunctionMapSection = nullptr;
+  if (TT.isOSBinFormatMachO()) {
+    FunctionMapSection = Context.getMachOSection(
+        "__CJ_METADATA", "__cjfuncmap", MachO::S_ATTR_LIVE_SUPPORT,
+        SectionKind::getReadOnly());
+  } else if (TT.isOSBinFormatELF()) {
+    FunctionMapSection = Context.getELFSection(
+        "cjmeta_funcmap", ELF::SHT_PROGBITS,
+        ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
+  } else if (TT.isOSBinFormatCOFF()) {
+    FunctionMapSection = Context.getCOFFSection(
+        ".cjfuncmap$m",
+        COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
+        SectionKind::getReadOnly());
+  }
+  if (FunctionMapSection != nullptr) {
+    OS.pushSection();
+    OS.switchSection(FunctionMapSection);
+    OS.emitValueToAlignment(FuncPtrSize);
+    if (IsMachO)
+      OS.emitLabel(Context.createLinkerPrivateTempSymbol());
+    OS.emitSymbolValue(FuncBegin, FuncPtrSize);
+    OS.emitSymbolValue(DescSymbol, FuncPtrSize);
+    OS.popSection();
+  }
+
   OS.emitLabel(DescSymbol);
   // Emit StackMap offset
   MCSymbol *SMSymbol =
