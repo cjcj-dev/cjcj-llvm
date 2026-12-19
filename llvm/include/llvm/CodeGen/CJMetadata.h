@@ -82,7 +82,8 @@ public:
 private:
   void init();
   void emitDatas(const MCSymbol *FuncName, const MCSymbol *FuncBegin,
-                 const MCSymbol *FuncEnd, unsigned FuncNumber);
+                 const MCSymbol *FuncEnd, unsigned FuncNumber,
+                 StringRef ComdatGroup = StringRef());
   void emitSDKVersion();
   void emitMethodInfoTable();
   void emitGlobalInitFuncTable();

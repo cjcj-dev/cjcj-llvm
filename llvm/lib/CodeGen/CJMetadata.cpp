@@ -556,7 +556,8 @@ void CJMetadataInfo::emitEHTableOffset(unsigned FuncNumber) {
 
 void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
                                const MCSymbol *FuncBegin,
-                               const MCSymbol *FuncEnd, unsigned FuncNumber) {
+                               const MCSymbol *FuncEnd, unsigned FuncNumber,
+                               StringRef ComdatGroup) {
   // Emit MethodInfo symbol
   MCSymbol *DescSymbol = nullptr;
   if (IsMachO) {
@@ -583,12 +584,23 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
   } else if (TT.isOSBinFormatELF()) {
     FunctionMapSection = Context.getELFSection(
         "cjmeta_funcmap", ELF::SHT_PROGBITS,
-        ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
+         ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN, 0,
+         ComdatGroup, !ComdatGroup.empty(), NextUniqueSecID++, nullptr);
   } else if (TT.isOSBinFormatCOFF()) {
-    FunctionMapSection = Context.getCOFFSection(
+    if (!ComdatGroup.empty()) {
+      FunctionMapSection = Context.getCOFFSection(
         ".cjfuncmap$m",
-        COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
-        SectionKind::getReadOnly());
+         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
+             COFF::IMAGE_SCN_MEM_WRITE,
+          SectionKind::getReadOnly(), FuncName->getName(),
+          COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+    } else {
+      FunctionMapSection = Context.getCOFFSection(
+          ".cjfuncmap$m",
+          COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
+              COFF::IMAGE_SCN_MEM_WRITE,
+          SectionKind::getReadOnly());
+    }
   }
   if (FunctionMapSection != nullptr) {
     OS.pushSection();
@@ -714,7 +726,7 @@ void CJMetadataInfo::emitMethodInfoTable() {
     if (PerFuncELF)
       OS.emitValueToAlignment(4);
     emitDatas(std::get<0>(Method), std::get<1>(Method), std::get<2>(Method),
-              std::get<3>(Method));
+              std::get<3>(Method), std::get<4>(Method)->getComdat()->getName());
   }
 }
 
