@@ -1,4 +1,4 @@
-; RUN: opt -cj-simple-range-analysis -instcombine -simplifycfg -gvn -S < %s | FileCheck %s
+; RUN: opt -passes='cj-simple-range-analysis,instcombine,simplifycfg,gvn' -S < %s | FileCheck %s
 
 ; CHECK: bb2.i.i:
 ; CHECK-NEXT: %7 = fadd double %n, -5.000000e+00

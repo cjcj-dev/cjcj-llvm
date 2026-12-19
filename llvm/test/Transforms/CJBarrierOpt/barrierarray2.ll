@@ -1,4 +1,4 @@
-; RUN: opt --cj-barrier-opt -enable-new-pm=false -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 
 %BitMap = type { i32, [0 x i8] }

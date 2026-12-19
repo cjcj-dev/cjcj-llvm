@@ -17,7 +17,6 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFLAndersAliasAnalysis.h"
 #include "llvm/Analysis/CFLSteensAliasAnalysis.h"
-#include "llvm/Analysis/CJAliasAnalysis.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/InlineCost.h"
 #include "llvm/Analysis/ScopedNoAliasAA.h"
@@ -46,7 +45,6 @@
 using namespace llvm;
 
 namespace llvm {
-extern cl::opt<bool> CJPipeline;
 cl::opt<bool> CJDisableEscapeAnalysis("cj-disable-ea", cl::Hidden,
                                       cl::init(false));
 cl::opt<bool> RunPartialInlining("enable-partial-inlining", cl::Hidden,
@@ -174,7 +172,6 @@ cl::opt<AttributorRunOption> AttributorRun(
 
 extern cl::opt<bool> EnableKnowledgeRetention;
 } // namespace llvm
-extern cl::opt<int> MaxRecursionInl;
 PassManagerBuilder::PassManagerBuilder() {
     OptLevel = 2;
     SizeLevel = 0;
@@ -282,8 +279,6 @@ void PassManagerBuilder::addInitialAliasAnalysisPasses(
   // support "obvious" type-punning idioms.
   PM.add(createTypeBasedAAWrapperPass());
   PM.add(createScopedNoAliasAAWrapperPass());
-  if (CJPipeline)
-    PM.add(createCangjieAAWrapperPass());
 }
 
 void PassManagerBuilder::populateFunctionPassManager(
@@ -343,8 +338,6 @@ void PassManagerBuilder::addFunctionSimplificationPasses(
     MPM.add(createJumpThreadingPass());         // Thread jumps.
     MPM.add(createCorrelatedValuePropagationPass()); // Propagate conditionals
   }
-  if (CJPipeline && OptLevel > 1)
-    MPM.add(createCJSimpleRangeAnalysis());
   MPM.add(
       createCFGSimplificationPass(SimplifyCFGOptions().convertSwitchRangeToICmp(
           true))); // Merge & remove BBs
@@ -365,13 +358,6 @@ void PassManagerBuilder::addFunctionSimplificationPasses(
           true)));                            // Merge & remove BBs
   MPM.add(createReassociatePass());           // Reassociate expressions
   // Begin the loop pass pipeline.
-  if (CJPipeline) {
-    // 2: Opt size level, Oz. -1: argument for MaxHeaderSize
-    MPM.add(createLoopRotatePass(SizeLevel == 2 ? 0 : -1));
-    MPM.add(createInstructionCombiningPass());
-    MPM.add(createIndVarSimplifyPass());
-    MPM.add(createLoopDeletionPass());
-  }
   // The matrix extension can introduce large vector operations early, which can
   // benefit from running vector-combine early on.
   if (EnableMatrix)
@@ -405,9 +391,6 @@ void PassManagerBuilder::addFunctionSimplificationPasses(
   MPM.add(createCFGSimplificationPass(
       SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
   MPM.add(createInstructionCombiningPass());
-  if (CJPipeline) {
-    MPM.add(createCJLoopFloatOptLegacyPass());
-  }
   // We resume loop passes creating a second loop pipeline here.
   if (EnableLoopFlatten) {
     MPM.add(createLoopFlattenPass()); // Flatten loops
@@ -599,26 +582,6 @@ void PassManagerBuilder::addVectorPasses(legacy::PassManagerBase &PM,
 
 void PassManagerBuilder::populateModulePassManager(
     legacy::PassManagerBase &MPM) {
-  if (CJPipeline) {
-    SLPVectorize = true;
-
-    // Fill Klass at the beginning since related structs may be optimized later
-    MPM.add(createCJFillMetadataLegacyPass());
-    MPM.add(createCJRuntimeLoweringLegacyPass());
-    if (EnableCJBarrierSplit)
-      MPM.add(createCJBarrierSplitLegacyPass());
-  }
-
-  auto addCangjiePasses = [&]() {
-    if (CJPipeline) {
-      MPM.add(createCangjieSpecificOptLegacyPass(OptLevel, SizeLevel > 0));
-      // Must precede CJRewriteStatepoint: the Remove call is a potential
-      // safepoint, so the object pointer it takes has to be relocated.
-      MPM.add(createCJInsertRemoveLocalFinalizerLegacyPass());
-      MPM.add(createPlaceSafepointsLegacyPass(OptLevel > 2 ? 64 : 16));
-      MPM.add(createCJRewriteStatepointLegacyPass(OptLevel));
-    }
-  };
   MPM.add(createAnnotation2MetadataLegacyPass());
 
   // Allow forcing function attributes as a debugging and tuning aid.
@@ -645,7 +608,6 @@ void PassManagerBuilder::populateModulePassManager(
     addExtensionsToPM(EP_EnabledOnOptLevel0, MPM);
 
     MPM.add(createAnnotationRemarksLegacyPass());
-    addCangjiePasses();
     return;
   }
 
@@ -698,11 +660,6 @@ void PassManagerBuilder::populateModulePassManager(
     MPM.add(Inliner);
     Inliner = nullptr;
     RunInliner = true;
-  }
-
-  if (CJPipeline && OptLevel > 1) {
-    if (EnableCJGenericIntrinsicOpt)
-      MPM.add(createCJGenericIntrinsicOptLegacyPass());
   }
 
   // Infer attributes on declarations, call sites, arguments, etc. for an SCC.
@@ -848,7 +805,6 @@ void PassManagerBuilder::populateModulePassManager(
   addExtensionsToPM(EP_OptimizerLast, MPM);
 
   MPM.add(createAnnotationRemarksLegacyPass());
-  addCangjiePasses();
 }
 
 LLVMPassManagerBuilderRef LLVMPassManagerBuilderCreate() {
@@ -900,8 +856,6 @@ LLVMPassManagerBuilderUseInlinerWithThreshold(LLVMPassManagerBuilderRef PMB,
   PassManagerBuilder *Builder = unwrap(PMB);
   // The threshold overload does not receive the builder's optimization level.
   auto Params = getInlineParams(Threshold);
-  if (CJPipeline && Builder->OptLevel >= 2 && !MaxRecursionInl.getPosition())
-    Params.MaxRecursionInline = 1;
   Builder->Inliner = createFunctionInliningPass(Params);
 }
 

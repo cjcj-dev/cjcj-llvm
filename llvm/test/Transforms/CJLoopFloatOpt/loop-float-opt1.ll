@@ -1,4 +1,4 @@
-; RUN: opt -enable-new-pm=false -cj-loop-float-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-loop-float-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-loop-float-opt -S < %s | FileCheck %s
 ; RUN: llvm-as %s -o - | opt -discard-value-names -passes=cj-loop-float-opt -S | FileCheck %s --check-prefix=NONAMES
 

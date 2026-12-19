@@ -113,14 +113,9 @@ void llvm::initializeScalarOpts(PassRegistry &Registry) {
   initializeLoopVersioningLegacyPassPass(Registry);
   // Cangjie pipeline pass
   initializeCJFillMetadataLegacyPassPass(Registry);
-  initializeCJBarrierOptLegacyPassPass(Registry);
-  initializeCJBarrierSplitLegacyPassPass(Registry);
-  initializeCJLoopFloatOptLegacyPassPass(Registry);
   initializeCJRuntimeLoweringLegacyPassPass(Registry);
   initializeCJInsertRemoveLocalFinalizerLegacyPassPass(Registry);
   initializeCangjieSpecificOptLegacyPassPass(Registry);
-  initializeInsertCJTBAALegacyPassPass(Registry);
-  initializeCJSimpleRangeAnalysisPass(Registry);
   initializeCJRewriteStatepointLegacyPassPass(Registry);
 }
 

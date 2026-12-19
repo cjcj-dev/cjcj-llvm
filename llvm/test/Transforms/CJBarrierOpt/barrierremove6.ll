@@ -1,4 +1,4 @@
-; RUN: opt -enable-new-pm=false --cj-barrier-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 
 %"record._ZN25std$FS$unittest.prop_test11std$FS$core5ArrayIhE" = type { i8 addrspace(1)*, i64, i64 }

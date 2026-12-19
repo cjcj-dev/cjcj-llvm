@@ -1,4 +1,4 @@
-; RUN: opt -enable-new-pm=false --cj-barrier-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 
 %record3 = type { i32, i8 addrspace(1)* }
 %record2 = type { i32, %record3 }

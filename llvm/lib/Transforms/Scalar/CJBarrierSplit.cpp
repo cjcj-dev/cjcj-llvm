@@ -630,28 +630,3 @@ PreservedAnalyses CJBarrierSplit::run(Module &M,
   return splitModuleBarrier(M) ? PreservedAnalyses::none()
                                : PreservedAnalyses::all();
 }
-
-namespace {
-class CJBarrierSplitLegacyPass : public ModulePass {
-public:
-  static char ID;
-
-  explicit CJBarrierSplitLegacyPass() : ModulePass(ID) {
-    initializeCJBarrierSplitLegacyPassPass(*PassRegistry::getPassRegistry());
-  }
-  ~CJBarrierSplitLegacyPass() = default;
-
-  bool runOnModule(Module &M) override {
-    return splitModuleBarrier(M);
-  }
-};
-} // namespace
-
-char CJBarrierSplitLegacyPass::ID = 0;
-
-ModulePass *llvm::createCJBarrierSplitLegacyPass() {
-  return new CJBarrierSplitLegacyPass();
-}
-
-INITIALIZE_PASS(CJBarrierSplitLegacyPass, "cj-barrier-split",
-                "Cangjie Barriers Split", false, false)

@@ -558,18 +558,6 @@ FunctionPass *createScalarizeMaskedMemIntrinLegacyPass();
 
 //===----------------------------------------------------------------------===//
 //
-// CJLoopFloatOpt - optimizes cangjie Loop Float Computation
-//
-FunctionPass *createCJLoopFloatOptLegacyPass();
-
-//===----------------------------------------------------------------------===//
-//
-// CJSimpleRangeAnalysis - simple range analysis of cangjie
-//
-FunctionPass *createCJSimpleRangeAnalysis();
-
-//===----------------------------------------------------------------------===//
-//
 // CJFillMetadata - Fill size/bitmap/flag fields for klass global variable
 //
 ModulePass *createCJFillMetadataLegacyPass();
@@ -594,18 +582,6 @@ ModulePass *createCJMemsetLoweringLegacyPass();
 // have explicit relocations according to Cangjie GC.
 //
 ModulePass *createCJRewriteStatepointLegacyPass(unsigned OptLevel);
-
-//===----------------------------------------------------------------------===//
-//
-// CJBarrierSplit - Splitting the cangjie barriers
-//
-ModulePass *createCJBarrierSplitLegacyPass();
-
-//===----------------------------------------------------------------------===//
-//
-// CJGenericIntrinsicOpt - optimizes cangjie generic intrinsics
-//
-FunctionPass *createCJGenericIntrinsicOptLegacyPass();
 
 //===----------------------------------------------------------------------===//
 //

@@ -1,4 +1,4 @@
-; RUN: opt < %s -insert-cj-tbaa  -S | FileCheck %s
+; RUN: opt -passes=insert-cj-tbaa < %s -S | FileCheck %s
 
 ; CHECK: %3 = load i8, i8* %2, align 1
 ; CHECK: %4 = load i8, i8* %1, align 1, !tbaa !0

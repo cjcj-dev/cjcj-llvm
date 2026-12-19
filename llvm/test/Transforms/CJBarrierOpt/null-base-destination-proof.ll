@@ -1,4 +1,4 @@
-; RUN: opt -enable-new-pm=false --cj-barrier-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 
 %holder = type { i8 addrspace(1)* }

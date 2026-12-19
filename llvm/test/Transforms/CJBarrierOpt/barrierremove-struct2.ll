@@ -1,4 +1,4 @@
-; RUN: opt -enable-new-pm=false --cj-barrier-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 
 %"record._ZN17std$FS$collection9EntryViewIR_ZN11std$FS$core6StringEC_ZN16encoding$FS$json9JsonValueEE" = type { i8 addrspace(1)*, %"record._ZN11std$FS$core6StringE", i64, i64, i1, i64 }

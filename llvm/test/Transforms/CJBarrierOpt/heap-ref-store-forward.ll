@@ -1,5 +1,5 @@
 ; RUN: opt -passes=cj-barrier-opt -verify-each -S < %s | FileCheck %s
-; RUN: opt -enable-new-pm=false -cj-barrier-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-opt -cj-heap-ref-store-forward=false -verify-each -S < %s | FileCheck %s --check-prefix=DISABLED
 
 ; A gcwrite.ref(V, Obj, F) makes a later gcread.ref(Obj, F) return V only when

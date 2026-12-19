@@ -1,4 +1,4 @@
-; RUN: opt -cj-barrier-split -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-split -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-split -S < %s | FileCheck %s
 
 ; !untrusted_ref on a split gcread.struct / gcread.static.struct must propagate

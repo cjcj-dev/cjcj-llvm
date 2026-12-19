@@ -1,4 +1,4 @@
-; RUN: opt -cj-simple-range-analysis -S < %s | FileCheck %s
+; RUN: opt -passes=cj-simple-range-analysis -S < %s | FileCheck %s
 
 ; CHECK: bb2.i:
 ; CHECK-NEXT: %1 = fadd double %n, -4.000000e+00

@@ -1,4 +1,4 @@
-; RUN: opt < %s -insert-cj-tbaa -licm --cangjie-pipeline -S | FileCheck %s
+; RUN: opt -passes='insert-cj-tbaa,loop-mssa(licm)' < %s --cangjie-pipeline -S | FileCheck %s
 
 %record.OptionArray = type { i1, %record.ArrayIbE }
 %record.ArrayIbE = type { i8 addrspace(1)*, i64, i64 }

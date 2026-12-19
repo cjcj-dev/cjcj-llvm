@@ -1,4 +1,4 @@
-; RUN: opt < %s -insert-cj-tbaa  -S | FileCheck %s
+; RUN: opt -passes=insert-cj-tbaa < %s -S | FileCheck %s
 
 %type = type {i8 addrspace(1)*, i64, i64}
 

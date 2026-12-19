@@ -978,45 +978,6 @@ CJGenericIntrinsicOpt::run(Function &F, FunctionAnalysisManager &AM) const {
 }
 
 namespace {
-class CJGenericIntrinsicOptLegacyPass : public FunctionPass {
-public:
-  static char ID;
-
-  explicit CJGenericIntrinsicOptLegacyPass() : FunctionPass(ID) {
-    initializeCJGenericIntrinsicOptLegacyPassPass(
-        *PassRegistry::getPassRegistry());
-  }
-  ~CJGenericIntrinsicOptLegacyPass() = default;
-
-  bool runOnFunction(Function &F) override {
-    auto &AA = getAnalysis<AAResultsWrapperPass>().getAAResults();
-    auto &MSSA = getAnalysis<MemorySSAWrapperPass>().getMSSA();
-    auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
-    MemorySSAUpdater MSSAU(&MSSA);
-    bool Changed = simplifyGenericInst(F, MSSAU);
-
-    Changed |= GenericCopyOpt(F, MSSA, MSSAU, DT, AA).runImpl();
-    return Changed;
-  }
-
-  void getAnalysisUsage(AnalysisUsage &AU) const override {
-    AU.addRequired<MemorySSAWrapperPass>();
-    AU.addRequired<DominatorTreeWrapperPass>();
-    AU.addRequired<AAResultsWrapperPass>();
-  }
-};
-} // namespace
-
-char CJGenericIntrinsicOptLegacyPass::ID = 0;
-
-FunctionPass *llvm::createCJGenericIntrinsicOptLegacyPass() {
-  return new CJGenericIntrinsicOptLegacyPass();
-}
-
-INITIALIZE_PASS(CJGenericIntrinsicOptLegacyPass, "cj-generic-intrinsic-opt",
-                "Cangjie Generic Intrinsics Optimize", false, false)
-
-namespace {
 // A context is a type expression, not the address of its temporary args array.
 // Only a private, single-assignment array can supply that expression. Reject
 // both writes and escapes anywhere in its lifetime (including after the query).

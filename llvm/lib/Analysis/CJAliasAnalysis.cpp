@@ -40,13 +40,6 @@
 using namespace llvm;
 using namespace cangjie;
 
-namespace llvm {
-extern cl::opt<bool> CJPipeline;
-cl::opt<bool> EnableCJAA("enbale-cangjie-alias-analysis",
-                         cl::desc("enbale/disable cangjie alias analysis"),
-                         cl::init(CJPipeline), cl::Hidden);
-} // namespace llvm
-
 static const unsigned MaxLookupSearchDepth = 6;
 
 bool CJAAResult::invalidate(Function &Fn, const PreservedAnalyses &PA,
@@ -293,35 +286,4 @@ CJAAResult CangjieAA::run(Function &F, FunctionAnalysisManager &AM) {
   auto &TLI = AM.getResult<TargetLibraryAnalysis>(F);
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   return CJAAResult(F.getParent()->getDataLayout(), TLI, &DT);
-}
-
-CangjieAAWrapperPass::CangjieAAWrapperPass() : FunctionPass(ID) {
-  initializeCangjieAAWrapperPassPass(*PassRegistry::getPassRegistry());
-}
-
-INITIALIZE_PASS_BEGIN(CangjieAAWrapperPass, "cangjie-aa",
-                      "Cangjie Alias Analysis", true, true)
-INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
-INITIALIZE_PASS_DEPENDENCY(TargetLibraryInfoWrapperPass)
-INITIALIZE_PASS_END(CangjieAAWrapperPass, "cangjie-aa",
-                    "Cangjie Alias Analysis", true, true)
-
-char CangjieAAWrapperPass::ID = 0;
-
-FunctionPass *llvm::createCangjieAAWrapperPass() {
-  return new CangjieAAWrapperPass();
-}
-
-bool CangjieAAWrapperPass::runOnFunction(Function &F) {
-  auto &TLIWP = getAnalysis<TargetLibraryInfoWrapperPass>();
-  auto &DTWP = getAnalysis<DominatorTreeWrapperPass>();
-  Result.reset(new CJAAResult(F.getParent()->getDataLayout(), TLIWP.getTLI(F),
-                              &DTWP.getDomTree()));
-  return false;
-}
-
-void CangjieAAWrapperPass::getAnalysisUsage(AnalysisUsage &AU) const {
-  AU.setPreservesAll();
-  AU.addRequired<DominatorTreeWrapperPass>();
-  AU.addRequired<TargetLibraryInfoWrapperPass>();
 }

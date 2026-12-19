@@ -1,4 +1,4 @@
-; RUN: opt < %s -cj-barrier-split --cangjie-pipeline  -S | FileCheck %s
+; RUN: opt -passes=cj-barrier-split < %s --cangjie-pipeline -S | FileCheck %s
 
 %T = type {%S, i64}
 %S = type { i8 addrspace(1)*, i64, i64 }

@@ -1,5 +1,5 @@
 ; RUN: opt -passes=cj-barrier-split,verify -S < %s | FileCheck %s
-; RUN: opt -cj-barrier-split -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-split -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-split -S < %s -o %t
 ; RUN: llc --cangjie-pipeline -mtriple=x86_64 %t -o - | FileCheck %s --check-prefix=ASM
 

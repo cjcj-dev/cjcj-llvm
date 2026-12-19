@@ -1,7 +1,7 @@
 ; Store forwarding from gcwrite.ref is pinned off so these checks cover
 ; read-to-read CSE only; it is tested in heap-ref-store-forward.ll.
 ; RUN: opt -passes=cj-barrier-opt -cj-heap-ref-store-forward=false -verify-each -S < %s | FileCheck %s
-; RUN: opt -enable-new-pm=false -cj-barrier-opt -cj-heap-ref-store-forward=false -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -cj-heap-ref-store-forward=false -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-opt -cj-heap-ref-read-cse=false -verify-each -S < %s | FileCheck %s --check-prefix=DISABLED
 
 ; A gcread.ref may only be reused when no path from the dominating read can

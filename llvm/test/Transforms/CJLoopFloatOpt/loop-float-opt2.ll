@@ -1,4 +1,4 @@
-; RUN: opt -cj-loop-float-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-loop-float-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-loop-float-opt -S < %s | FileCheck %s
 ;
 ; loopFPInfinityOpt was retired: doubling loops must not be synthetically

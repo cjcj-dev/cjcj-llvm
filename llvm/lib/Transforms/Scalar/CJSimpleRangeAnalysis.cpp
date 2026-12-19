@@ -1105,36 +1105,3 @@ PreservedAnalyses CJSimpleRangeAnalysisPass::run(Function &F,
     return PreservedAnalyses::none();
   return PreservedAnalyses::all();
 }
-
-namespace {
-class CJSimpleRangeAnalysis : public FunctionPass {
-  CJSimpleRangeAnalysisPass Impl;
-
-public:
-  static char ID;
-  explicit CJSimpleRangeAnalysis() : FunctionPass(ID) {
-    initializeCJSimpleRangeAnalysisPass(*PassRegistry::getPassRegistry());
-  }
-  ~CJSimpleRangeAnalysis() = default;
-
-  bool runOnFunction(Function &F) override {
-    auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
-    auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
-    return Impl.runImpl(F, LI, DT);
-  }
-
-  void getAnalysisUsage(AnalysisUsage &AU) const override {
-    AU.addRequired<LoopInfoWrapperPass>();
-    AU.addRequired<DominatorTreeWrapperPass>();
-  }
-};
-} // namespace
-
-char CJSimpleRangeAnalysis::ID = 0;
-
-FunctionPass *llvm::createCJSimpleRangeAnalysis() {
-  return new CJSimpleRangeAnalysis();
-}
-
-INITIALIZE_PASS(CJSimpleRangeAnalysis, "cj-simple-range-analysis",
-                "Cangjie simple range analysis.", false, false)

@@ -1,4 +1,4 @@
-; RUN: opt < %s -insert-cj-tbaa --cangjie-pipeline  -S | FileCheck %s
+; RUN: opt -passes=insert-cj-tbaa < %s --cangjie-pipeline -S | FileCheck %s
 
 %TempType = type { i64, i8 addrspace(1)* }
 

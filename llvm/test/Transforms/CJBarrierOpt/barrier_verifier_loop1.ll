@@ -1,4 +1,4 @@
-; RUN: not not opt --cj-barrier-opt -S < %s -disable-output 2>&1 | FileCheck %s -check-prefixes=ABORT
+; RUN: not not opt -passes=cj-barrier-opt -S < %s -disable-output 2>&1 | FileCheck %s -check-prefixes=ABORT
 
 %record3 = type { i32, i8 addrspace(1)* }
 %record2 = type { i32, %record3 }

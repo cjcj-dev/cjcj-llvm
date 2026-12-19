@@ -1,4 +1,4 @@
-; RUN: opt --cj-barrier-opt -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-opt -S < %s | FileCheck %s
 
 %record0 = type { i32, i8 addrspace(1)*, i8 addrspace(1)* }

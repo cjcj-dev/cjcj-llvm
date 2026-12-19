@@ -1,4 +1,4 @@
-; RUN: opt -cj-barrier-split -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-split -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-split -S < %s | FileCheck %s
 
 ; !cj.heap.slot on a split gcread.struct / gcwrite.struct must reach every

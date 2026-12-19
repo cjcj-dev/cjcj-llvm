@@ -1,4 +1,4 @@
-; RUN: opt -cj-barrier-split -S < %s | FileCheck %s
+; RUN: opt -passes=cj-barrier-split -S < %s | FileCheck %s
 ; RUN: opt -passes=cj-barrier-split -S < %s | FileCheck %s
 
 %record = type { i8 addrspace(1)* }
