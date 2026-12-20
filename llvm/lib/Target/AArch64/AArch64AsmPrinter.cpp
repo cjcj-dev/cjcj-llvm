@@ -2508,8 +2508,8 @@ void AArch64AsmPrinter::emitCJSafepointOutlineStub() {
       SymOriAddrLo12);
   MCInst ADRP =
       MCInstBuilder(AArch64::ADRP).addReg(AArch64::X9).addOperand(SymOriAddr);
-  MCInst TBNZ = MCInstBuilder(AArch64::TBNZX)
-                    .addReg(AArch64::X9)
+  MCInst TBNZ = MCInstBuilder(AArch64::TBNZW)
+                    .addReg(AArch64::W9)
                     .addImm(0)
                     .addExpr(MCSymbolRefExpr::create(Label, OutContext));
   MCInst LDR1 = MCInstBuilder(AArch64::LDRXui)
@@ -2520,7 +2520,7 @@ void AArch64AsmPrinter::emitCJSafepointOutlineStub() {
   MCInst BR = MCInstBuilder(AArch64::BR).addReg(AArch64::X9);
   MCInst RET = MCInstBuilder(AArch64::RET).addReg(AArch64::LR);
   //   ldr x9, [x9, SafepollingAddrOffsetInCJTLS]
-  //   tbnz    x9, #0, .Ltmp0
+  //   tbnz    w9, #0, .Ltmp0
   //   ret
   // .Ltmp0:
   //   adrp    x9, CJ_MCC_HandleSafepoint.CJStubGV

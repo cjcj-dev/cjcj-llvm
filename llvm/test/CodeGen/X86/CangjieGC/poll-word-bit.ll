@@ -20,7 +20,7 @@
 ; A64-INLINE-NEXT: tst x9, #0x1
 ; A64-INLINE-NEXT: b.ne
 ; A64-OUTLINE: ldr x9, [x28, #48]
-; A64-OUTLINE-NEXT: tbnz x9, #0,
+; A64-OUTLINE-NEXT: tbnz w9, #0,
 define void @poll_word() gc "cangjie" {
   call void @work()
   ret void
