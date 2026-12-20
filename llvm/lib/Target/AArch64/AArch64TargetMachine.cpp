@@ -815,6 +815,7 @@ void AArch64PassConfig::addPreEmitPass() {
     addPass(createAArch64BranchTargetsPass());
 
   addPass(new AArch64CJSlowPathLayout());
+  addPass(createAArch64AvoidTrailingCallPass());
 
   // Relax conditional branch instructions if they're otherwise out of
   // range of their destination.
@@ -840,7 +841,6 @@ void AArch64PassConfig::addPreEmitPass2() {
   // SVE bundles move prefixes with destructive operations. BLR_RVMARKER pseudo
   // instructions are lowered to bundles as well.
   addPass(createUnpackMachineBundles(nullptr));
-  addPass(createAArch64AvoidTrailingCallPass());
 }
 
 yaml::MachineFunctionInfo *
