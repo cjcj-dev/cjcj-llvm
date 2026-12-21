@@ -1662,11 +1662,16 @@ TargetLoweringBase::emitPatchPoint(MachineInstr &InitialMI,
       MIB.add(MO);
       MIB.addImm(0);
     } else {
-      // direct-mem-ref tag, #FI, offset.
-      // Used by patchpoint, and direct alloca arguments to statepoints
+      // direct-mem-ref tag, #FI, offset, raw FI.
+      // Used by patchpoint, and direct alloca arguments to statepoints.
+      // The trailing raw frame index survives frame-index elimination so
+      // Cangjie stack maps can resolve the alloca through
+      // MFI.getObjectAllocation(FI); StackMaps::getNextMetaArgIdx and
+      // parseOperand consume four operands for this record.
       MIB.addImm(StackMaps::DirectMemRefOp);
       MIB.add(MO);
       MIB.addImm(0);
+      MIB.addImm(FI);
     }
 
     assert(MIB->mayLoad() && "Folded a stackmap use to a non-load!");

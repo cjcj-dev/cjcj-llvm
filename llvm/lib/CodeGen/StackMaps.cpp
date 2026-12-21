@@ -840,8 +840,7 @@ void StackMaps::parseCangjieStatepointOpers(
     LLVM_DEBUG(dbgs() << "NumStructPairs = " << NumStructPairs << "\n");
 
     for (auto &P : StructPairs) {
-      if (P.first >= AllocaIndices.size())
-        continue;
+      assert(P.first < AllocaIndices.size() && "struct ptr index not found");
       unsigned StructIdx = AllocaIndices[P.first];
       if (P.second == -1) {
         parseAllocaOperand(MOB + StructIdx, CSInfo.FOLocations);
@@ -853,8 +852,6 @@ void StackMaps::parseCangjieStatepointOpers(
 
   unsigned NumStackPtrsIdx = SO.getNumStackPtrsIdx();
   auto MOI = MOB + NumStackPtrsIdx;
-  if (!MOI->isImm())
-    return;
   unsigned NumStackPtrs = MOI->getImm();
   ++MOI;
   while (NumStackPtrs--) {
@@ -910,8 +907,9 @@ void StackMaps::parseStatepointOpers(const MachineInstr &MI,
 
     auto MOB = MI.operands_begin();
     for (auto &P : GCPairs) {
-      if (P.first >= GCPtrIndices.size() || P.second >= GCPtrIndices.size())
-        continue;
+      assert(P.first < GCPtrIndices.size() && "base pointer index not found");
+      assert(P.second < GCPtrIndices.size() &&
+             "derived pointer index not found");
       unsigned BaseIdx = GCPtrIndices[P.first];
       unsigned DerivedIdx = GCPtrIndices[P.second];
       LLVM_DEBUG(dbgs() << "Base : " << BaseIdx << " Derived : " << DerivedIdx
