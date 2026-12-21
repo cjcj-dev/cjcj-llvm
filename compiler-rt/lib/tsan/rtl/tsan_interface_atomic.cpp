@@ -535,9 +535,15 @@ template <class Op, class... Types>
 ALWAYS_INLINE auto AtomicImpl(morder mo, Types... args) {
   AtomicDelayImpl(mo, args...);
   ThreadState *const thr = cur_thread();
+#if SANITIZER_CJ
+  // Cangjie threads may issue atomics before their ThreadState exists.
+  if (UNLIKELY(!thr || thr->ignore_sync || thr->ignore_interceptors))
+    return Op::NoTsanAtomic(mo, args...);
+#else
   ProcessPendingSignals(thr);
   if (UNLIKELY(thr->ignore_sync || thr->ignore_interceptors))
     return Op::NoTsanAtomic(mo, args...);
+#endif
   return Op::Atomic(thr, GET_CALLER_PC(), convert_morder(mo), args...);
 }
 

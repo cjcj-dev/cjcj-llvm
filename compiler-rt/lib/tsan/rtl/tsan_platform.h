@@ -1095,6 +1095,9 @@ inline uptr RestoreAddr(uptr addr) {
 void InitializePlatform();
 void InitializePlatformEarly();
 bool CheckAndProtect(bool protect, bool ignore_heap, bool print_warnings);
+#if SANITIZER_CJ
+void MapCangjieShadow(uptr heap, u64 size);
+#endif
 void InitializeShadowMemoryPlatform();
 void WriteMemoryProfile(char *buf, uptr buf_size, u64 uptime_ns);
 int ExtractResolvFDs(void *state, int *fds, int nfd);

@@ -12,7 +12,7 @@
 #include "tsan_rtl.h"
 #include "sanitizer_common/sanitizer_ptrauth.h"
 
-#if !SANITIZER_GO
+#if !SANITIZER_GO && !SANITIZER_CJ
 #  include "tsan_interceptors.h"
 #endif
 
@@ -54,7 +54,7 @@ uptr TagFromShadowStackFrame(uptr pc) {
   return (TagData *)pc_ptr - GetTagData(0);
 }
 
-#if !SANITIZER_GO
+#if !SANITIZER_GO && !SANITIZER_CJ
 
 // We need to track tags for individual memory accesses, but there is no space
 // in the shadow cells for them.  Instead we push/pop them onto the thread

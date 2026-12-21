@@ -17,6 +17,7 @@ endif()
 
 # Add the actual runtime library.
 add_subdirectory(rtl)
+add_subdirectory(cangjie)
 
 # Build libcxx instrumented with TSan.
 if(COMPILER_RT_LIBCXX_PATH AND
