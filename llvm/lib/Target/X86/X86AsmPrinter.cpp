@@ -57,6 +57,7 @@ using namespace llvm;
 X86AsmPrinter::X86AsmPrinter(TargetMachine &TM,
                              std::unique_ptr<MCStreamer> Streamer)
     : AsmPrinter(TM, std::move(Streamer), ID), FM(*this), SM(*this), CMI(*this, SM) {
+  SM.setX86_64();
   GetPSI = [this](Module &M) -> ProfileSummaryInfo * {
     if (auto *PSIW = getAnalysisIfAvailable<ProfileSummaryInfoWrapperPass>())
       return &PSIW->getPSI();

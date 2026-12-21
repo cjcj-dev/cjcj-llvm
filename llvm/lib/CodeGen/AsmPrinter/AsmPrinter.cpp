@@ -985,7 +985,16 @@ void AsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
   if (LocalAlias != EmittedInitSym)
     OutStreamer->emitLabel(LocalAlias);
 
-  emitGlobalConstant(GV->getDataLayout(), GV->getInitializer());
+  if (GV->isCJMeta() && !TM.getTargetTriple().isWasm()) {
+    MCSymbol *Ref = OutContext.getOrCreateSymbol(Twine(".LRef.") + GVSym->getName());
+    OutStreamer->emitLabel(Ref);
+  }
+
+  bool IsReflectionGV =
+      ReflectOffset && !TM.getTargetTriple().isWasm() &&
+      (GV->isCJReflectPkgInfo() || GV->isCJReflectGV());
+  emitGlobalConstant(GV->getDataLayout(), GV->getInitializer(), nullptr,
+                     IsReflectionGV);
 
   if (MAI.hasDotTypeDotSizeDirective())
     // .size foo, 42
@@ -1127,6 +1136,22 @@ void AsmPrinter::emitFunctionHeader() {
   // descriptors and should be converted to use this hook as well.
   if (MAI.isAIX())
     emitFunctionDescriptor();
+
+  // Cangjie function entries carry a four-byte relative descriptor prefix.
+  // The runtime resolves a return PC by reading the method descriptor at
+  // function-entry minus four bytes.
+  if (F.hasCangjieGC() && !TM.getTargetTriple().isOSBinFormatMachO() &&
+      !TM.getTargetTriple().isWasm()) {
+    MCSymbol *Desc =
+        OutContext.getOrCreateSymbol(".Lmethod_desc." + CurrentFnSym->getName());
+    MCSymbol *PC = OutContext.createTempSymbol();
+    OutStreamer->emitLabel(PC);
+    OutStreamer->emitValue(
+        MCBinaryExpr::createSub(MCSymbolRefExpr::create(Desc, OutContext),
+                                MCSymbolRefExpr::create(PC, OutContext),
+                                OutContext),
+        4);
+  }
 
   // Emit the CurrentFnSym. This is a virtual function to allow targets to do
   // their wild and crazy things as required.
@@ -1966,6 +1991,12 @@ void AsmPrinter::emitPCSections(const MachineFunction &MF) {
 
 /// Returns true if function begin and end labels should be emitted.
 static bool needFuncLabels(const MachineFunction &MF, const AsmPrinter &Asm) {
+  // Cangjie metadata records need a concrete begin/end pair for every
+  // managed function.  Its runtime resolves a PC through cjmeta_funcmap even
+  // when the function has no invoke or landing pad, so the generic EH
+  // no-op-without-invoke rule cannot suppress these labels.
+  if (MF.getFunction().hasCangjieGC())
+    return true;
   if (Asm.hasDebugInfo() || !MF.getLandingPads().empty() ||
       MF.hasEHFunclets() ||
       MF.getFunction().hasMetadata(LLVMContext::MD_pcsections))
@@ -5455,7 +5486,10 @@ AnalysisKey AsmPrinterAnalysis::Key;
 
 bool llvm::AsmPrinter::tryEmitCangjieSpecificCall(const MachineInstr *) { return false; }
 bool llvm::AsmPrinter::tryEmitCangjieSpecificCallByMOSym(const MachineInstr *, const MachineOperand &, unsigned) { return false; }
-void llvm::AsmPrinter::emitCJMetadataInfo(CJMetadataInfo &, Module &) {}
+void llvm::AsmPrinter::emitCJMetadataInfo(CJMetadataInfo &CMI, Module &M) {
+  if (llvm::any_of(M, [](const Function &F) { return F.hasCangjieGC(); }))
+    CMI.emitCJMetadata(M);
+}
 int64_t llvm::AsmPrinter::getAllocBufferOffsetInCJTLS() const { return 0; }
 int64_t llvm::AsmPrinter::getMutatorOffsetInCJTLS() const { return 0; }
 int64_t llvm::AsmPrinter::getProtectAddrOffsetInCJTLS() const { return 0; }
