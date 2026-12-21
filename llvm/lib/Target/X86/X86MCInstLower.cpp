@@ -957,10 +957,6 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
     maybeEmitNopAfterCallForWindowsEH(&MI);
   }
 
-  if (EnableSafepointOutline &&
-      SOpers.getID() == Cangjie::CJStatepointID::SafepointStub)
-    return SM.recordCJStackMap(MI, true);
-
   // Record our statepoint node in the same section used by STACKMAP
   // and PATCHPOINT
   auto &Ctx = OutStreamer->getContext();
