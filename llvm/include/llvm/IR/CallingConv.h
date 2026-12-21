@@ -235,13 +235,13 @@ namespace CallingConv {
     M68k_INTR = 101,
 
     /// Calling convention for Cangjie GC.
-    CangjieGC = 128,
+    CangjieGC = 103,
 
     /// Preserve X0-X13, X19-X29, SP, Z0-Z31, P0-P15.
     AArch64_SME_ABI_Support_Routines_PreserveMost_From_X0 = 102,
 
     /// Preserve X2-X15, X19-X29, SP, Z0-Z31, P0-P15.
-    AArch64_SME_ABI_Support_Routines_PreserveMost_From_X2 = 103,
+    AArch64_SME_ABI_Support_Routines_PreserveMost_From_X2 = 128,
 
     /// Used on AMDGPUs to give the middle-end more control over argument
     /// placement.

@@ -8947,6 +8947,8 @@ CCAssignFn *AArch64TargetLowering::CCAssignFnForCall(CallingConv::ID CC,
     reportFatalUsageError("unsupported calling convention");
   case CallingConv::GHC:
     return CC_AArch64_GHC;
+  case CallingConv::CangjieGC:
+    return CC_AArch64_AAPCS;
   case CallingConv::PreserveNone:
     // The VarArg implementation makes assumptions about register
     // argument passing that do not hold for preserve_none, so we

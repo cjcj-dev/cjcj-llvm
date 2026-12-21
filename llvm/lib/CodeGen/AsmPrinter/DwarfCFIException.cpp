@@ -90,6 +90,8 @@ void DwarfCFIException::beginFunction(const MachineFunction *MF) {
   unsigned LSDAEncoding = TLOF.getLSDAEncoding();
   shouldEmitLSDA = shouldEmitPersonality &&
     LSDAEncoding != dwarf::DW_EH_PE_omit;
+  if (shouldEmitLSDA && !hasLandingPads && F.hasCangjieGC())
+    shouldEmitLSDA = false;
 
   const MCAsmInfo &MAI = MF->getContext().getAsmInfo();
   if (MAI.getExceptionHandlingType() != ExceptionHandling::None)

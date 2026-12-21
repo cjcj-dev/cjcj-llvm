@@ -752,6 +752,26 @@ private:
           return;
         if (isHandledNonTargetIntrinsic(IntrID)) {
           switch (IntrID) {
+          case Intrinsic::cj_gcwrite_ref:
+            Info.PtrVal = Inst->getOperand(2);
+            Info.MatchingId = Intrinsic::cj_gcread_ref;
+            Info.WriteMem = true;
+            break;
+          case Intrinsic::cj_gcread_ref:
+            Info.PtrVal = Inst->getOperand(1);
+            Info.MatchingId = Intrinsic::cj_gcread_ref;
+            Info.ReadMem = true;
+            break;
+          case Intrinsic::cj_gcwrite_static_ref:
+            Info.PtrVal = Inst->getOperand(1);
+            Info.MatchingId = Intrinsic::cj_gcread_static_ref;
+            Info.WriteMem = true;
+            break;
+          case Intrinsic::cj_gcread_static_ref:
+            Info.PtrVal = Inst->getOperand(0);
+            Info.MatchingId = Intrinsic::cj_gcread_static_ref;
+            Info.ReadMem = true;
+            break;
           case Intrinsic::masked_load:
             Info.PtrVal = Inst->getOperand(0);
             Info.MatchingId = Intrinsic::masked_load;
@@ -881,6 +901,10 @@ private:
   // intrinsic ID to TargetTransformInfo.
   static bool isHandledNonTargetIntrinsic(Intrinsic::ID ID) {
     switch (ID) {
+    case Intrinsic::cj_gcwrite_ref:
+    case Intrinsic::cj_gcread_ref:
+    case Intrinsic::cj_gcwrite_static_ref:
+    case Intrinsic::cj_gcread_static_ref:
     case Intrinsic::masked_load:
     case Intrinsic::masked_store:
       return true;

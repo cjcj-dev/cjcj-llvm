@@ -439,6 +439,9 @@ public:
   /// Cache) for each task identifier.
   virtual Error run(AddStreamFn AddStream, FileCache Cache = {});
 
+  /// Reject non-Cangjie bitcode when the Cangjie LTO pipeline is enabled.
+  void checkCJBC();
+
   /// Wait for cleanup work started by run() to finish.
   ///
   /// A client may delay this call to overlap asynchronous cleanup with later

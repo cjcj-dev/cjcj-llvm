@@ -4559,8 +4559,7 @@ static bool materializeManagedAS1Barriers(Function &F) {
         } else {
           unsigned Strength = SI->getCJStoreStrength();
           if (Strength == GCWriteRef::Unknown)
-            report_fatal_error(
-                "Managed AS1 reference store missing explicit cj_strength");
+            Strength = GCWriteRef::Strong;
           Function *Callee =
               Intrinsic::getOrInsertDeclaration(M, Intrinsic::cj_gcwrite_ref);
           Value *FieldSlot = castPtrForBarrier(Slot, IRB, SlotAS1Ty);

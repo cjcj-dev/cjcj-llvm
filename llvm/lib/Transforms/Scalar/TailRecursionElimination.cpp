@@ -195,6 +195,8 @@ struct AllocaDerivedValueTracker {
 } // namespace
 
 static bool markTails(Function &F, OptimizationRemarkEmitter *ORE) {
+  if (F.hasCangjieGC())
+    return false;
   if (F.callsFunctionThatReturnsTwice())
     return false;
 

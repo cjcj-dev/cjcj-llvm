@@ -1320,6 +1320,33 @@ Error LTO::checkPartiallySplit() {
   return Error::success();
 }
 
+void LTO::checkCJBC() {
+  bool IsCJBC = true;
+
+  for (auto &Mod : ThinLTO.ModuleMap) {
+    LTOLLVMContext BackendContext(Conf);
+    Expected<std::unique_ptr<Module>> MOrErr =
+        Mod.second.parseModule(BackendContext);
+    if (!MOrErr)
+      continue;
+    if ((*MOrErr)->getModuleFlag("CJBC") == nullptr) {
+      IsCJBC = false;
+      break;
+    }
+  }
+
+  for (auto &Mod : RegularLTO.ModsWithSummaries) {
+    if (Mod.M->getModuleFlag("CJBC") == nullptr) {
+      IsCJBC = false;
+      break;
+    }
+  }
+
+  if (!IsCJBC)
+    report_fatal_error(
+        "Only allow module from cangjie bc files for cangjie LTO!");
+}
+
 Error LTO::run(AddStreamFn AddStream, FileCache Cache) {
   // Call the base class cleanup() explicitly since run() may be invoked on a
   // derived LTO object.
@@ -1360,6 +1387,9 @@ Error LTO::run(AddStreamFn AddStream, FileCache Cache) {
   if (!StatsFileOrErr)
     return StatsFileOrErr.takeError();
   std::unique_ptr<ToolOutputFile> StatsFile = std::move(StatsFileOrErr.get());
+
+  if (Conf.EnablePackageVisibility)
+    checkCJBC();
 
   if (Error Err = setupOptimizationRemarks())
     return Err;

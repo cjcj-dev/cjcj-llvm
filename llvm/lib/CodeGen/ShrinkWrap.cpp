@@ -987,7 +987,8 @@ bool ShrinkWrapImpl::run(MachineFunction &MF) {
   SaveRestorePoints SavePoints({{Save, {}}});
   SaveRestorePoints RestorePoints({{Restore, {}}});
 
-  MFI.setSavePoints(SavePoints);
+  if (!MF.getFunction().hasCangjieGC())
+    MFI.setSavePoints(SavePoints);
   MFI.setRestorePoints(RestorePoints);
   ++NumCandidates;
   return Changed;

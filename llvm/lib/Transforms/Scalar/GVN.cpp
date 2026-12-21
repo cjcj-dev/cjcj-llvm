@@ -1360,6 +1360,9 @@ GVNPass::AnalyzeLoadAvailability(LoadInst *Load, const ReachingMemVal &Dep,
 
   const DataLayout &DL = Load->getDataLayout();
   if (Dep.Kind == DepKind::Clobber) {
+    if (auto *II = dyn_cast<IntrinsicInst>(DepInst))
+      if (II->getIntrinsicID() == Intrinsic::cj_gcwrite_ref)
+        return std::nullopt;
     // If the dependence is to a store that writes to a superset of the bits
     // read by the load, we can extract the bits we need for the load from the
     // stored value.

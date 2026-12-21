@@ -57,6 +57,8 @@ STATISTIC(NumInstReplaced,
 static bool runSCCP(Function &F, const DataLayout &DL,
                     const TargetLibraryInfo *TLI, DominatorTree &DT,
                     AssumptionCache &AC) {
+  if (F.hasCangjieGC())
+    return false;
   LLVM_DEBUG(dbgs() << "SCCP on function '" << F.getName() << "'\n");
   SCCPSolver Solver(
       DL, [TLI](Function &F) -> const TargetLibraryInfo & { return *TLI; },

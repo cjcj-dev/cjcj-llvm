@@ -1438,6 +1438,18 @@ std::optional<MemoryLocation> DSEState::getLocForWrite(Instruction *I) const {
   if (!I->mayWriteToMemory())
     return std::nullopt;
 
+  if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::cj_gcwrite_ref:
+      return MemoryLocation::get(II);
+    case Intrinsic::cj_gcwrite_struct:
+    case Intrinsic::cj_gcwrite_generic:
+      return MemoryLocation::getAfter(II->getArgOperand(1));
+    default:
+      break;
+    }
+  }
+
   if (auto *CB = dyn_cast<CallBase>(I))
     return MemoryLocation::getForDest(CB, TLI);
 
