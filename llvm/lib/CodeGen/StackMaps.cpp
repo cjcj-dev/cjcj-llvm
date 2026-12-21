@@ -52,8 +52,6 @@
 
 using namespace llvm;
 
-static int32_t getCJSlotSize(const StackMaps &SM) { return SM.isARM() ? 4 : 8; }
-
 #define DEBUG_TYPE "stackmaps"
 
 static cl::opt<int> StackMapVersion(
@@ -162,6 +160,12 @@ const std::vector<std::string> ARMBit2Reg = {
     "r11", "r12", "r13", "r14", "r15"};
 } // namespace
 static uint64_t getConstMetaVal(const MachineInstr &MI, unsigned Idx) {
+  if (Idx > 0 &&
+      (!MI.getOperand(Idx).isImm() ||
+       MI.getOperand(Idx).getImm() != StackMaps::ConstantOp) &&
+      MI.getOperand(Idx - 1).isImm() &&
+      MI.getOperand(Idx - 1).getImm() == StackMaps::ConstantOp)
+    --Idx;
   assert(MI.getOperand(Idx).isImm() &&
          MI.getOperand(Idx).getImm() == StackMaps::ConstantOp);
   const auto &MO = MI.getOperand(Idx + 1);
@@ -350,95 +354,269 @@ unsigned StackMaps::getNextMetaArgIdx(const MachineInstr *MI, unsigned CurIdx) {
 }
 
 /// Go up the super-register chain until we hit a valid dwarf register number.
-static unsigned getDwarfRegNum(MCRegister Reg, const TargetRegisterInfo *TRI) {
-  int RegNum;
-  for (MCPhysReg SR : TRI->superregs_inclusive(Reg)) {
-    RegNum = TRI->getDwarfRegNum(SR, false);
-    if (RegNum >= 0)
-      break;
+static unsigned getDwarfRegNum(unsigned Reg, const TargetRegisterInfo *TRI) {
+  int RegNum = TRI->getDwarfRegNum(Reg, false);
+  for (MCSuperRegIterator SR(Reg, TRI); SR.isValid() && RegNum < 0; ++SR)
+    RegNum = TRI->getDwarfRegNum(*SR, false);
+
+  assert(RegNum >= 0 && "Invalid Dwarf register number.");
+  return (unsigned)RegNum;
+}
+
+// Cangjie stack offsets and root locations use the same target word size.
+static int32_t getCJSlotSize(const StackMaps &SM) {
+  return SM.isARM() ? 4 : 8;
+}
+
+// cj array element should be pointer type, or primitive type or struct type
+void StackMaps::processArrayType(ArrayType *AT, int64_t RefOffset,
+                                 LocationVec &Locations, unsigned Reg,
+                                 const GCStrategy *GS) const {
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  const DataLayout &DL = AP.MF->getDataLayout();
+  uint64_t Size = AT->getNumElements();
+  Type *ElementType = AT->getElementType();
+  if (isa<PointerType>(ElementType)) {
+    for (unsigned Index = 0; Index < Size; Index++) {
+      Locations.emplace_back(StackMaps::Location::Indirect,
+                             getCJSlotSize(*this), // size of the register
+                             getDwarfRegNum(Reg, TRI),
+                             RefOffset + Index * getCJSlotSize(*this));
+    }
+  } else if (StructType *ArrayStruct = dyn_cast<StructType>(ElementType)) {
+    int64_t DerivedOffset = DL.getStructLayout(ArrayStruct)->getSizeInBytes();
+    for (unsigned Index = 0; Index < Size; Index++) {
+      processAllocaStructType(ArrayStruct, RefOffset + Index * DerivedOffset,
+                              Locations, Reg, GS);
+    }
+  }
+}
+
+void StackMaps::processAllocaStructType(StructType *ST, int64_t RefOffset,
+                                        LocationVec &Locations, unsigned Reg,
+                                        const GCStrategy *GS) const {
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  const DataLayout &DL = AP.MF->getDataLayout();
+  for (int64_t i = 0; i < ST->getNumElements(); i++) {
+    int64_t Offset = DL.getStructLayout(ST)->getElementOffset(i) + RefOffset;
+    if (PointerType *EPT = dyn_cast<PointerType>(ST->getElementType(i))) {
+      if (!*GS->isGCManagedPointer(EPT)) {
+        continue;
+      }
+      Locations.emplace_back(StackMaps::Location::Indirect,
+                             getCJSlotSize(*this), // size of the register
+                             getDwarfRegNum(Reg, TRI), Offset);
+    } else if (StructType *EST = dyn_cast<StructType>(ST->getElementType(i))) {
+      processAllocaStructType(EST, Offset, Locations, Reg, GS);
+    } else if (ArrayType *AT = dyn_cast<ArrayType>(ST->getElementType(i))) {
+      processArrayType(AT, Offset, Locations, Reg, GS);
+    }
+  }
+}
+
+MachineInstr::const_mop_iterator
+StackMaps::parseImmOperand(MachineInstr::const_mop_iterator MOI,
+                           CallsiteInfo &CSInfo, bool IsResult) const {
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  assert(MOI->isImm() && "MOI is not a Imm when parseImmOperand!");
+  switch (MOI->getImm()) {
+  default:
+    report_fatal_error("Unrecognized operand type.");
+  case StackMaps::DirectMemRefOp: {
+    const auto &DL = AP.MF->getDataLayout();
+    unsigned Size = DL.getPointerSizeInBits();
+    assert((Size % 8) == 0 && "Need pointer size in bytes.");
+    Size /= 8;
+    Register Reg = (++MOI)->getReg();
+    int64_t Imm = (++MOI)->getImm();
+    CSInfo.Locations.emplace_back(StackMaps::Location::Direct, Size,
+                                  getDwarfRegNum(Reg, TRI), Imm);
+    int64_t FI = (++MOI)->getImm();
+    (void)FI;
+    assert(!AP.MF->getFunction().hasCangjieGC() && "illegal cangjie process");
+    break;
+  }
+  case StackMaps::IndirectMemRefOp: {
+    int64_t Size = (++MOI)->getImm();
+    assert(Size > 0 && "Need a valid size for indirect memory locations.");
+    Register Reg = (++MOI)->getReg();
+    int64_t Imm = (++MOI)->getImm();
+    CSInfo.Locations.emplace_back(StackMaps::Location::Indirect, Size,
+                                  getDwarfRegNum(Reg, TRI), Imm);
+    if (!IsResult) {
+      CSInfo.RefPairs.emplace_back(CSInfo.Locations.back());
+    }
+    break;
+  }
+  case StackMaps::ConstantOp: {
+    ++MOI;
+    assert(MOI->isImm() && "Expected constant operand.");
+    int64_t Imm = MOI->getImm();
+    CSInfo.Locations.emplace_back(Location::Constant, sizeof(int64_t), 0, Imm);
+    break;
+  }
+  }
+  return ++MOI;
+}
+
+MachineInstr::const_mop_iterator
+StackMaps::parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,
+                                  LocationVec &FOLocations,
+                                  unsigned Offset) const {
+  assert(MOI->isImm() && "MOI is not a Imm when parseStructArgsOperand!");
+  assert((Offset % getCJSlotSize(*this) == 0) &&
+         "Struct Offset should be aligned!");
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  if (MOI->getImm() == StackMaps::DirectMemRefOp) {
+    Register Reg = (++MOI)->getReg();
+    int64_t Imm = (++MOI)->getImm();
+    int64_t FI = (++MOI)->getImm();
+    (void)FI;
+
+#ifndef NDEBUG
+    const AllocaInst *Inst = AP.MF->getFrameInfo().getObjectAllocation(FI);
+    assert(Inst && "The FI is not alloca inst!");
+    const DataLayout &DL = AP.MF->getDataLayout();
+    StructType *ST = dyn_cast<StructType>(Inst->getAllocatedType());
+    assert(DL.getStructLayout(ST)->getSizeInBytes() > Offset &&
+           "The offset cannot be greater than the size of struct.");
+#endif
+    // 4/8:ptr size
+    FOLocations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
+                             getDwarfRegNum(Reg, TRI), Imm + Offset);
+  } else if (MOI->getImm() == StackMaps::IndirectMemRefOp) {
+    int64_t Size = (++MOI)->getImm();
+    Register Reg = (++MOI)->getReg();
+    int64_t Imm = (++MOI)->getImm();
+
+    FOLocations.emplace_back(StackMaps::Location::Indirect, Size,
+                             getDwarfRegNum(Reg, TRI), Imm);
+  } else {
+    assert(false && "MOI is error when parseStructArgsOperand!");
+  }
+  return ++MOI;
+}
+
+MachineInstr::const_mop_iterator
+StackMaps::parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
+                              LocationVec &Locations) const {
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  assert(MOI->isImm() && "MOI is not a Imm when parseAllocaOperand!");
+  assert(MOI->getImm() == StackMaps::DirectMemRefOp &&
+         "MOI is not a DirectMemRefOp when parseAllocaOperand!");
+
+  Register Reg = (++MOI)->getReg();
+  int64_t Imm = (++MOI)->getImm();
+  int64_t FI = (++MOI)->getImm();
+
+  GCStrategy *GS = AP.getAnalysisIfAvailable<GCModuleInfo>()->getGCStrategy(
+      StringRef("cangjie")); // cfile ref strategy.
+  // add FI in FOLocation
+  const AllocaInst *Inst = AP.MF->getFrameInfo().getObjectAllocation(FI);
+  if (Inst != nullptr) {
+    if (auto *ST = dyn_cast<StructType>(Inst->getAllocatedType())) {
+      processAllocaStructType(ST, Imm, Locations, Reg, GS);
+    } else if (auto *PT = dyn_cast<PointerType>(Inst->getAllocatedType())) {
+      if (GS && GS->isGCManagedPointer(PT).value_or(false)) {
+        // 4/8:ptr size
+        Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
+                               getDwarfRegNum(Reg, TRI), Imm);
+      }
+    }
+  } else {
+    // The FI of alloca may be modify in tryToElideArgumentCopy.
+    // In this case, alloca type must be a pointer type.
+    // 4/8:ptr size
+    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
+                           getDwarfRegNum(Reg, TRI), Imm);
+  }
+  return ++MOI;
+}
+
+MachineInstr::const_mop_iterator
+StackMaps::parseStackPtrOperand(MachineInstr::const_mop_iterator MOI,
+                                LocationVec &Locations) const {
+  assert(MOI->isImm() && "MOI is not a Imm when parseStackPtrOperand!");
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  if (MOI->getImm() == StackMaps::IndirectMemRefOp) {
+    int64_t Size = (++MOI)->getImm();
+    Register Reg = (++MOI)->getReg();
+    int64_t Imm = (++MOI)->getImm();
+    assert((Imm % getCJSlotSize(*this) == 0) && "Stack Offset align error!");
+    Locations.emplace_back(StackMaps::Location::Indirect, Size,
+                           getDwarfRegNum(Reg, TRI), Imm);
+  } else if (MOI->getImm() == StackMaps::DirectMemRefOp) {
+    Register Reg = (++MOI)->getReg();
+    int64_t Imm = (++MOI)->getImm();
+    int64_t FI = (++MOI)->getImm();
+    (void)FI;
+    assert((Imm % getCJSlotSize(*this) == 0) && "Stack Offset align error!");
+    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
+                           getDwarfRegNum(Reg, TRI), Imm); // 4/8: pointer size
+  } else {
+    report_fatal_error("MOI is error when parseStackPtrOperand!");
+  }
+  return ++MOI;
+}
+
+MachineInstr::const_mop_iterator
+StackMaps::parseRegOperand(MachineInstr::const_mop_iterator MOI,
+                           CallsiteInfo &CSInfo, LocationVec &Locations,
+                           bool IsResult) const {
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  assert(MOI->isReg() && "MOI is not a Reg when parseRegOperand!");
+  // Skip implicit registers (this includes our scratch registers)
+  if (MOI->isImplicit())
+    return ++MOI;
+
+  if (MOI->isUndef()) {
+    // Record `undef` register as constant. Use same value as ISel uses.
+    Locations.emplace_back(Location::Constant, sizeof(int64_t), 0, 0xFEFEFEFE);
+    return ++MOI;
   }
 
-  assert(RegNum >= 0 && isUInt<16>(RegNum) && "Invalid Dwarf register number.");
-  return (unsigned)RegNum;
+  assert(Register::isPhysicalRegister(MOI->getReg()) &&
+         "Virtreg operands should have been rewritten before now.");
+  const TargetRegisterClass *RC = TRI->getMinimalPhysRegClass(MOI->getReg());
+  assert(!MOI->getSubReg() && "Physical subreg still around.");
+
+  // 15, 31: max general regNum of ref, x86_64:15 , aarch64:31 and arm:15
+  unsigned MaxRegIdx = isAArch64() ? 31 : 15;
+  unsigned Offset = 0;
+  unsigned DwarfRegNum = getDwarfRegNum(MOI->getReg(), TRI);
+  unsigned LLVMRegNum = *TRI->getLLVMRegNum(DwarfRegNum, false);
+  unsigned SubRegIdx = TRI->getSubRegIndex(LLVMRegNum, MOI->getReg());
+  if (SubRegIdx)
+    Offset = TRI->getSubRegIdxOffset(SubRegIdx);
+
+  Locations.emplace_back(Location::Register, TRI->getSpillSize(*RC),
+                         DwarfRegNum, Offset);
+
+  if (!IsResult && AP.MF->getFunction().hasCangjieGC()) {
+    if (DwarfRegNum > MaxRegIdx) {
+      report_fatal_error("ref reg don't support float regNum!");
+    }
+    CSInfo.RefPairs.emplace_back(CSInfo.Locations.back());
+  }
+  return ++MOI;
 }
 
 MachineInstr::const_mop_iterator
 StackMaps::parseOperand(MachineInstr::const_mop_iterator MOI,
                         CallsiteInfo &CSInfo, bool IsResult) {
-  (void)IsResult;
-  LocationVec &Locs = CSInfo.Locations;
-  LiveOutVec &LiveOuts = CSInfo.LiveOuts;
-  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
   if (MOI->isImm()) {
-    switch (MOI->getImm()) {
-    default:
-      llvm_unreachable("Unrecognized operand type.");
-    case StackMaps::DirectMemRefOp: {
-      auto &DL = AP.MF->getDataLayout();
-
-      unsigned Size = DL.getPointerSizeInBits();
-      assert((Size % 8) == 0 && "Need pointer size in bytes.");
-      Size /= 8;
-      Register Reg = (++MOI)->getReg();
-      int64_t Imm = (++MOI)->getImm();
-      Locs.emplace_back(StackMaps::Location::Direct, Size,
-                        getDwarfRegNum(Reg, TRI), Imm);
-      break;
-    }
-    case StackMaps::IndirectMemRefOp: {
-      int64_t Size = (++MOI)->getImm();
-      assert(Size > 0 && "Need a valid size for indirect memory locations.");
-      Register Reg = (++MOI)->getReg();
-      int64_t Imm = (++MOI)->getImm();
-      Locs.emplace_back(StackMaps::Location::Indirect, Size,
-                        getDwarfRegNum(Reg, TRI), Imm);
-      break;
-    }
-    case StackMaps::ConstantOp: {
-      ++MOI;
-      assert(MOI->isImm() && "Expected constant operand.");
-      int64_t Imm = MOI->getImm();
-      if (isInt<32>(Imm)) {
-        Locs.emplace_back(Location::Constant, sizeof(int64_t), 0, Imm);
-      } else {
-        auto Result = ConstPool.insert(std::make_pair(Imm, Imm));
-        Locs.emplace_back(Location::ConstantIndex, sizeof(int64_t), 0,
-                          Result.first - ConstPool.begin());
-      }
-      break;
-    }
-    }
-    return ++MOI;
+    return parseImmOperand(MOI, CSInfo, IsResult);
   }
-
   // The physical register number will ultimately be encoded as a DWARF regno.
   // The stack map also records the size of a spill slot that can hold the
   // register content. (The runtime can track the actual size of the data type
   // if it needs to.)
   if (MOI->isReg()) {
-    // Skip implicit registers (this includes our scratch registers)
-    if (MOI->isImplicit())
-      return ++MOI;
-
-    assert(MOI->getReg().isPhysical() &&
-           "Virtreg operands should have been rewritten before now.");
-    const TargetRegisterClass *RC = TRI->getMinimalPhysRegClass(MOI->getReg());
-    assert(!MOI->getSubReg() && "Physical subreg still around.");
-
-    unsigned Offset = 0;
-    unsigned DwarfRegNum = getDwarfRegNum(MOI->getReg(), TRI);
-    MCRegister LLVMRegNum = *TRI->getLLVMRegNum(DwarfRegNum, false);
-    unsigned SubRegIdx = TRI->getSubRegIndex(LLVMRegNum, MOI->getReg());
-    if (SubRegIdx)
-      Offset = TRI->getSubRegIdxOffset(SubRegIdx);
-
-    Locs.emplace_back(Location::Register, TRI->getSpillSize(*RC),
-                      DwarfRegNum, Offset);
-    return ++MOI;
+    return parseRegOperand(MOI, CSInfo, CSInfo.Locations, IsResult);
   }
 
   if (MOI->isRegLiveOut())
-    LiveOuts = parseRegisterLiveOutMask(MOI->getRegLiveOut());
+    CSInfo.LiveOuts = parseRegisterLiveOutMask(MOI->getRegLiveOut());
 
   return ++MOI;
 }
@@ -662,7 +840,8 @@ void StackMaps::parseCangjieStatepointOpers(
     LLVM_DEBUG(dbgs() << "NumStructPairs = " << NumStructPairs << "\n");
 
     for (auto &P : StructPairs) {
-      assert(P.first < AllocaIndices.size() && "struct ptr index not found");
+      if (P.first >= AllocaIndices.size())
+        continue;
       unsigned StructIdx = AllocaIndices[P.first];
       if (P.second == -1) {
         parseAllocaOperand(MOB + StructIdx, CSInfo.FOLocations);
@@ -674,6 +853,8 @@ void StackMaps::parseCangjieStatepointOpers(
 
   unsigned NumStackPtrsIdx = SO.getNumStackPtrsIdx();
   auto MOI = MOB + NumStackPtrsIdx;
+  if (!MOI->isImm())
+    return;
   unsigned NumStackPtrs = MOI->getImm();
   ++MOI;
   while (NumStackPtrs--) {
@@ -729,9 +910,8 @@ void StackMaps::parseStatepointOpers(const MachineInstr &MI,
 
     auto MOB = MI.operands_begin();
     for (auto &P : GCPairs) {
-      assert(P.first < GCPtrIndices.size() && "base pointer index not found");
-      assert(P.second < GCPtrIndices.size() &&
-             "derived pointer index not found");
+      if (P.first >= GCPtrIndices.size() || P.second >= GCPtrIndices.size())
+        continue;
       unsigned BaseIdx = GCPtrIndices[P.first];
       unsigned DerivedIdx = GCPtrIndices[P.second];
       LLVM_DEBUG(dbgs() << "Base : " << BaseIdx << " Derived : " << DerivedIdx
@@ -802,8 +982,7 @@ void StackMaps::recordStackMapOpers(const MCSymbol &MILabel,
       // (uint64_t)0 and (uint64_t)-1.  They can be and are
       // represented using 32 bit integers.
       assert((uint64_t)Loc.Offset != std::numeric_limits<uint64_t>::max() &&
-             (uint64_t)Loc.Offset !=
-                 std::numeric_limits<uint64_t>::max() - 1 &&
+             (uint64_t)Loc.Offset != std::numeric_limits<uint64_t>::max() - 1 &&
              "empty and tombstone keys should fit in 32 bits!");
       auto Result = ConstPool.insert(std::make_pair(Loc.Offset, Loc.Offset));
       Loc.Offset = Result.first - ConstPool.begin();
@@ -1812,21 +1991,4 @@ void DataEncoder::emitCommentForDataAfterStackMapItem() {
   emitCommentForRegsAndSlots();
   emitCommentForLineNumber();
   emitCommentForDerivedInfo();
-}
-
-llvm::MachineInstr::const_mop_iterator llvm::StackMaps::parseRegOperand(
-    MachineInstr::const_mop_iterator MOI, CallsiteInfo &, LocationVec &, bool) const {
-  return ++MOI;
-}
-llvm::MachineInstr::const_mop_iterator llvm::StackMaps::parseStructArgsOperand(
-    MachineInstr::const_mop_iterator MOI, LocationVec &, unsigned) const {
-  return ++MOI;
-}
-llvm::MachineInstr::const_mop_iterator llvm::StackMaps::parseAllocaOperand(
-    MachineInstr::const_mop_iterator MOI, LocationVec &) const {
-  return ++MOI;
-}
-llvm::MachineInstr::const_mop_iterator llvm::StackMaps::parseStackPtrOperand(
-    MachineInstr::const_mop_iterator MOI, LocationVec &) const {
-  return ++MOI;
 }

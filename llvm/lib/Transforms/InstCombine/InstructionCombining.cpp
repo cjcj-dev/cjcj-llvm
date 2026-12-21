@@ -4914,6 +4914,10 @@ static bool isCatchAll(EHPersonality Personality, Constant *TypeInfo) {
   case EHPersonality::XL_CXX:
   case EHPersonality::ZOS_CXX:
     return isa<ConstantPointerNull>(TypeInfo);
+  case EHPersonality::Cangjie:
+    // Cangjie landing pads use token-typed clauses lowered by the managed
+    // runtime pipeline and do not have native typeinfo catch-all semantics.
+    return false;
   }
   llvm_unreachable("invalid enum");
 }

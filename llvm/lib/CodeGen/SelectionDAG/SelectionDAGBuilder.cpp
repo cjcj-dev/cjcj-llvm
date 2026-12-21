@@ -3498,7 +3498,8 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
                          LLVMContext::OB_gc_live, LLVMContext::OB_funclet,
                          LLVMContext::OB_cfguardtarget, LLVMContext::OB_ptrauth,
                          LLVMContext::OB_clang_arc_attachedcall,
-                         LLVMContext::OB_kcfi});
+                         LLVMContext::OB_kcfi,
+                         getCJGCStateBundleID(I.getContext())});
 
   const Value *Callee(I.getCalledOperand());
   const Function *Fn = dyn_cast<Function>(Callee);
@@ -10073,7 +10074,8 @@ void SelectionDAGBuilder::visitCall(const CallInst &I) {
       {LLVMContext::OB_deopt, LLVMContext::OB_funclet,
        LLVMContext::OB_cfguardtarget, LLVMContext::OB_preallocated,
        LLVMContext::OB_clang_arc_attachedcall, LLVMContext::OB_kcfi,
-       LLVMContext::OB_convergencectrl, LLVMContext::OB_deactivation_symbol});
+       LLVMContext::OB_convergencectrl, LLVMContext::OB_deactivation_symbol,
+       getCJGCStateBundleID(I.getContext())});
 
   SDValue Callee = getValue(I.getCalledOperand());
 

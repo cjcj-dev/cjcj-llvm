@@ -1090,6 +1090,7 @@ bool TargetPassConfig::addISelPasses() {
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createObjCARCContractPass());
   addPass(createPreISelIntrinsicLoweringPass());
+  addPass(createCJBarrierLoweringPass(getOptLevel()));
   addPass(createExpandIRInstsPass(getOptLevel()));
   addIRPasses();
 

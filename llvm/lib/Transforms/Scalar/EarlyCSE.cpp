@@ -901,10 +901,6 @@ private:
   // intrinsic ID to TargetTransformInfo.
   static bool isHandledNonTargetIntrinsic(Intrinsic::ID ID) {
     switch (ID) {
-    case Intrinsic::cj_gcwrite_ref:
-    case Intrinsic::cj_gcread_ref:
-    case Intrinsic::cj_gcwrite_static_ref:
-    case Intrinsic::cj_gcread_static_ref:
     case Intrinsic::masked_load:
     case Intrinsic::masked_store:
       return true;
@@ -936,9 +932,13 @@ private:
     if (auto *II = dyn_cast<IntrinsicInst>(Inst)) {
       switch (II->getIntrinsicID()) {
       case Intrinsic::masked_load:
+      case Intrinsic::cj_gcread_ref:
+      case Intrinsic::cj_gcread_static_ref:
         V = II;
         break;
       case Intrinsic::masked_store:
+      case Intrinsic::cj_gcwrite_ref:
+      case Intrinsic::cj_gcwrite_static_ref:
         V = II->getOperand(0);
         break;
       default:
@@ -995,6 +995,17 @@ private:
         return II->getOperand(0);
       if (II->getIntrinsicID() == Intrinsic::masked_store)
         return II->getOperand(1);
+      if (II->getIntrinsicID() == Intrinsic::cj_gcwrite_ref ||
+          II->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
+          II->getIntrinsicID() == Intrinsic::cj_gcwrite_static_ref ||
+          II->getIntrinsicID() == Intrinsic::cj_gcread_static_ref) {
+        Intrinsic::ID ID = II->getIntrinsicID();
+        unsigned PointerArg = ID == Intrinsic::cj_gcwrite_ref ? 2 :
+                              ID == Intrinsic::cj_gcread_ref ? 1 :
+                              ID == Intrinsic::cj_gcwrite_static_ref ? 1 : 0;
+        return II->arg_size() > PointerArg ? II->getArgOperand(PointerArg)
+                                           : nullptr;
+      }
       llvm_unreachable("Unexpected IntrinsicInst");
     };
     auto MaskOp = [](const IntrinsicInst *II) {
@@ -1010,7 +1021,9 @@ private:
       llvm_unreachable("Unexpected IntrinsicInst");
     };
 
-    if (PtrOp(Earlier) != PtrOp(Later))
+    Value *EarlierPtr = PtrOp(Earlier);
+    Value *LaterPtr = PtrOp(Later);
+    if (!EarlierPtr || !LaterPtr || EarlierPtr != LaterPtr)
       return false;
 
     Intrinsic::ID IDE = Earlier->getIntrinsicID();
@@ -1051,6 +1064,16 @@ private:
       //   mask.
       return IsSubmask(MaskOp(Earlier), MaskOp(Later));
     }
+    if ((IDE == Intrinsic::cj_gcread_ref ||
+         IDE == Intrinsic::cj_gcwrite_ref) &&
+        (IDL == Intrinsic::cj_gcread_ref ||
+         IDL == Intrinsic::cj_gcwrite_ref))
+      return true;
+    if ((IDE == Intrinsic::cj_gcread_static_ref ||
+         IDE == Intrinsic::cj_gcwrite_static_ref) &&
+        (IDL == Intrinsic::cj_gcread_static_ref ||
+         IDL == Intrinsic::cj_gcwrite_static_ref))
+      return true;
     return false;
   }
 
