@@ -1578,7 +1578,10 @@ unsigned LLVMGetDebugLocColumn(LLVMValueRef Val) {
 
 LLVMValueRef LLVMConstInt(LLVMTypeRef IntTy, unsigned long long N,
                           LLVMBool SignExtend) {
-  return wrap(ConstantInt::get(unwrap<IntegerType>(IntTy), N, SignExtend != 0));
+  // The C API has always truncated N to the type width; keep that contract
+  // now that ConstantInt::get() rejects implicit truncation by default.
+  return wrap(ConstantInt::get(unwrap<IntegerType>(IntTy), N, SignExtend != 0,
+                               /*ImplicitTrunc=*/true));
 }
 
 LLVMValueRef LLVMConstIntOfArbitraryPrecision(LLVMTypeRef IntTy,
