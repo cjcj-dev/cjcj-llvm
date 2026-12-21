@@ -209,6 +209,10 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   /// The stack slot where the Swift asynchronous context is stored.
   int SwiftAsyncContextFrameIdx = std::numeric_limits<int>::max();
 
+  /// Cangjie Mach-O: frame index of the 16-byte {method_desc, startPC} slot
+  /// directly below the frame record.
+  int CJMachOPCContextFrameIdx = std::numeric_limits<int>::max();
+
   bool IsMTETagged = false;
 
   /// The function has Scalable Vector or Scalable Predicate register argument
@@ -596,6 +600,9 @@ public:
     SwiftAsyncContextFrameIdx = FI;
   }
   int getSwiftAsyncContextFrameIdx() const { return SwiftAsyncContextFrameIdx; }
+
+  void setCJMachOPCContextFrameIdx(int FI) { CJMachOPCContextFrameIdx = FI; }
+  int getCJMachOPCContextFrameIdx() const { return CJMachOPCContextFrameIdx; }
 
   bool needsDwarfUnwindInfo(const MachineFunction &MF) const;
   bool needsAsyncDwarfUnwindInfo(const MachineFunction &MF) const;

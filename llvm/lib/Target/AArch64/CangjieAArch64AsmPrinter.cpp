@@ -1,4 +1,5 @@
-#include "AArch64AsmPrinter.inc"
+#include "AArch64AsmPrinter.h"
+#include "MCTargetDesc/AArch64MCAsmInfo.h"
 #include "AArch64.h"
 #include "AArch64InstrInfo.h"
 #include "AArch64Subtarget.h"
@@ -659,18 +660,35 @@ void AArch64AsmPrinter::emitCJPageAddress(unsigned Reg, MCSymbol *Symbol) {
 
 void AArch64AsmPrinter::emitCJReturnPollSlowPath(MCSymbol *PC) {
   using namespace AArch64;
-  emitCJPageAddress(X16, PC);
+  // The handler expects x16 = return-site PC and x17 = startPC. A BL (or a
+  // linker PLT veneer) would clobber LR, x16 and x17, so load the handler
+  // address from the GOT into caller-saved x9 and tail-branch to it; LR still
+  // holds the caller's return address, so the handler returns straight to it.
+  // Build the GOT operands directly: a free-standing MachineOperand has no
+  // parent instruction, which the generic GOT lowering dereferences.
+  auto *Handler = GetExternalSymbolSymbol("CJ_MCC_HandleReturnSafepoint");
+  const MCExpr *PageE, *OffE;
+  if (getSubtargetInfo().getTargetTriple().isOSBinFormatMachO()) {
+    PageE = MCSymbolRefExpr::create(Handler, AArch64::S_MACHO_GOTPAGE, OutContext);
+    OffE = MCSymbolRefExpr::create(Handler, AArch64::S_MACHO_GOTPAGEOFF,
+                                   OutContext);
+  } else {
+    PageE = MCSpecifierExpr::create(MCSymbolRefExpr::create(Handler, OutContext),
+                                    AArch64::S_GOT | AArch64::S_PAGE,
+                                    OutContext);
+    OffE = MCSpecifierExpr::create(
+        MCSymbolRefExpr::create(Handler, OutContext),
+        AArch64::S_GOT | AArch64::S_PAGEOFF | AArch64::S_NC, OutContext);
+  }
+  EmitToStreamer(*OutStreamer, MCInstBuilder(ADRP).addReg(X9).addExpr(PageE));
+  EmitToStreamer(*OutStreamer, MCInstBuilder(LDRXui)
+      .addReg(X9).addReg(X9).addExpr(OffE));
   MCSymbol *FunctionBegin = getFunctionBegin();
   if (!FunctionBegin)
     FunctionBegin = CurrentFnSym;
   emitCJPageAddress(X17, FunctionBegin);
-  EmitToStreamer(*OutStreamer, MCInstBuilder(BL).addExpr(
-      MCSymbolRefExpr::create(
-          OutContext.getOrCreateSymbol(
-              getSubtargetInfo().getTargetTriple().isOSBinFormatMachO()
-                  ? "_CJ_MCC_HandleReturnSafepoint"
-                  : "CJ_MCC_HandleReturnSafepoint"),
-          OutContext)));
+  emitCJPageAddress(X16, PC);
+  EmitToStreamer(*OutStreamer, MCInstBuilder(BR).addReg(X9));
 }
 
 void AArch64AsmPrinter::emitCJReturnPollStubs() {

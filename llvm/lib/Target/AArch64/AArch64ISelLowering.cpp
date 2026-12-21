@@ -10322,6 +10322,7 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
             isAligned(StackAlign, NumReusableBytes)) &&
            "expected LowerFormalArguments to force-align stack arg area");
     NumBytes += offsetToAlignment(NumBytes - NumReusableBytes, StackAlign);
+    CallFrameSizeForCJFFI = NumBytes;
 
     // FPDiff will be negative if this tail call requires more space than we
     // would automatically have in our incoming argument space. Positive if we

@@ -63,8 +63,10 @@ static lto::Config createConfig() {
                           config->icfLevel == ICFLevel::safe_thunks;
   for (StringRef C : config->mllvmOpts)
     c.MllvmArgs.emplace_back(C.str());
-  for (StringRef pluginFn : config->passPlugins)
-    c.PassPluginFilenames.push_back(std::string(pluginFn));
+  // Plugins were loaded by the driver before -mllvm parsing; reuse them so
+  // they are not loaded (and their options registered) a second time.
+  for (PassPlugin *plugin : config->loadedPassPlugins)
+    c.LoadedPassPlugins.push_back(plugin);
   c.OptPipeline = std::string(config->ltoNewPmPasses);
   c.CodeModel = getCodeModelFromCMModel();
   c.CPU = getCPUStr();

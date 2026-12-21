@@ -264,6 +264,11 @@
 
 using namespace llvm;
 
+static bool isCJMachO(const MachineFunction &MF) {
+  return MF.getFunction().hasCangjieGC() &&
+         MF.getTarget().getTargetTriple().isOSBinFormatMachO();
+}
+
 bool AArch64FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
   return !MF.getFunction().hasCangjieGC();
 }
@@ -1901,6 +1906,12 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
          (IsWindows && RPI.Reg2 == AArch64::LR)))
       ByteOffset += StackFillDir * 8;
 
+    // Cangjie Mach-O keeps {method_desc, startPC} (16 bytes) directly below
+    // the frame record, ahead of the remaining callee-saved registers.
+    if (NeedsFrameRecord && isCJMachO(MF) && !IsWindows &&
+        RPI.Reg2 == AArch64::FP)
+      ByteOffset -= 16;
+
     // Round up size of non-pair to pair size if we need to pad the
     // callee-save area to ensure 16-byte alignment.
     if (NeedGapToAlignStack && !IsWindows && !RPI.isScalable() &&
@@ -1927,6 +1938,10 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
         ((!IsWindows && RPI.Reg2 == AArch64::FP) ||
          (IsWindows && RPI.Reg2 == AArch64::LR)))
       Offset += 8;
+
+    if (NeedsFrameRecord && isCJMachO(MF) && !IsWindows &&
+        RPI.Reg2 == AArch64::FP)
+      Offset += 16;
     RPI.Offset = Offset / Scale;
 
     assert((!RPI.isPaired() ||
@@ -2779,6 +2794,10 @@ void AArch64FrameLowering::determineCalleeSaves(MachineFunction &MF,
 
   // A Swift asynchronous context extends the frame record with a pointer
   // directly before FP.
+  if (hasFP(MF) && isCJMachO(MF))
+    // 16: {method_desc, startPC} for Cangjie Mach-O frames.
+    CSStackSize += 16;
+
   if (hasFP(MF) && AFI->hasSwiftAsyncContext())
     CSStackSize += 8;
 
@@ -2853,6 +2872,16 @@ bool AArch64FrameLowering::assignCalleeSavedSpillSlots(
     int FrameIdx = MFI.CreateStackObject(Size, Alignment, true);
     CS.setFrameIdx(FrameIdx);
     MFI.setIsCalleeSavedObjectIndex(FrameIdx, true);
+
+    // Cangjie: reserve the startPC slot below FP (8 bytes on ELF/COFF,
+    // 16 bytes {method_desc, startPC} on Mach-O). The prologue stores it.
+    if (Reg == AArch64::FP && hasFP(MF) && MF.getFunction().hasCangjieGC()) {
+      const bool IsCJMachO = isCJMachO(MF);
+      int CJIdx = MFI.CreateStackObject(IsCJMachO ? 16 : 8, Align(8), true);
+      MFI.setIsCalleeSavedObjectIndex(CJIdx, true);
+      if (IsCJMachO)
+        AFI->setCJMachOPCContextFrameIdx(CJIdx);
+    }
 
     // Grab 8 bytes below FP for the extended asynchronous frame info.
     if (hasFP(MF) && AFI->hasSwiftAsyncContext() && Reg == AArch64::FP) {

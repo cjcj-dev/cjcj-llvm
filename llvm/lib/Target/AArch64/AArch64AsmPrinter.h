@@ -1,34 +1,97 @@
+//===-- AArch64AsmPrinter.h - AArch64 assembly printer ----------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_AARCH64_AARCH64ASMPRINTER_H
+#define LLVM_LIB_TARGET_AARCH64_AARCH64ASMPRINTER_H
+
+#include "AArch64.h"
+#include "llvm/CodeGen/CJMetadata.h"
 #include "AArch64MCInstLower.h"
 #include "AArch64MachineFunctionInfo.h"
-#include "llvm/CodeGen/AsmPrinter.h"
-#include "llvm/CodeGen/CJMetadata.h"
-#include "llvm/CodeGen/FaultMaps.h"
-#include "llvm/CodeGen/StackMaps.h"
-#include "llvm/BinaryFormat/COFF.h"
-#include "llvm/MC/MCStreamer.h"
+#include "AArch64RegisterInfo.h"
+#include "AArch64Subtarget.h"
+#include "AArch64TargetObjectFile.h"
+#include "MCTargetDesc/AArch64AddressingModes.h"
+#include "MCTargetDesc/AArch64InstPrinter.h"
+#include "MCTargetDesc/AArch64MCAsmInfo.h"
+#include "MCTargetDesc/AArch64MCTargetDesc.h"
+#include "MCTargetDesc/AArch64TargetStreamer.h"
+#include "TargetInfo/AArch64TargetInfo.h"
+#include "Utils/AArch64BaseInfo.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/BinaryFormat/MachO.h"
+#include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/FaultMaps.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineJumpTableInfo.h"
+#include "llvm/CodeGen/MachineModuleInfoImpls.h"
+#include "llvm/CodeGen/MachineOperand.h"
+#include "llvm/CodeGen/StackMaps.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/Mangler.h"
+#include "llvm/IR/Statepoint.h"
+#include "llvm/IR/Module.h"
+#include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCSectionELF.h"
+#include "llvm/MC/MCSectionMachO.h"
+#include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/MCSymbol.h"
+#include "llvm/MC/MCValue.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Casting.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Compiler.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/Instrumentation/HWAddressSanitizer.h"
+#include <cassert>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <tuple>
 #include <vector>
+
 namespace llvm {
-class AArch64Subtarget;
-class AArch64TargetStreamer;
-class MCSection;
-class MCStreamer;
+
 class AArch64AsmPrinter : public AsmPrinter {
   AArch64MCInstLower MCInstLowering;
+  FaultMaps FM;
   StackMaps SM;
   CJMetadataInfo CMI;
-  FaultMaps FM;
   const AArch64Subtarget *STI;
   bool ShouldEmitWeakSwiftAsyncExtendedFramePointerFlags = false;
+  bool PtrauthInitFini = false;
+  bool PtrauthInitFiniAddressDisc = false;
 #ifndef NDEBUG
   unsigned InstsEmitted;
 #endif
   bool EnableImportCallOptimization = false;
-  DenseMap<MCSection *, std::vector<std::pair<MCSymbol *, MCSymbol *>>>
+  MapVector<MCSection *, std::vector<std::pair<MCSymbol *, MCSymbol *>>>
       SectionToImportedFunctionCalls;
+  unsigned PAuthIFuncNextUniqueID = 1;
   std::vector<std::pair<MCSymbol *, MCSymbol *>> CJReturnPolls;
   std::vector<std::tuple<const MachineInstr *, MCSymbol *, MCSymbol *>>
       SafepointStackMap;
@@ -41,13 +104,12 @@ class AArch64AsmPrinter : public AsmPrinter {
     const MCSymbolRefExpr *FinExpr;
     const MCInst &CallNewObjSlowPath;
   };
-
 public:
   static char ID;
 
   AArch64AsmPrinter(TargetMachine &TM, std::unique_ptr<MCStreamer> Streamer)
       : AsmPrinter(TM, std::move(Streamer), ID),
-        MCInstLowering(OutContext, *this), SM(*this), CMI(*this, SM), FM(*this) {
+        MCInstLowering(OutContext, *this), FM(*this), SM(*this), CMI(*this, SM) {
     SM.setAArch64();
   }
 
@@ -103,6 +165,18 @@ public:
 
   void emitSled(const MachineInstr &MI, SledKind Kind);
 
+  // Returns whether Reg may be used to store sensitive temporary values when
+  // expanding PtrAuth pseudos. Some OSes may take extra care to protect a
+  // small subset of GPRs on context switches - use these registers then.
+  //
+  // If there are no preferred registers, returns true for any Reg.
+  bool isPtrauthRegSafe(Register Reg) const {
+    if (STI->isX16X17Safer())
+      return Reg == AArch64::X16 || Reg == AArch64::X17;
+
+    return true;
+  }
+
   // Emit the sequence for BRA/BLRA (authenticate + branch/call).
   void emitPtrauthBranch(const MachineInstr *MI);
 
@@ -110,29 +184,61 @@ public:
                                           Register ScratchReg,
                                           AArch64PACKey::ID Key,
                                           AArch64PAuth::AuthCheckMethod Method,
-                                          bool ShouldTrap,
-                                          const MCSymbol *OnFailure);
+                                          const MCSymbol *OnFailure = nullptr);
 
   // Check authenticated LR before tail calling.
   void emitPtrauthTailCallHardening(const MachineInstr *TC);
 
-  // Emit the sequence for AUT or AUTPAC.
-  void emitPtrauthAuthResign(Register AUTVal, AArch64PACKey::ID AUTKey,
-                             uint64_t AUTDisc,
-                             const MachineOperand *AUTAddrDisc,
-                             Register Scratch,
-                             std::optional<AArch64PACKey::ID> PACKey,
-                             uint64_t PACDisc, Register PACAddrDisc);
+  struct PtrAuthSchema {
+    static PtrAuthSchema CreateImmReg(AArch64PACKey::ID Key, uint64_t IntDisc,
+                                      const MachineOperand &AddrDiscOp);
+    static PtrAuthSchema CreateRegReg(AArch64PACKey::ID Key, Register AddrDisc,
+                                      Register PCDisc);
+
+    AArch64PACKey::ID Key;
+    uint64_t IntDisc;
+    Register AddrDisc;
+    bool AddrDiscIsKilled;
+    Register PCDisc;
+  };
+
+  // Helper for emitting AUTRELLOADPAC: increment Pointer by Addend and then by
+  // a 32-bit signed value loaded from memory. The instructions emitted are
+  //
+  //     ldrsw Scratch, [Pointer, #Addend]!
+  //     add Pointer, Pointer, Scratch
+  //
+  // for small Addend value, with longer sequences required for wider Addend.
+  void emitPtrauthApplyIndirectAddend(Register Pointer, Register Scratch,
+                                      int64_t Addend);
+
+  // Emit the sequence for AUT or AUTPAC (or their PC-blending variants).
+  // Addend is only used for AUTRELLOADPAC.
+  void emitPtrauthAuthResign(Register Pointer, Register Scratch,
+                             PtrAuthSchema AuthSchema,
+                             std::optional<PtrAuthSchema> SignSchema,
+                             std::optional<int64_t> Addend, Value *DS);
+
+  // Emit R_AARCH64_PATCHINST, the deactivation symbol relocation. Returns true
+  // if no instruction should be emitted because the deactivation symbol is
+  // defined in the current module so this function emitted a NOP instead.
+  bool emitDeactivationSymbolRelocation(Value *DS);
+
+  // Emit the sequence for PAC.
+  void emitPtrauthSign(const MachineInstr *MI);
 
   // Emit the sequence to compute the discriminator.
   //
-  // The returned register is either unmodified AddrDisc or ScratchReg.
+  // The Scratch register passed to this function must be safe, as returned by
+  // isPtrauthRegSafe(ScratchReg).
+  //
+  // The returned register is either ScratchReg, AddrDisc, or XZR. Furthermore,
+  // it is guaranteed to be safe (or XZR), with the only exception of
+  // passing-through an *unmodified* unsafe AddrDisc register.
   //
   // If the expanded pseudo is allowed to clobber AddrDisc register, setting
-  // MayUseAddrAsScratch may save one MOV instruction, provided the address
-  // is already in x16/x17 (i.e. return x16/x17 which is the *modified* AddrDisc
-  // register at the same time) or the OS doesn't make it safer to use x16/x17
-  // (see AArch64Subtarget::isX16X17Safer()):
+  // MayClobberAddrDisc may save one MOV instruction, provided
+  // isPtrauthRegSafe(AddrDisc) is true:
   //
   //   mov   x17, x16
   //   movk  x17, #1234, lsl #48
@@ -141,9 +247,9 @@ public:
   // can be replaced by
   //
   //   movk  x16, #1234, lsl #48
-  Register emitPtrauthDiscriminator(uint16_t Disc, Register AddrDisc,
+  Register emitPtrauthDiscriminator(uint64_t Disc, Register AddrDisc,
                                     Register ScratchReg,
-                                    bool MayUseAddrAsScratch = false);
+                                    bool MayClobberAddrDisc = false);
 
   // Emit the sequence for LOADauthptrstatic
   void LowerLOADauthptrstatic(const MachineInstr &MI);
@@ -156,6 +262,14 @@ public:
   // and authenticate it with, if FPAC bit is not set, check+trap sequence after
   // authenticating)
   void LowerLOADgotAUTH(const MachineInstr &MI);
+
+  void emitAddImm(MCRegister Val, int64_t Addend, MCRegister Tmp);
+  void emitAddress(MCRegister Reg, const MCExpr *Expr, MCRegister Tmp,
+                   bool DSOLocal, const MCSubtargetInfo &STI);
+
+  const MCExpr *emitPAuthRelocationAsIRelative(
+      const MCExpr *Target, uint64_t Disc, AArch64PACKey::ID KeyID,
+      bool HasAddressDiversity, bool IsDSOLocal, const MCExpr *DSExpr);
 
   /// tblgen'erated driver function for lowering simple MI->MC
   /// pseudo instructions.
@@ -222,36 +336,6 @@ public:
                               const Constant *BaseCV = nullptr,
                               uint64_t Offset = 0) override;
 
-  void emitMetadataAddress() override;
-  void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *,
-                                   const MachineOperand &, unsigned) override;
-  void emitGetCJThreadId() override;
-  void emitMccNewObjectFastPath(const MachineInstr *, const MachineOperand &,
-                                unsigned) override;
-  void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) override;
-  void emitCJThrowException(const MachineInstr *, const MachineOperand &,
-                            unsigned) override;
-  void emitCJSafepointOutlineStub() override;
-  void emitCJStackCheck(const MachineInstr &) override;
-  int emitCJSafepointInlineCall(unsigned) override;
-  void emitGetCJTLSData(int64_t);
-  void emitCJReturnPollStubs();
-  void emitCJReturnPoll();
-  void emitCJReturnPollSlowPath(MCSymbol *);
-  void emitCJSafepointInlineCheck(const MachineInstr &);
-  void emitSafepoint(const MachineInstr &);
-  void emitAddSP(unsigned);
-  void emitSubSP(unsigned);
-  int emitStackOverflowCall(const MachineInstr &);
-  void emitCangjieRuntimeCall(MCSymbol *, bool = false);
-  void extendStackAndInsertFFIInfoForJmp(const MCOperand &, const MCOperand &,
-                                         unsigned);
-  void emitMccNewObjectForCopyGC(const ParamForEmitNewObj &);
-  void emitCJPageAddress(unsigned, MCSymbol *);
-
-  MCOperand setGAAndLower(const MachineOperand &, const GlobalValue *,
-                          unsigned = AArch64II::MO_NO_FLAG) const;
-
 private:
   void printOperand(const MachineInstr *MI, unsigned OpNum, raw_ostream &O);
   bool printAsmMRegister(const MachineOperand &MO, char Mode, raw_ostream &O);
@@ -281,8 +365,14 @@ private:
   void emitMOVZ(Register Dest, uint64_t Imm, unsigned Shift);
   void emitMOVK(Register Dest, uint64_t Imm, unsigned Shift);
 
+  void emitAUT(AArch64PACKey::ID Key, Register Pointer, Register Disc);
+  void emitPAC(AArch64PACKey::ID Key, Register Pointer, Register Disc);
+  void emitBLRA(bool IsCall, AArch64PACKey::ID Key, Register Target,
+                Register Disc);
+
   /// Emit instruction to set float register to zero.
   void emitFMov0(const MachineInstr &MI);
+  void emitFMov0AsFMov(const MachineInstr &MI, Register DestReg);
 
   using MInstToMCSymbol = std::map<const MachineInstr *, MCSymbol *>;
 
@@ -305,5 +395,40 @@ private:
   /// call optimization and, if so, records it to be emitted in the import call
   /// section.
   void recordIfImportCall(const MachineInstr *BranchInst);
+
+public:
+  // Cangjie hooks (implemented in CangjieAArch64AsmPrinter.cpp).
+  void emitMetadataAddress() override;
+  void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *,
+                                   const MachineOperand &, unsigned) override;
+  void emitGetCJThreadId() override;
+  void emitMccNewObjectFastPath(const MachineInstr *, const MachineOperand &,
+                                unsigned) override;
+  void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) override;
+  void emitCJThrowException(const MachineInstr *, const MachineOperand &,
+                            unsigned) override;
+  void emitCJSafepointOutlineStub() override;
+  void emitCJStackCheck(const MachineInstr &) override;
+  int emitCJSafepointInlineCall(unsigned) override;
+  void emitGetCJTLSData(int64_t);
+  void emitCJReturnPollStubs();
+  void emitCJReturnPoll();
+  void emitCJReturnPollSlowPath(MCSymbol *);
+  void emitCJSafepointInlineCheck(const MachineInstr &);
+  void emitSafepoint(const MachineInstr &);
+  void emitAddSP(unsigned);
+  void emitSubSP(unsigned);
+  int emitStackOverflowCall(const MachineInstr &);
+  void emitCangjieRuntimeCall(MCSymbol *, bool = false);
+  void extendStackAndInsertFFIInfoForJmp(const MCOperand &, const MCOperand &,
+                                         unsigned);
+  void emitMccNewObjectForCopyGC(const ParamForEmitNewObj &);
+  void emitCJPageAddress(unsigned, MCSymbol *);
+
+  MCOperand setGAAndLower(const MachineOperand &, const GlobalValue *,
+                          unsigned = AArch64II::MO_NO_FLAG) const;
 };
+
 } // namespace llvm
+
+#endif // LLVM_LIB_TARGET_AARCH64_AARCH64ASMPRINTER_H

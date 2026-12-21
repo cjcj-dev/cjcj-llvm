@@ -1111,6 +1111,10 @@ void X86AsmPrinter::emitEndOfAsmFile(Module &M) {
       }
     }
 
+    // Cangjie metadata must be emitted for every COFF module, not only for
+    // modules that reference _fltused.
+    emitCJMetadataInfo(CMI, M);
+
     if (usesMSVCFloatingPoint(TT, M)) {
       // In Windows' libcmt.lib, there is a file which is linked in only if the
       // symbol _fltused is referenced. Linking this in causes some
@@ -1129,7 +1133,6 @@ void X86AsmPrinter::emitEndOfAsmFile(Module &M) {
           (TT.getArch() == Triple::x86) ? "__fltused" : "_fltused";
       MCSymbol *S = MMI->getContext().getOrCreateSymbol(SymbolName);
       OutStreamer->emitSymbolAttribute(S, MCSA_Global);
-      emitCJMetadataInfo(CMI, M);
       return;
     }
   } else if (TT.isOSBinFormatELF()) {

@@ -3021,6 +3021,10 @@ bool AArch64FastISel::processCallArgs(CallLoweringInfo &CLI,
 
   // Get a count of how many bytes are to be pushed on the stack.
   NumBytes = CCInfo.getStackSize();
+  // Cangjie: record the outgoing stack-argument size for the C2N FFI stub.
+  if (CLI.Callee)
+    CCInfo.AddAlignedCallFrameSizeMetaDataForCJFFI(
+        const_cast<Function *>(dyn_cast<Function>(CLI.Callee)), NumBytes);
 
   // Issue CALLSEQ_START
   unsigned AdjStackDown = TII.getCallFrameSetupOpcode();

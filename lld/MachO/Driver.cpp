@@ -54,6 +54,7 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TextAPI/Architecture.h"
 #include "llvm/TextAPI/PackedVersion.h"
+#include "llvm/Plugins/PassPlugin.h"
 
 #if !_WIN32
 #include <sys/mman.h>
@@ -2489,12 +2490,24 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
       parseClangOption(saver().save("-mcpu=" + StringRef(arg->getValue())),
                        arg->getSpelling());
 
+    config->passPlugins = args::getStrings(args, OPT_load_pass_plugins);
+
+    // Load pass plugins before parsing -mllvm, so that options registered by a
+    // plugin (e.g. the Cangjie LTO passes) can be set on the command line.
+    for (StringRef pluginFn : config->passPlugins) {
+      Expected<PassPlugin> plugin = PassPlugin::Load(std::string(pluginFn));
+      if (!plugin) {
+        error("failed to load pass plugin '" + pluginFn +
+              "': " + toString(plugin.takeError()));
+        continue;
+      }
+      config->loadedPassPlugins.push_back(new PassPlugin(std::move(*plugin)));
+    }
+
     for (const Arg *arg : args.filtered(OPT_mllvm)) {
       parseClangOption(arg->getValue(), arg->getSpelling());
       config->mllvmOpts.emplace_back(arg->getValue());
     }
-
-    config->passPlugins = args::getStrings(args, OPT_load_pass_plugins);
 
     createSyntheticSections();
     createSyntheticSymbols();

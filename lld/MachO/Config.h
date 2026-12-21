@@ -28,6 +28,7 @@
 #include <vector>
 
 namespace llvm {
+class PassPlugin;
 enum class CodeGenOptLevel;
 } // namespace llvm
 
@@ -257,6 +258,7 @@ struct Configuration {
   SymbolPatterns localSymbolPatterns;
   llvm::SmallVector<llvm::StringRef, 0> mllvmOpts;
   llvm::SmallVector<llvm::StringRef, 0> passPlugins;
+  llvm::SmallVector<llvm::PassPlugin *, 0> loadedPassPlugins;
 
   bool zeroModTime = true;
   bool generateUuid = true;

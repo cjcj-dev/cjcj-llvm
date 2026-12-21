@@ -1493,6 +1493,13 @@ bool AArch64CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
           ? alignTo(Assigner.StackSize, 16)
           : 0;
 
+  if (Info.Callee.isGlobal())
+    if (const auto *CalleeF = dyn_cast<Function>(Info.Callee.getGlobal())) {
+      SmallVector<CCValAssign, 1> FFILocs;
+      CCState FFIState(Info.CallConv, false, MF, FFILocs, F.getContext());
+      FFIState.AddAlignedCallFrameSizeMetaDataForCJFFI(
+          const_cast<Function *>(CalleeF), Assigner.StackSize);
+    }
   CallSeqStart.addImm(Assigner.StackSize).addImm(0);
   MIRBuilder.buildInstr(AArch64::ADJCALLSTACKUP)
       .addImm(Assigner.StackSize)

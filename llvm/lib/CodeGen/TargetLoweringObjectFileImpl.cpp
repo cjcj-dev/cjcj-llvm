@@ -1884,6 +1884,10 @@ static StringRef getCOFFSectionNameForUniqueGlobal(SectionKind Kind) {
 
 MCSection *TargetLoweringObjectFileCOFF::SelectSectionForGlobal(
     const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+  if (const auto *F = dyn_cast<Function>(GO))
+    if (F->hasFnAttribute("cjinit") && !GO->hasComdat())
+      return getContext().getCOFFSection(".cjinit_function",
+                                         getCOFFSectionFlags(Kind, TM));
   // If we have -ffunction-sections then we should emit the global value to a
   // uniqued section specifically for it.
   bool EmitUniquedSection;
