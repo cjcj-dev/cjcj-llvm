@@ -5068,6 +5068,7 @@ Instruction *InstCombinerImpl::visitCallBase(CallBase &Call) {
 
   // Handle intrinsics which can be used in both call and invoke context.
   switch (Call.getIntrinsicID()) {
+  case Intrinsic::cj_gc_statepoint:
   case Intrinsic::experimental_gc_statepoint: {
     GCStatepointInst &GCSP = *cast<GCStatepointInst>(&Call);
     SmallPtrSet<Value *, 32> LiveGcValues;

@@ -40,6 +40,7 @@
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
@@ -643,6 +644,8 @@ bool CodeExtractor::isEligible() const {
     return false;
   BasicBlock *Header = *Blocks.begin();
   Function *F = Header->getParent();
+  if (F->hasCangjieGC())
+    return false;
 
   // For functions with varargs, check that varargs handling is only done in the
   // outlined function, i.e vastart and vaend are only used in outlined blocks.

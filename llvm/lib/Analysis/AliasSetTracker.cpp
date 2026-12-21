@@ -384,7 +384,11 @@ void AliasSetTracker::add(Instruction *I) {
     return add(MTI);
 
   // Handle all calls with known mod/ref sets genericall
-  if (auto *Call = dyn_cast<CallBase>(I))
+  if (auto *Call = dyn_cast<CallBase>(I)) {
+    if (Call->getIntrinsicID() == Intrinsic::cj_gcwrite_ref) {
+      addMemoryLocation(MemoryLocation::get(Call), AliasSet::ModAccess);
+      return;
+    }
     if (Call->onlyAccessesArgMemory()) {
       auto getAccessFromModRef = [](ModRefInfo MRI) {
         if (isRefSet(MRI) && isModSet(MRI))
@@ -421,6 +425,7 @@ void AliasSetTracker::add(Instruction *I) {
       }
       return;
     }
+  }
 
   return addUnknown(I);
 }

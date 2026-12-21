@@ -33,6 +33,7 @@
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
@@ -176,6 +177,14 @@ static bool tailMergeBlocksWithSimilarFunctionTerminators(Function &F,
       continue;
 
     auto *Term = BB.getTerminator();
+
+    // Keep managed memset operations in their original control-flow block so
+    // barrier lowering observes the same predecessor and statepoint order.
+    if (any_of(BB, [](Instruction &I) {
+          auto *II = dyn_cast<IntrinsicInst>(&I);
+          return II && II->getIntrinsicID() == Intrinsic::cj_memset;
+        }))
+      continue;
 
     // Fow now only support `ret`/`resume` function terminators.
     // FIXME: lift this restriction.

@@ -353,7 +353,9 @@ PreservedAnalyses GlobalDCEPass::run(Module &M, ModuleAnalysisManager &MAM) {
 
   // The first pass is to drop initializers of global variables which are dead.
   std::vector<GlobalVariable *> DeadGlobalVars; // Keep track of dead globals
-  for (GlobalVariable &GV : M.globals())
+  for (GlobalVariable &GV : M.globals()) {
+    if (GV.hasAttribute("cj-native"))
+      continue;
     if (!AliveGlobals.count(&GV)) {
       DeadGlobalVars.push_back(&GV);         // Keep track of dead globals
       if (GV.hasInitializer()) {
@@ -363,15 +365,19 @@ PreservedAnalyses GlobalDCEPass::run(Module &M, ModuleAnalysisManager &MAM) {
           Init->destroyConstant();
       }
     }
+  }
 
   // The second pass drops the bodies of functions which are dead...
   std::vector<Function *> DeadFunctions;
-  for (Function &F : M)
+  for (Function &F : M) {
+    if (F.hasFnAttribute("cj-runtime"))
+      continue;
     if (!AliveGlobals.count(&F)) {
       DeadFunctions.push_back(&F);         // Keep track of dead globals
       if (!F.isDeclaration())
         F.deleteBody();
     }
+  }
 
   // The third pass drops targets of aliases which are dead...
   std::vector<GlobalAlias*> DeadAliases;

@@ -85,6 +85,9 @@ static Align getAlign(GlobalVariable *GV) {
 static bool
 isUnmergeableGlobal(GlobalVariable *GV,
                     const SmallPtrSetImpl<const GlobalValue *> &UsedGlobals) {
+  if (GV->hasAttribute("cj-native") || GV->isCJMeta() ||
+      GV->hasAttribute("cjstring_literal") || GV->hasAttribute("cjstring_data"))
+    return true;
   // Only process constants with initializers in the default address space.
   return !GV->isConstant() || !GV->hasDefinitiveInitializer() ||
          GV->getType()->getAddressSpace() != 0 || GV->hasSection() ||
@@ -142,7 +145,7 @@ static bool mergeConstants(Module &M) {
   FindUsedValues(M.getGlobalVariable("llvm.compiler.used"), UsedGlobals);
 
   // Map unique constants to globals.
-  DenseMap<Constant *, GlobalVariable *> CMap;
+  DenseMap<std::pair<Constant *, unsigned>, GlobalVariable *> CMap;
 
   SmallVector<std::pair<GlobalVariable *, GlobalVariable *>, 32>
       SameContentReplacements;
@@ -182,7 +185,8 @@ static bool mergeConstants(Module &M) {
       Constant *Init = GV.getInitializer();
 
       // Check to see if the initializer is already known.
-      GlobalVariable *&Slot = CMap[Init];
+      unsigned Bucket = GV.isCJReflectGV() ? 1 : GV.isCJMeta() ? 2 : 0;
+      GlobalVariable *&Slot = CMap[{Init, Bucket}];
 
       // If this is the first constant we find or if the old one is local,
       // replace with the current one. If the current is externally visible
@@ -210,7 +214,8 @@ static bool mergeConstants(Module &M) {
       Constant *Init = GV.getInitializer();
 
       // Check to see if the initializer is already known.
-      auto Found = CMap.find(Init);
+      unsigned Bucket = GV.isCJReflectGV() ? 1 : GV.isCJMeta() ? 2 : 0;
+      auto Found = CMap.find({Init, Bucket});
       if (Found == CMap.end())
         continue;
 

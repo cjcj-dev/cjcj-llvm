@@ -282,6 +282,7 @@ namespace {
 class InstructionUseExpr : public BasicExpression {
   unsigned MemoryUseOrder = -1;
   bool Volatile = false;
+  unsigned CJStoreStrength = 0;
   ArrayRef<int> ShuffleMask;
 
 public:
@@ -291,6 +292,8 @@ public:
     allocateOperands(R, A);
     setOpcode(I->getOpcode());
     setType(I->getType());
+    if (auto *SI = dyn_cast<StoreInst>(I))
+      CJStoreStrength = SI->getCJStoreStrength();
 
     if (ShuffleVectorInst *SVI = dyn_cast<ShuffleVectorInst>(I))
       ShuffleMask = SVI->getShuffleMask().copy(A);
@@ -302,6 +305,7 @@ public:
 
   void setMemoryUseOrder(unsigned MUO) { MemoryUseOrder = MUO; }
   void setVolatile(bool V) { Volatile = V; }
+  unsigned getCJStoreStrength() const { return CJStoreStrength; }
 
   hash_code getHashValue() const override {
     return hash_combine(BasicExpression::getHashValue(), MemoryUseOrder,
@@ -322,7 +326,7 @@ using BasicBlocksSet = SmallPtrSet<const BasicBlock *, 32>;
 class ValueTable {
   DenseMap<Value *, uint32_t> ValueNumbering;
   DenseMap<Expression *, uint32_t> ExpressionNumbering;
-  DenseMap<size_t, uint32_t> HashNumbering;
+  DenseMap<std::pair<size_t, unsigned>, uint32_t> HashNumbering;
   BumpPtrAllocator Allocator;
   ArrayRecycler<Value *> Recycler;
   uint32_t nextValueNumber = 1;
@@ -444,7 +448,8 @@ public:
     uint32_t e = ExpressionNumbering[exp];
     if (!e) {
       hash_code H = exp->getHashValue([=](Value *V) { return lookupOrAdd(V); });
-      auto [I, Inserted] = HashNumbering.try_emplace(H, nextValueNumber);
+      auto Key = std::make_pair(size_t(H), exp->getCJStoreStrength());
+      auto [I, Inserted] = HashNumbering.try_emplace(Key, nextValueNumber);
       e = I->second;
       if (Inserted)
         ExpressionNumbering[exp] = nextValueNumber++;

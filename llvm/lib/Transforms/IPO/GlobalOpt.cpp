@@ -1676,7 +1676,8 @@ processGlobal(GlobalValue &GV,
   if (!GVar)
     return Changed;
 
-  if (GVar->isConstant() || !GVar->hasInitializer())
+  if (GVar->isConstant() || !GVar->hasInitializer() ||
+      GVar->hasAttribute("cjstring_literal"))
     return Changed;
 
   return processInternalGlobal(GVar, GS, GetTTI, GetTLI, LookupDomTree) ||
@@ -1948,6 +1949,8 @@ OptimizeFunctions(Module &M,
 
   // Optimize functions.
   for (Function &F : llvm::make_early_inc_range(M)) {
+    if (F.hasFnAttribute("cj-runtime"))
+      continue;
     // Don't perform global opt pass on naked functions; we don't want fast
     // calling conventions for naked functions.
     if (F.hasFnAttribute(Attribute::Naked))
@@ -2061,6 +2064,8 @@ OptimizeGlobalVars(Module &M,
   bool Changed = false;
 
   for (GlobalVariable &GV : llvm::make_early_inc_range(M.globals())) {
+    if (GV.hasAttribute("cj-native"))
+      continue;
     // Global variables without names cannot be referenced outside this module.
     if (!GV.hasName() && !GV.isDeclaration() && !GV.hasLocalLinkage())
       GV.setLinkage(GlobalValue::InternalLinkage);
@@ -2110,7 +2115,8 @@ static bool EvaluateStaticConstructor(Function *F, const DataLayout &DL,
     for (const auto &Pair : NewInitializers)
       Pair.first->setInitializer(Pair.second);
     for (GlobalVariable *GV : Eval.getInvariants())
-      GV->setConstant(true);
+      if (!GV->hasAttribute("cjstring_literal"))
+        GV->setConstant(true);
   }
 
   return EvalSuccess;

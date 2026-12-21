@@ -122,6 +122,8 @@ static bool runIPSCCP(
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
+    if (F.hasCangjieGC())
+      continue;
 
     DominatorTree &DT = GetDT(F);
     AssumptionCache &AC = GetAC(F);
@@ -364,6 +366,8 @@ static bool runIPSCCP(
 }
 
 PreservedAnalyses IPSCCPPass::run(Module &M, ModuleAnalysisManager &AM) {
+  if (any_of(M, [](Function &F) { return F.hasCangjieGC(); }))
+    return PreservedAnalyses::all();
   const DataLayout &DL = M.getDataLayout();
   auto &FAM = AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
   auto GetTLI = [&FAM](Function &F) -> const TargetLibraryInfo & {

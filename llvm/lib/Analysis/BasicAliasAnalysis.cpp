@@ -43,6 +43,7 @@
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
@@ -881,7 +882,9 @@ ModRefInfo BasicAAResult::getArgModRefInfo(const CallBase *Call,
   if (Call->doesNotAccessMemory(ArgIdx))
     return ModRefInfo::NoModRef;
 
-  if (Call->onlyWritesMemory(ArgIdx))
+  if (Call->onlyWritesMemory(ArgIdx) &&
+      !(Call->getFunction()->hasCangjieGC() &&
+        isGCPointerType(Call->getArgOperand(ArgIdx)->getType())))
     return ModRefInfo::Mod;
 
   if (Call->onlyReadsMemory(ArgIdx))

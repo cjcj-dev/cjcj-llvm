@@ -3842,12 +3842,18 @@ isAllocSiteRemovable(Instruction *AI, SmallVectorImpl<Instruction *> &Users,
           case Intrinsic::lifetime_start:
           case Intrinsic::lifetime_end:
           case Intrinsic::objectsize:
+          case Intrinsic::cj_memset:
             Users.emplace_back(I);
             continue;
           case Intrinsic::launder_invariant_group:
           case Intrinsic::strip_invariant_group:
             Users.emplace_back(I);
             Worklist.push_back(I);
+            continue;
+          case Intrinsic::cj_gcwrite_ref:
+            if (II->getOperand(0) == PI)
+              return std::nullopt;
+            Users.emplace_back(I);
             continue;
           }
         }

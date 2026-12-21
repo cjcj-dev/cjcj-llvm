@@ -332,6 +332,13 @@ bool LoopIdiomRecognize::runOnLoop(Loop *L) {
   // indirectbr in it, just give up.
   if (!L->getLoopPreheader())
     return false;
+  for (BasicBlock *BB : L->blocks())
+    for (Instruction &I : *BB)
+      if (auto *II = dyn_cast<IntrinsicInst>(&I))
+        if (II->getIntrinsicID() == Intrinsic::cj_gc_statepoint ||
+            II->getIntrinsicID() == Intrinsic::cj_gcwrite_ref ||
+            II->getIntrinsicID() == Intrinsic::cj_gcread_ref)
+          return false;
 
   // Disable loop idiom recognition if the function's name is a common idiom.
   StringRef Name = L->getHeader()->getParent()->getName();

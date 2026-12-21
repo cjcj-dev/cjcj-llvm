@@ -59,6 +59,7 @@
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/NoFolder.h"
@@ -525,6 +526,9 @@ static bool findArgParts(Argument *Arg, const DataLayout &DL, AAResults &AAR,
                          unsigned MaxElements, bool IsRecursive,
                          SmallVectorImpl<OffsetAndArgPart> &ArgPartsVec,
                          FunctionAnalysisManager &FAM) {
+  if (Arg->getParent()->hasCangjieGC() &&
+      (isGCPointerType(Arg->getType()) || containsGCPtrType(Arg->getType())))
+    return false;
   // Quick exit for unused arguments
   if (Arg->use_empty())
     return true;
@@ -877,7 +881,7 @@ static Function *promoteArguments(Function *F, FunctionAnalysisManager &FAM,
   for (Argument *PtrArg : PointerArgs) {
     // Replace sret attribute with noalias. This reduces register pressure by
     // avoiding a register copy.
-    if (PtrArg->hasStructRetAttr()) {
+    if (PtrArg->hasStructRetAttr() && !F->hasCangjieGC()) {
       unsigned ArgNo = PtrArg->getArgNo();
       F->removeParamAttr(ArgNo, Attribute::StructRet);
       F->addParamAttr(ArgNo, Attribute::NoAlias);

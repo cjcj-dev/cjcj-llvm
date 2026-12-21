@@ -2369,6 +2369,12 @@ bool DevirtModule::mustBeUnreachableFunction(
 }
 
 bool DevirtModule::run() {
+  // Cangjie VMT pointers may refer to runtime-owned copies of function tables.
+  // WPD's address-based resolutions are unsound for those slots.
+  if (any_of(M.globals(), [](const GlobalVariable &GV) {
+        return GV.isCJFunctableTable();
+      }))
+    return false;
   // If only some of the modules were split, we cannot correctly perform
   // this transformation. We already checked for the presense of type tests
   // with partially split modules during the thin link, and would have emitted

@@ -252,6 +252,17 @@ int VNCoercion::analyzeLoadFromClobberingStore(Type *LoadTy, Value *LoadPtr,
                                         DL);
 }
 
+int analyzeLoadFromClobberingGCWrite(Type *LoadTy, Value *LoadPtr,
+                                     IntrinsicInst *DepII,
+                                     const DataLayout &DL, Function *F) {
+  Value *StoredVal = DepII->getArgOperand(0);
+  if (!canCoerceMustAliasedValueToLoad(StoredVal, LoadTy, F))
+    return -1;
+  return analyzeLoadFromClobberingWrite(
+      LoadTy, LoadPtr, DepII->getArgOperand(2),
+      DL.getTypeSizeInBits(StoredVal->getType()).getFixedValue(), DL);
+}
+
 /// This function is called when we have a
 /// memdep query of a load that ends up being clobbered by another load.  See if
 /// the other load can feed into the second load.

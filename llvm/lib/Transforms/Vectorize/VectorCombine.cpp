@@ -32,6 +32,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
@@ -256,6 +257,8 @@ bool VectorCombine::vectorizeLoadInsert(Instruction &I) {
 
   auto *Load = dyn_cast<LoadInst>(X);
   if (!canWidenLoad(Load, TTI))
+    return false;
+  if (isGCPointerType(Load->getPointerOperand()->getType()))
     return false;
 
   Type *ScalarTy = Scalar->getType();

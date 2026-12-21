@@ -1210,6 +1210,12 @@ bool llvm::canSinkOrHoistInst(Instruction &I, AAResults *AA, DominatorTree *DT,
   // If we don't understand the instruction, bail early.
   if (!isHoistableAndSinkableInst(I))
     return false;
+  if (auto *II = dyn_cast<IntrinsicInst>(&I))
+    if (II->getIntrinsicID() == Intrinsic::cj_gcwrite_ref ||
+        II->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
+        II->getIntrinsicID() == Intrinsic::cj_gcwrite_static_ref ||
+        II->getIntrinsicID() == Intrinsic::cj_gcread_static_ref)
+      return false;
 
   MemorySSA *MSSA = MSSAU.getMemorySSA();
   // Loads have extra constraints we have to verify before we can hoist them.

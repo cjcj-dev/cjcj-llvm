@@ -7410,6 +7410,16 @@ bool llvm::isSafeToSpeculativelyExecuteWithOpcode(
     auto *CI = dyn_cast<const CallInst>(Inst);
     if (!CI)
       return false;
+    if (CI->getFunction()->hasCangjieGC()) {
+      if (auto *II = dyn_cast<IntrinsicInst>(CI);
+          II && II->isCJRefGCRead()) {
+        Value *Ptr = II->getCJRefGCReadPtr();
+        if (Ptr && isDereferenceableAndAlignedPointer(
+                       Ptr, II->getType(), Align(8),
+                       SimplifyQuery(CI->getDataLayout(), TLI, DT, AC, CtxI)))
+          return true;
+      }
+    }
     const Function *Callee = CI->getCalledFunction();
 
     // The called function could have undefined behavior or side-effects, even

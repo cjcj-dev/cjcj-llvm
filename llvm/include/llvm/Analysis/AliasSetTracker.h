@@ -91,6 +91,8 @@ class AliasSet : public ilist_node<AliasSet> {
   };
   unsigned Alias : 1;
 
+  Value *BasePtr = nullptr;
+
   void addRef() { ++RefCount; }
 
   void dropRef(AliasSetTracker &AST) {
@@ -116,6 +118,10 @@ public:
   /// Merge the specified alias set into this alias set.
   LLVM_ABI void mergeSetIn(AliasSet &AS, AliasSetTracker &AST,
                            BatchAAResults &BatchAA);
+
+  Value *getBasePtr() const { return BasePtr; }
+  void setBasePtr(Value *Ptr) { BasePtr = Ptr; }
+  void clearBasePtr() { BasePtr = nullptr; }
 
   // Alias Set iteration - Allow access to all of the memory locations which are
   // part of this alias set.

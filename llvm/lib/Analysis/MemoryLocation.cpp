@@ -11,6 +11,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/IntrinsicsARM.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Type.h"
@@ -51,6 +52,18 @@ MemoryLocation MemoryLocation::get(const StoreInst *SI) {
                         SI->getAAMetadata());
 }
 
+MemoryLocation MemoryLocation::get(const CallBase *CI) {
+  const IntrinsicInst *II = dyn_cast<IntrinsicInst>(CI);
+  const Value *Ptr = nullptr;
+  if (II && (II->getIntrinsicID() == Intrinsic::cj_gcwrite_ref ||
+             II->getIntrinsicID() == Intrinsic::cj_gcwrite_static_ref ||
+             II->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
+             II->getIntrinsicID() == Intrinsic::cj_gcread_static_ref))
+    Ptr = cangjie::getPointerArg(CI);
+  return MemoryLocation(Ptr ? Ptr : static_cast<const Value *>(CI),
+                        LocationSize::afterPointer(), CI->getAAMetadata());
+}
+
 MemoryLocation MemoryLocation::get(const VAArgInst *VI) {
   return MemoryLocation(VI->getPointerOperand(),
                         LocationSize::afterPointer(), VI->getAAMetadata());
@@ -87,6 +100,19 @@ MemoryLocation::getOrNone(const Instruction *Inst) {
     return get(cast<AtomicCmpXchgInst>(Inst));
   case Instruction::AtomicRMW:
     return get(cast<AtomicRMWInst>(Inst));
+  case Instruction::Call: {
+    auto *CI = cast<CallBase>(Inst);
+    switch (CI->getIntrinsicID()) {
+    case Intrinsic::cj_gcwrite_ref:
+    case Intrinsic::cj_gcwrite_static_ref:
+    case Intrinsic::cj_gcread_ref:
+    case Intrinsic::cj_gcread_static_ref:
+      return get(CI);
+    default:
+      break;
+    }
+  }
+    LLVM_FALLTHROUGH;
   default:
     return std::nullopt;
   }
@@ -99,6 +125,24 @@ MemoryLocation MemoryLocation::getForSource(const MemTransferInst *MTI) {
 MemoryLocation MemoryLocation::getForSource(const AnyMemTransferInst *MTI) {
   assert(MTI->getRawSource() == MTI->getArgOperand(1));
   return getForArgument(MTI, 1, nullptr);
+}
+
+std::optional<MemoryLocation>
+MemoryLocation::getCJMemTransferSource(const IntrinsicInst *II) {
+  unsigned Arg;
+  switch (II->getIntrinsicID()) {
+  case Intrinsic::cj_gcwrite_static_struct:
+  case Intrinsic::cj_gcread_static_struct:
+    Arg = 1;
+    break;
+  case Intrinsic::cj_gcwrite_struct:
+  case Intrinsic::cj_gcread_struct:
+    Arg = 2;
+    break;
+  default:
+    return std::nullopt;
+  }
+  return getForArgument(II, Arg, nullptr);
 }
 
 MemoryLocation MemoryLocation::getForDest(const MemIntrinsic *MI) {
@@ -120,6 +164,20 @@ MemoryLocation::getForDest(const CallBase *CB, const TargetLibraryInfo &TLI) {
   if (CB->hasOperandBundles())
     // TODO: remove implementation restriction
     return std::nullopt;
+
+  switch (CB->getIntrinsicID()) {
+  case Intrinsic::cj_memset:
+    return getForArgument(CB, 0, &TLI);
+  case Intrinsic::cj_gcwrite_static_struct:
+  case Intrinsic::cj_gcread_static_struct:
+    return getForArgument(CB, 0, &TLI);
+  case Intrinsic::cj_gcwrite_struct:
+    return getForArgument(CB, 1, &TLI);
+  case Intrinsic::cj_gcread_struct:
+    return getForArgument(CB, 0, &TLI);
+  default:
+    break;
+  }
 
   Value *UsedV = nullptr;
   std::optional<unsigned> UsedIdx;
@@ -192,6 +250,9 @@ MemoryLocation MemoryLocation::getForArgument(const CallBase *Call,
     default:
       break;
     case Intrinsic::memset:
+    case Intrinsic::cj_memset:
+    case Intrinsic::cj_gcwrite_static_struct:
+    case Intrinsic::cj_gcread_static_struct:
     case Intrinsic::memcpy:
     case Intrinsic::memcpy_inline:
     case Intrinsic::memmove:
@@ -201,6 +262,15 @@ MemoryLocation MemoryLocation::getForArgument(const CallBase *Call,
       assert((ArgIdx == 0 || ArgIdx == 1) &&
              "Invalid argument index for memory intrinsic");
       if (ConstantInt *LenCI = dyn_cast<ConstantInt>(II->getArgOperand(2)))
+        return MemoryLocation(Arg, LocationSize::precise(LenCI->getZExtValue()),
+                              AATags);
+      return MemoryLocation::getAfter(Arg, AATags);
+
+    case Intrinsic::cj_gcwrite_struct:
+    case Intrinsic::cj_gcread_struct:
+      assert((ArgIdx == 0 || ArgIdx == 1 || ArgIdx == 2) &&
+             "Invalid argument index for Cangjie struct transfer");
+      if (auto *LenCI = dyn_cast<ConstantInt>(II->getArgOperand(3)))
         return MemoryLocation(Arg, LocationSize::precise(LenCI->getZExtValue()),
                               AATags);
       return MemoryLocation::getAfter(Arg, AATags);

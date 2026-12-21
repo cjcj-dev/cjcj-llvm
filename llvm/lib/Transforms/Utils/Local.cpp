@@ -3035,6 +3035,15 @@ static void combineMetadata(Instruction *K, const Instruction *J,
       case LLVMContext::MD_preserve_access_index:
         // Preserve !preserve.access.index in K.
         break;
+      case LLVMContext::MD_cj_agg:
+        K->setMetadata(Kind, JMD);
+        break;
+      case LLVMContext::MD_func_table:
+      case LLVMContext::MD_intro_type:
+      case LLVMContext::MD_obj_type:
+        if (KMD != JMD)
+          K->setMetadata(Kind, nullptr);
+        break;
       case LLVMContext::MD_noundef:
         // If K does move, keep noundef if it is present in both instructions.
         if (!AAOnly && DoesKMove)
@@ -3326,6 +3335,7 @@ bool llvm::callsGCLeafFunction(const CallBase *Call,
     if (auto IID = F->getIntrinsicID()) {
       // Most LLVM intrinsics do not take safepoints.
       return IID != Intrinsic::experimental_gc_statepoint &&
+             IID != Intrinsic::cj_gc_statepoint &&
              IID != Intrinsic::experimental_deoptimize &&
              IID != Intrinsic::memcpy_element_unordered_atomic &&
              IID != Intrinsic::memmove_element_unordered_atomic;

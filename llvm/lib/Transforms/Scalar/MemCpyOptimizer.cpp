@@ -76,6 +76,12 @@ STATISTIC(NumCpyToSet, "Number of memcpys converted to memset");
 STATISTIC(NumCallSlot, "Number of call slot optimizations performed");
 STATISTIC(NumStackMove, "Number of stack-move optimizations performed");
 
+static bool isCJReferenceStore(const StoreInst *SI) {
+  Type *Ty = SI->getValueOperand()->getType()->getScalarType();
+  return SI->getCJStoreStrength() ||
+         (Ty->isPointerTy() && Ty->getPointerAddressSpace() == 1);
+}
+
 namespace {
 
 /// Represents a range of memset'd bytes with the ByteVal value.
@@ -395,7 +401,7 @@ Instruction *MemCpyOptPass::tryMergingIntoMemset(Instruction *StartInst,
 
     if (auto *NextStore = dyn_cast<StoreInst>(BI)) {
       // If this is a store, see if we can merge it in.
-      if (!NextStore->isSimple())
+      if (!NextStore->isSimple() || isCJReferenceStore(NextStore))
         break;
 
       Value *StoredVal = NextStore->getValueOperand();
@@ -743,7 +749,7 @@ bool MemCpyOptPass::processStoreOfLoad(StoreInst *SI, LoadInst *LI,
 }
 
 bool MemCpyOptPass::processStore(StoreInst *SI, BasicBlock::iterator &BBI) {
-  if (!SI->isSimple())
+  if (!SI->isSimple() || isCJReferenceStore(SI))
     return false;
 
   // Avoid merging nontemporal stores since the resulting

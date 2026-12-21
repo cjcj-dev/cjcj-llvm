@@ -44,6 +44,7 @@
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/ModuleSummaryIndex.h"
 #include "llvm/IR/PassManager.h"
@@ -2175,6 +2176,9 @@ static bool functionWillReturn(const Function &F) {
   // If there are no loops, then the function is willreturn if all calls in
   // it are willreturn.
   return all_of(instructions(F), [](const Instruction &I) {
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      if (CB->getIntrinsicID() == Intrinsic::cj_get_vtable_func)
+        return false;
     return I.willReturn();
   });
 }

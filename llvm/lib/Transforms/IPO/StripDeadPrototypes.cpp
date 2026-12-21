@@ -28,6 +28,8 @@ static bool stripDeadPrototypes(Module &M) {
 
   // Erase dead function prototypes.
   for (Function &F : llvm::make_early_inc_range(M)) {
+    if (F.hasFnAttribute("cj-runtime"))
+      continue;
     // Function must be a prototype and unused.
     if (F.isDeclaration() && F.use_empty()) {
       F.eraseFromParent();
@@ -38,6 +40,8 @@ static bool stripDeadPrototypes(Module &M) {
 
   // Erase dead global var prototypes.
   for (GlobalVariable &GV : llvm::make_early_inc_range(M.globals())) {
+    if (GV.hasAttribute("cj-native"))
+      continue;
     // Global must be a prototype and unused.
     if (GV.isDeclaration() && GV.use_empty())
       GV.eraseFromParent();

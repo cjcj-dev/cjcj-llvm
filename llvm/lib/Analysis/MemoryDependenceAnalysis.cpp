@@ -481,6 +481,17 @@ MemDepResult MemoryDependenceResults::getSimplePointerDependencyFrom(
           continue;
         return MemDepResult::getClobber(II);
       }
+      case Intrinsic::cj_gcwrite_ref: {
+        MemoryLocation Loc = MemoryLocation::get(II);
+        AliasResult R = BatchAA.alias(Loc, MemLoc);
+        if (R == AliasResult::NoAlias)
+          continue;
+        if (R == AliasResult::MustAlias)
+          return MemDepResult::getDef(II);
+        if (isInvariantLoad)
+          continue;
+        return MemDepResult::getClobber(II);
+      }
       }
     }
 

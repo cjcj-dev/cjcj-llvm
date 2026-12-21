@@ -3081,6 +3081,7 @@ static Value *isSafeToSpeculateStore(Instruction *I, BasicBlock *BrBB,
       // simple, to avoid introducing a spurious non-atomic write after an
       // atomic write.
       if (SI->getPointerOperand() == StorePtr &&
+          SI->getCJStoreStrength() == StoreToHoist->getCJStoreStrength() &&
           SI->getValueOperand()->getType() == StoreTy && SI->isSimple() &&
           SI->getAlign() >= StoreToHoist->getAlign())
         // Found the previous store, return its value operand.

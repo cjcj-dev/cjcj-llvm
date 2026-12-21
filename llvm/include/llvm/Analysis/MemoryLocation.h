@@ -34,6 +34,7 @@ class AtomicCmpXchgInst;
 class AtomicRMWInst;
 class AnyMemTransferInst;
 class AnyMemIntrinsic;
+class IntrinsicInst;
 class TargetLibraryInfo;
 class VAArgInst;
 
@@ -243,6 +244,7 @@ public:
   /// instruction.
   LLVM_ABI static MemoryLocation get(const LoadInst *LI);
   LLVM_ABI static MemoryLocation get(const StoreInst *SI);
+  LLVM_ABI static MemoryLocation get(const CallBase *CI);
   LLVM_ABI static MemoryLocation get(const VAArgInst *VI);
   LLVM_ABI static MemoryLocation get(const AtomicCmpXchgInst *CXI);
   LLVM_ABI static MemoryLocation get(const AtomicRMWInst *RMWI);
@@ -255,6 +257,8 @@ public:
   /// Return a location representing the source of a memory transfer.
   LLVM_ABI static MemoryLocation getForSource(const MemTransferInst *MTI);
   LLVM_ABI static MemoryLocation getForSource(const AnyMemTransferInst *MTI);
+  LLVM_ABI static std::optional<MemoryLocation>
+  getCJMemTransferSource(const IntrinsicInst *II);
 
   /// Return a location representing the destination of a memory set or
   /// transfer.

@@ -355,6 +355,18 @@ struct UpwardsMemoryQuery {
       : IsCall(isa<CallBase>(Inst)), Inst(Inst), OriginalAccess(Access) {
     if (!IsCall)
       StartingLoc = MemoryLocation::get(Inst);
+    else if (auto *CB = dyn_cast<CallBase>(Inst)) {
+      switch (CB->getIntrinsicID()) {
+      case Intrinsic::cj_gcwrite_ref:
+      case Intrinsic::cj_gcwrite_static_ref:
+      case Intrinsic::cj_gcread_ref:
+      case Intrinsic::cj_gcread_static_ref:
+        StartingLoc = MemoryLocation::get(CB);
+        break;
+      default:
+        break;
+      }
+    }
   }
 };
 

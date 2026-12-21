@@ -23,6 +23,7 @@
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Use.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/Casting.h"
@@ -373,6 +374,13 @@ LoadAndStorePromoter(ArrayRef<const Instruction *> Insts,
 }
 
 void LoadAndStorePromoter::run(const SmallVectorImpl<Instruction *> &Insts) {
+  // A managed write carries a barrier and cannot be represented by a plain
+  // SSA store without losing its GC effect.
+  if (any_of(Insts, [](const Instruction *I) {
+        auto *II = dyn_cast<IntrinsicInst>(I);
+        return II && II->getIntrinsicID() == Intrinsic::cj_gcwrite_ref;
+      }))
+    return;
   // First step: bucket up uses of the alloca by the block they occur in.
   // This is important because we have to handle multiple defs/uses in a block
   // ourselves: SSAUpdater is purely for cross-block references.

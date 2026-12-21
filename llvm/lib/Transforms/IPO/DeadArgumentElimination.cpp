@@ -31,6 +31,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
@@ -267,6 +268,8 @@ bool DeadArgumentEliminationPass::removeDeadArgumentsFromCallers(Function &F) {
   AttributeMask UBImplyingAttributes =
       AttributeFuncs::getUBImplyingAttributes();
   for (Argument &Arg : F.args()) {
+    if (F.hasCangjieGC() && isGCPointerType(Arg.getType()))
+      continue;
     if (!Arg.hasSwiftErrorAttr() && Arg.use_empty() &&
         !Arg.hasPassPointeeByValueCopyAttr()) {
       if (Arg.isUsedByMetadata()) {

@@ -1976,6 +1976,10 @@ void LazyCallGraph::visitReferences(SmallVectorImpl<Constant *> &Worklist,
   while (!Worklist.empty()) {
     Constant *C = Worklist.pop_back_val();
 
+    if (auto *GV = dyn_cast<GlobalVariable>(C);
+        GV && GV->hasAttribute("CFileKlass"))
+      continue;
+
     if (Function *F = dyn_cast<Function>(C)) {
       if (!F->isDeclaration())
         Callback(*F);

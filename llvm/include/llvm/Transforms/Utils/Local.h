@@ -413,6 +413,7 @@ LLVM_ABI Instruction *removeUnwindEdge(BasicBlock *BB,
 /// Remove all blocks that can not be reached from the function's entry.
 ///
 /// Returns true if any basic block was removed.
+/// Preserves Cangjie N2CStub epilog blocks when unreachable cleanup runs.
 LLVM_ABI bool removeUnreachableBlocks(Function &F,
                                       DomTreeUpdater *DTU = nullptr,
                                       MemorySSAUpdater *MSSAU = nullptr);
