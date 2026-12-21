@@ -331,6 +331,7 @@ public:
   void postParse();
   std::unique_ptr<llvm::lto::InputFile> obj;
   std::vector<bool> keptComdats;
+  bool ExportSymbols = true;
 };
 
 // .so file.

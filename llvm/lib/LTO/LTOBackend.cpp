@@ -729,6 +729,20 @@ Error lto::thinBackend(const Config &Conf, unsigned Task, AddStreamFn AddStream,
   if (!DefinedGlobals.empty())
     thinLTOInternalizeModule(Mod, DefinedGlobals);
 
+  if (!Conf.HiddenGUIDs.empty()) {
+    SmallVector<GlobalValue *, 8> UsedVec;
+    collectUsedGlobalVariables(Mod, UsedVec, /*CompilerUsed=*/false);
+    collectUsedGlobalVariables(Mod, UsedVec, /*CompilerUsed=*/true);
+    SmallPtrSet<GlobalValue *, 8> UsedGVs(UsedVec.begin(), UsedVec.end());
+    for (GlobalValue &GV : Mod.global_values()) {
+      if (UsedGVs.count(&GV) || GlobalValue::isLocalLinkage(GV.getLinkage()))
+        continue;
+      if (Conf.HiddenGUIDs.count(GlobalValue::getGUIDAssumingExternalLinkage(
+              GlobalValue::dropLLVMManglingEscape(GV.getName()))))
+        GV.setVisibility(GlobalValue::HiddenVisibility);
+    }
+  }
+
   if (Conf.PostInternalizeModuleHook &&
       !Conf.PostInternalizeModuleHook(Task, Mod))
     return finalizeOptimizationRemarks(std::move(DiagnosticOutputFile));

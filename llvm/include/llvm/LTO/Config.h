@@ -271,6 +271,12 @@ struct Config {
       const DenseSet<GlobalValue::GUID> &GUIDPreservedSymbols)>;
   CombinedIndexHookFn CombinedIndexHook;
 
+  /// Symbols hidden in ThinLTO backend output for Cangjie package visibility.
+  DenseSet<GlobalValue::GUID> HiddenGUIDs;
+
+  /// Enable Cangjie package-visibility lowering for this LTO invocation.
+  bool EnablePackageVisibility = false;
+
   /// This is a convenience function that configures this Config object to write
   /// temporary files named after the given OutputFileName for each of the LTO
   /// phases to disk. A client can use this function to implement -save-temps.

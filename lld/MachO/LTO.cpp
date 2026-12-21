@@ -31,6 +31,26 @@ using namespace llvm;
 using namespace llvm::MachO;
 using namespace llvm::sys;
 
+static std::optional<StringRef> getBitcodePackageName(const BitcodeFile &file) {
+  if (!file.obj)
+    return std::nullopt;
+  StringRef package = file.obj->getSourceFileName();
+  unsigned index = 0;
+  if (package.consumeInteger(10, index) || !package.consume_front("-") ||
+      package.empty())
+    return std::nullopt;
+  return package;
+}
+
+static bool shouldKeepVisibleForPkg(const BitcodeFile &file) {
+  if (config->hideAllVisiblePkgs)
+    return false;
+  if (!config->hasMatchedVisiblePkg || config->visiblePkgs.empty())
+    return true;
+  auto package = getBitcodePackageName(file);
+  return package && config->visiblePkgs.count(*package);
+}
+
 static std::string getThinLTOOutputFile(StringRef modulePath) {
   return lto::getThinLTOOutputFile(modulePath, config->thinLTOPrefixReplaceOld,
                                    config->thinLTOPrefixReplaceNew);
@@ -135,8 +155,10 @@ void BitcodeCompiler::add(BitcodeFile &f) {
   resols.reserve(objSyms.size());
 
   // Provide a resolution to the LTO API for each symbol.
-  bool exportDynamic =
-      config->outputType != MH_EXECUTE || config->exportDynamic;
+  bool exportForPkg = shouldKeepVisibleForPkg(f);
+  bool defaultExportDynamic = config->outputType != MH_EXECUTE ||
+                              config->exportDynamic || config->staticlib;
+  bool exportDynamic = defaultExportDynamic && exportForPkg;
   auto symIt = f.symbols.begin();
   for (const lto::InputFile::Symbol &objSym : objSyms) {
     resols.emplace_back();
@@ -151,8 +173,8 @@ void BitcodeCompiler::add(BitcodeFile &f) {
     r.Prevailing = !objSym.isUndefined() && sym->getFile() == &f;
 
     if (const auto *defined = dyn_cast<Defined>(sym)) {
-      r.ExportDynamic =
-          defined->isExternal() && !defined->privateExtern && exportDynamic;
+      r.ExportDynamic = !objSym.isUndefined() && defined->isExternal() &&
+                        !defined->privateExtern && exportDynamic;
       r.FinalDefinitionInLinkageUnit =
           !defined->isExternalWeakDef() && !defined->interposable;
     } else if (const auto *common = dyn_cast<CommonSymbol>(sym)) {

@@ -56,6 +56,8 @@ static cl::opt<bool>
                cl::desc("Avoid optimizing x86 call frames for size"),
                cl::init(false), cl::Hidden);
 
+static cl::opt<bool> EnableX86CFOpt("enable-cangjie-x86-call-frame-opt", cl::desc("Optimize x86 call frames for size"), cl::init(false), cl::Hidden);
+
 namespace {
 
 class X86CallFrameOptimizationImpl {
@@ -139,7 +141,7 @@ INITIALIZE_PASS(X86CallFrameOptimizationLegacy, DEBUG_TYPE,
 // Also returns false in cases where it's potentially legal, but
 // we don't even want to try.
 bool X86CallFrameOptimizationImpl::isLegal(MachineFunction &MF) {
-  if (NoX86CFOpt.getValue())
+  if (NoX86CFOpt || (MF.getFunction().hasCangjieGC() && !EnableX86CFOpt))
     return false;
 
   // We can't encode multiple DW_CFA_GNU_args_size or DW_CFA_def_cfa_offset

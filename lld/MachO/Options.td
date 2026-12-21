@@ -133,6 +133,10 @@ def no_call_graph_profile_sort : Flag<["--"], "no-call-graph-profile-sort">,
 def print_symbol_order_eq: Joined<["--"], "print-symbol-order=">,
     HelpText<"Print a symbol order specified by --call-graph-profile-sort into the specified file">,
     Group<grp_lld>;
+def visible_pkgs_eq : Joined<["--"], "visible-pkgs=">,
+    HelpText<"Keep symbols visible for the specified Cangjie packages in LTO">,
+    MetaVarName<"<pkg[,pkg...]>">,
+    Group<grp_lld>;
 def irpgo_profile: Separate<["--"], "irpgo-profile">, Group<grp_lld>;
 def irpgo_profile_eq: Joined<["--"], "irpgo-profile=">,
     Alias<!cast<Separate>(irpgo_profile)>, MetaVarName<"<profile>">,
@@ -241,6 +245,9 @@ def bundle : Flag<["-"], "bundle">,
 def r : Flag<["-"], "r">,
     HelpText<"Merge multiple object files into one, retaining relocations">,
     Flags<[HelpHidden]>,
+    Group<grp_kind>;
+def staticlib : Flag<["-"], "staticlib">,
+    HelpText<"Produce a static library">,
     Group<grp_kind>;
 def dylinker : Flag<["-"], "dylinker">,
     HelpText<"Produce a dylinker only used when building dyld">,

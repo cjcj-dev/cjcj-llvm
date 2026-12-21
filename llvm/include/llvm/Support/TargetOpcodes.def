@@ -167,6 +167,7 @@ HANDLE_TARGET_OPCODE(PREALLOCATED_ARG)
 /// intended to support garbage collection with fully precise relocating
 /// collectors and deoptimizations in either the callee or caller.
 HANDLE_TARGET_OPCODE(STATEPOINT)
+HANDLE_TARGET_OPCODE(STATEPOINT_TAIL_CALL)
 
 /// Instruction that records the offset of a local stack allocation passed to
 /// llvm.localescape. It has two arguments: the symbol for the label and the

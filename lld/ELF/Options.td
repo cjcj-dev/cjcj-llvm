@@ -249,6 +249,10 @@ defm export_dynamic: B<"export-dynamic",
     "Put symbols in the dynamic symbol table",
     "Do not put symbols in the dynamic symbol table (default)">;
 
+defm visible_pkgs: Eq<"visible-pkgs",
+    "Keep symbols visible for the specified Cangjie packages in LTO">,
+    MetaVarName<"<pkg[,pkg...]>">;
+
 defm export_dynamic_symbol : EEq<"export-dynamic-symbol",
     "(executable) Put matched symbols in the dynamic symbol table. "
     "(shared object) References to matched non-local STV_DEFAULT symbols "

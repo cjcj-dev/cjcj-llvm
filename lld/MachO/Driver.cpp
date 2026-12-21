@@ -259,6 +259,58 @@ static llvm::CachePruningPolicy getLTOCachePolicy(InputArgList &args) {
   return CHECK(parseCachePruningPolicy(ltoPolicy), "invalid LTO cache policy");
 }
 
+static bool collectVisiblePkgs(InputArgList &args) {
+  for (const Arg *arg : args.filtered(OPT_visible_pkgs_eq)) {
+    StringRef rawValue = arg->getValue();
+    if (rawValue.empty()) {
+      config->hideAllVisiblePkgs = true;
+      continue;
+    }
+    SmallVector<StringRef, 4> pkgNames;
+    rawValue.split(pkgNames, ',', /*MaxSplit=*/-1, /*KeepEmpty=*/true);
+    for (StringRef pkg : pkgNames) {
+      pkg = pkg.trim();
+      if (pkg.empty()) {
+        error("empty package name in --visible-pkgs");
+        return false;
+      }
+      config->visiblePkgs.insert(pkg);
+    }
+  }
+  return true;
+}
+
+static std::optional<StringRef> getBitcodePackageName(const BitcodeFile &file) {
+  if (!file.obj)
+    return std::nullopt;
+  StringRef package = file.obj->getSourceFileName();
+  unsigned index = 0;
+  if (package.consumeInteger(10, index) || !package.consume_front("-") ||
+      package.empty())
+    return std::nullopt;
+  return package;
+}
+
+static bool validateVisiblePkgModules() {
+  if (!config->hideAllVisiblePkgs && config->visiblePkgs.empty())
+    return true;
+  for (InputFile *file : inputFiles) {
+    auto *bitcodeFile = dyn_cast<BitcodeFile>(file);
+    if (!bitcodeFile)
+      continue;
+    auto package = getBitcodePackageName(*bitcodeFile);
+    if (!package) {
+      error("invalid Cangjie bitcode module identifier '" +
+            bitcodeFile->obj->getSourceFileName() +
+            "' for --visible-pkgs, expected <split-index>-<package-name>");
+      return false;
+    }
+    if (config->visiblePkgs.count(*package))
+      config->hasMatchedVisiblePkg = true;
+  }
+  return true;
+}
+
 // What caused a given library to be loaded. Only relevant for archives.
 // Note that this does not tell us *how* we should load the library, i.e.
 // whether we should do it lazily or eagerly (AKA force loading). The "how" is
@@ -1985,6 +2037,7 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
     config->umbrella = arg->getValue();
   }
   config->ltoObjPath = args.getLastArgValue(OPT_object_path_lto);
+  config->staticlib = args.hasArg(OPT_staticlib);
   config->ltoNewPmPasses = args.getLastArgValue(OPT_lto_newpm_passes);
   config->thinLTOCacheDir = args.getLastArgValue(OPT_cache_path_lto);
   config->thinLTOCachePolicy = getLTOCachePolicy(args);
@@ -2022,6 +2075,8 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
   config->applicationExtension = args.hasFlag(
       OPT_application_extension, OPT_no_application_extension, false);
   config->exportDynamic = args.hasArg(OPT_export_dynamic);
+  if (!collectVisiblePkgs(args))
+    return false;
   config->forceLoadObjC = args.hasArg(OPT_ObjC);
   config->forceLoadSwift = args.hasArg(OPT_force_load_swift_libs);
   config->deadStripDylibs = args.hasArg(OPT_dead_strip_dylibs);
@@ -2404,6 +2459,8 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
 
     initLLVM(); // must be run before any call to addFile()
     createFiles(args);
+    if (!validateVisiblePkgModules())
+      return false;
 
     // Now that all dylibs have been loaded, search for those that should be
     // re-exported.

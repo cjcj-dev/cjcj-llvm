@@ -102,6 +102,18 @@ void MarkLive::enqueueRetainedSegments(const ObjFile *file) {
   for (InputChunk *chunk : file->segments)
     if (chunk->isRetained())
       enqueue(chunk);
+
+  // Cangjie metadata segments are consumed through linker-generated boundary
+  // symbols, so their liveness is not represented by ordinary relocations.
+  for (InputChunk *segment : file->segments) {
+    if (segment->discarded || !segment->name.starts_with("cjmetadata_"))
+      continue;
+    if (auto *merged = dyn_cast<MergeInputChunk>(segment))
+      for (SectionPiece &piece : merged->pieces)
+        piece.live = true;
+    if (!segment->live)
+      enqueue(segment);
+  }
 }
 
 void MarkLive::run() {

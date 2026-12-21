@@ -1882,6 +1882,8 @@ static void createBitcodeSymbol(Ctx &ctx, Symbol *&sym,
   } else {
     Defined newSym(ctx, &f, StringRef(), binding, visibility, type, 0, 0,
                    nullptr);
+    if (!f.ExportSymbols || objSym.canBeOmittedFromSymbolTable())
+      newSym.setVisibility(STV_HIDDEN);
     // The definition can be omitted if all bitcode definitions satisfy
     // `canBeOmittedFromSymbolTable()` and isUsedInRegularObj is false.
     // The latter condition is tested in parseVersionAndComputeIsPreemptible.

@@ -2071,6 +2071,18 @@ Error LTO::runThinLTO(AddStreamFn AddStream, FileCache Cache,
   if (ThinLTO.ModuleMap.empty())
     return Error::success();
 
+  if (Conf.EnablePackageVisibility) {
+    for (auto &Res : *GlobalResolutions) {
+      if (Res.second.IRName.empty())
+        continue;
+      if (Res.second.Prevailing && !Res.second.ExportDynamic) {
+        GlobalValue::GUID GUID = GlobalValue::getGUIDAssumingExternalLinkage(
+            GlobalValue::dropLLVMManglingEscape(Res.second.IRName));
+        Conf.HiddenGUIDs.insert(GUID);
+      }
+    }
+  }
+
   if (ThinLTO.ModulesToCompile && ThinLTO.ModulesToCompile->empty()) {
     llvm::errs() << "warning: [ThinLTO] No module compiled\n";
     return Error::success();

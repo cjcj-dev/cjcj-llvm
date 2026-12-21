@@ -246,6 +246,7 @@ LLVMInitializeAArch64Target() {
   auto &PR = *PassRegistry::getPassRegistry();
   initializeGlobalISel(PR);
   initializeAArch64A53Fix835769LegacyPass(PR);
+  initializeAArch64AvoidTrailingCallPassPass(PR);
   initializeAArch64A57FPLoadBalancingLegacyPass(PR);
   initializeAArch64CodeLayoutOptPass(PR);
   initializeAArch64AdvSIMDScalarLegacyPass(PR);
@@ -930,6 +931,7 @@ void AArch64PassConfig::addPreEmitPass() {
     addPass(createAArch64RedundantCondBranchPass());
 
   addPass(createAArch64A53Fix835769LegacyPass());
+  addPass(createAArch64AvoidTrailingCallPass());
 
   if (TM->getTargetTriple().isOSWindows()) {
     // Identify valid longjmp targets for Windows Control Flow Guard.
