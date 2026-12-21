@@ -583,8 +583,8 @@ void X86PassConfig::addPreEmitPass2() {
   addPass(createX86ReturnThunksPass());
 
   // Insert extra int3 instructions after trailing call instructions to avoid
-  // issues in the unwinder.
-  if (TT.isOSWindows() && TT.getArch() == Triple::x86_64)
+  // issues in the unwinder (Win64 SEH and CangjieGC funcdesc-prefixed functions).
+  if (TT.getArch() == Triple::x86_64)
     addPass(createX86AvoidTrailingCallPass());
 
   // Verify basic block incoming and outgoing cfa offset and register values and

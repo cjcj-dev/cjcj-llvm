@@ -82,11 +82,8 @@ static bool isCallInstruction(const MachineInstr &MI) {
 bool X86AvoidTrailingCallPass::runOnMachineFunction(MachineFunction &MF) {
   const X86Subtarget &STI = MF.getSubtarget<X86Subtarget>();
   const X86InstrInfo &TII = *STI.getInstrInfo();
-  assert(STI.isTargetWin64() && "pass only runs on Win64");
-
-  // We don't need to worry about any of the invariants described above if there
-  // is no unwind info (CFI).
-  if (!MF.hasWinCFI())
+  const bool IsCangjieGC = MF.getFunction().hasCangjieGC();
+  if (!IsCangjieGC && (!STI.isTargetWin64() || !MF.hasWinCFI()))
     return false;
 
   // FIXME: Perhaps this pass should also replace SEH_Epilogue by inserting nops
