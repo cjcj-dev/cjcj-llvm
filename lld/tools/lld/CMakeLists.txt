@@ -46,3 +46,7 @@ endforeach()
 if(LLVM_TOOL_LLVM_DRIVER_BUILD)
   set_property(GLOBAL APPEND PROPERTY LLVM_DRIVER_HIDDEN_TOOL_ALIASES_lld ld)
 endif()
+
+if(COMMAND cj_link_mimalloc_to_tool)
+  cj_link_mimalloc_to_tool(lld)
+endif()

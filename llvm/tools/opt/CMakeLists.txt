@@ -52,3 +52,7 @@ add_llvm_tool(opt
 target_link_libraries(opt PRIVATE LLVMOptDriver)
 
 setup_host_tool(opt OPT opt_exe opt_target)
+
+if(COMMAND cj_link_mimalloc_to_tool)
+  cj_link_mimalloc_to_tool(opt)
+endif()

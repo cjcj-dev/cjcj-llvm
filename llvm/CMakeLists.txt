@@ -907,6 +907,9 @@ if(LLVM_ENABLE_RPMALLOC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
+set(CJ_MIMALLOC_SOURCE_DIR "" CACHE PATH
+  "Optional path to vendored mimalloc source tree (containing src/static.c and include/mimalloc.h) for opt/llc/lld")
+
 set(LLVM_INTEGRATED_CRT_ALLOC "${LLVM_INTEGRATED_CRT_ALLOC}" CACHE PATH "Replace the Windows CRT allocator with any of {rpmalloc|mimalloc|snmalloc}. Only works with CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded.")
 if(LLVM_INTEGRATED_CRT_ALLOC)
   if(NOT WIN32)
@@ -1393,6 +1396,7 @@ endif( "${CMAKE_SYSTEM_NAME}" MATCHES SunOS )
 set(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "")
 
 include(AddLLVM)
+include(CJMimalloc)
 include(TableGen)
 
 include(LLVMDistributionSupport)
