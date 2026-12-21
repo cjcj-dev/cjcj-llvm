@@ -5,6 +5,7 @@
 #include "X86Subtarget.h"
 #include "X86InstrBuilder.h"
 #include "MCTargetDesc/X86BaseInfo.h"
+#include "MCTargetDesc/X86MCAsmInfo.h"
 #include "llvm/CodeGen/CangjieRuntimeLayout.h"
 #include "llvm/CodeGen/CangjieTLABLayout.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -305,11 +306,14 @@ void X86AsmPrinter::emitCJReturnPollStubs() {
         IsCOFF ? "__imp_CJ_MCC_HandleReturnSafepoint"
                : IsMachO ? "_CJ_MCC_HandleReturnSafepoint"
                          : "CJ_MCC_HandleReturnSafepoint");
-    EmitAndCountInstruction(MCInstBuilder(X86::JMP64m)
-                               .addReg(X86::RIP).addImm(1).addReg(0)
-                               .addExpr(MCSymbolRefExpr::create(
-                                   Handler, OutContext))
-                               .addReg(0));
+    // Tail-jump through the handler's GOT slot (the COFF __imp_ symbol is
+    // already the import slot), as the LLVM 15 Cangjie fork does.
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::JMP64m)
+            .addReg(X86::RIP).addImm(1).addReg(0)
+            .addExpr(MCSymbolRefExpr::create(
+                Handler, IsCOFF ? X86::S_None : X86::S_GOTPCREL, OutContext))
+            .addReg(0));
   }
   CJReturnPolls.clear();
 }
