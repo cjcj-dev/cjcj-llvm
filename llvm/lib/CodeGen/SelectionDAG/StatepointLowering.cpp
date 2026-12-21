@@ -1235,7 +1235,14 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
     ActualCallee = DAG.getUNDEF(Callee.getValueType());
   } else {
     ActualCallee = Callee;
-    VarArg = I.getFunctionType()->isVarArg();
+    // The statepoint intrinsic itself is always variadic; what matters is the
+    // type of the wrapped callee.
+    FunctionType *ActualFTy = dyn_cast_or_null<FunctionType>(
+        I.getParamElementType(GCStatepointInst::CalledFunctionPos));
+    if (!ActualFTy)
+      if (const Function *F = I.getActualCalledFunction())
+        ActualFTy = F->getFunctionType();
+    VarArg = ActualFTy && ActualFTy->isVarArg();
   }
 
   const auto GCResultLocality = getGCResultLocality(I);

@@ -4556,7 +4556,7 @@ static const MCExpr *transRef2OffsetForReflectGV(const MCExpr *ME,
       Name = Name.substr(1);
     const GlobalVariable *GV = M->getNamedGlobal(Name);
     if (!GV || !GV->isCJReflectGV())
-      return ME;
+      return SRE;
     MCSymbol *Ref = AP.OutContext.getOrCreateSymbol(
         Twine(".LRef.") + SRE->getSymbol().getName());
     MCSymbol *PC = AP.OutContext.createTempSymbol();
@@ -4711,6 +4711,12 @@ static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *CV,
   // directly.
   if (AP.getObjFileLowering().supportIndirectSymViaGOTPCRel())
     handleIndirectSymViaGOTPCRel(AP, &ME, BaseCV, Offset);
+
+  // Reflection metadata stores PC-relative offsets to other reflection
+  // globals; the runtime walks cjmeta_reflect_pkginfo / cjmeta_reflect_gv
+  // and resolves them as DataRefOffset.
+  if (IsReflectGV)
+    ME = transRef2OffsetForReflectGV(ME, AP);
 
   AP.OutStreamer->emitValue(ME, Size);
 }

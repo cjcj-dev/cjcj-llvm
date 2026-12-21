@@ -995,6 +995,33 @@ void MCObjectFileInfo::initCOFFMCObjectFileInfo(const Triple &T) {
       ".pseudo_probe_desc", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                                 COFF::IMAGE_SCN_MEM_DISCARDABLE |
                                 COFF::IMAGE_SCN_MEM_READ);
+
+  auto CJCOFF = [&](StringRef Name, bool Writable, SectionKind Kind) {
+    (void)Kind;
+    return Ctx->getCOFFSection(
+        Name, COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
+                  (Writable ? COFF::IMAGE_SCN_MEM_WRITE : 0));
+  };
+  CJTypeTemplateSection = CJCOFF(".cjtt$m", true, SectionKind::getData());
+  CJStaticGenericTISection = CJCOFF(".cjsgt$m", false, SectionKind::getReadOnly());
+  CJTypeInfoSection = CJCOFF(".cjti$m", true, SectionKind::getCJTypeInfo());
+  CJTypeFieldsSection = CJCOFF(".cjfield$m", true, SectionKind::getData());
+  CJTypeExtSection = CJCOFF(".cjtpe$m", true, SectionKind::getCJTypeExt());
+  CJMtableSection = CJCOFF(".cjmtbl$m", true, SectionKind::getCJMTable());
+  CJInnerTypeExtensionsSection = CJCOFF(".cjinty$m", true, SectionKind::getData());
+  CJOuterTypeExtensionsSection = CJCOFF(".cjouty$m", false, SectionKind::getReadOnly());
+  CJReflectPkgInfoSection = CJCOFF(".cjrflp$m", true, SectionKind::getData());
+  CJReflectGVSection = CJCOFF(".cjrflv$m", true, SectionKind::getData());
+  CJReflectGenericTISection = CJCOFF(".cjrflg$m", true, SectionKind::getData());
+  CJMethodInfoSection = CJCOFF(".cjmthd$m", false, SectionKind::getReadOnly());
+  CJStackMapSection = CJCOFF(".cjsm$m", false, SectionKind::getReadOnly());
+  CJGCTibSection = CJCOFF(".cjgctib$m", false, SectionKind::getReadOnly());
+  CJGCRootSection = CJCOFF(".cjgcrts$m", true, SectionKind::getData());
+  CJGCFlagsSection = CJCOFF(".cjgcflg$m", false, SectionKind::getReadOnly());
+  CJSDKVersionSection = CJCOFF(".cjsdkv$m", true, SectionKind::getData());
+  CJStringPoolDictSection = CJCOFF(".cjspdct$m", false, SectionKind::getReadOnly());
+  CJStringPoolSection = CJCOFF(".cjsp$m", false, SectionKind::getReadOnly());
+  CJGlobalInitFuncSection = CJCOFF(".cjinitF$m", true, SectionKind::getData());
 }
 
 void MCObjectFileInfo::initSPIRVMCObjectFileInfo(const Triple &T) {

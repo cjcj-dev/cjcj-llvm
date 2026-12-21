@@ -688,8 +688,14 @@ getELFSectionNameForGlobal(const GlobalObject *GO, SectionKind Kind,
                            Mangler &Mang, const TargetMachine &TM,
                            bool UniqueSectionName,
                            const MachineJumpTableEntry *JTE) {
-  SmallString<128> Name =
-      getSectionPrefixForGlobal(Kind, TM.isLargeGlobalValue(GO));
+  SmallString<128> Name;
+  bool IsCJInitFunction = false;
+  if (const auto *F = dyn_cast<Function>(GO))
+    IsCJInitFunction = F->hasFnAttribute("cjinit");
+  if (IsCJInitFunction)
+    Name = ".cjinit_function";
+  else
+    Name = getSectionPrefixForGlobal(Kind, TM.isLargeGlobalValue(GO));
   unsigned EntrySize = getEntrySizeForKind(Kind);
   if (Kind.isMergeableCString()) {
     // We also need alignment here.
