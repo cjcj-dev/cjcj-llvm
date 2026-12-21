@@ -248,6 +248,20 @@ Value *IRBuilderBase::CreateStepVector(Type *DstType, const Twine &Name) {
   return ConstantVector::get(Indices);
 }
 
+CallInst *IRBuilderBase::CreateCJMemSet(Value *Ptr, Value *Val, Value *Size,
+                                        MaybeAlign Align, bool isVolatile,
+                                        MDNode *TBAATag, MDNode *ScopeTag,
+                                        MDNode *NoAliasTag) {
+  CallInst *CI = cast<CallInst>(CreateIntrinsic(Intrinsic::cj_memset,
+                                 {Ptr->getType()}, {Ptr, Val, Size,
+                                 getInt1(isVolatile)}, {}, ""));
+  if (Align) CI->addParamAttr(0, Attribute::getWithAlignment(getContext(), *Align));
+  if (TBAATag) CI->setMetadata(LLVMContext::MD_tbaa, TBAATag);
+  if (ScopeTag) CI->setMetadata(LLVMContext::MD_alias_scope, ScopeTag);
+  if (NoAliasTag) CI->setMetadata(LLVMContext::MD_noalias, NoAliasTag);
+  return CI;
+}
+
 CallInst *IRBuilderBase::CreateMemSet(Value *Ptr, Value *Val, Value *Size,
                                       MaybeAlign Align, bool isVolatile,
                                       const AAMDNodes &AAInfo) {
@@ -881,6 +895,33 @@ InvokeInst *IRBuilderBase::CreateGCStatepointInvoke(
       this, ID, NumPatchBytes, ActualInvokee, NormalDest, UnwindDest,
       uint32_t(StatepointFlags::None), InvokeArgs, std::nullopt, DeoptArgs,
       GCArgs, Name);
+}
+
+CallInst *IRBuilderBase::CreateCJGCStatepointCall(
+    uint64_t ID, uint32_t NumPatchBytes, FunctionCallee ActualCallee,
+    uint32_t Flags, ArrayRef<Value *> CallArgs, ArrayRef<Value *> GCArgs,
+    ArrayRef<Value *> StructArgs, const Twine &Name) {
+  Module *M = GetInsertBlock()->getParent()->getParent();
+  Function *Fn = Intrinsic::getOrInsertDeclaration(M, Intrinsic::cj_gc_statepoint);
+  SmallVector<Value *, 8> Args;
+  Args.push_back(getInt64(ID)); Args.push_back(getInt32(NumPatchBytes));
+  Args.push_back(ActualCallee.getCallee()); Args.push_back(getInt32(CallArgs.size()));
+  Args.push_back(getInt32(Flags)); Args.append(CallArgs.begin(), CallArgs.end());
+  SmallVector<OperandBundleDef, 2> Bundles;
+  if (!GCArgs.empty()) Bundles.emplace_back("gc-live", GCArgs);
+  if (!StructArgs.empty()) Bundles.emplace_back("struct-live", StructArgs);
+  return CreateCall(Fn, Args, Bundles, Name);
+}
+
+CallInst *IRBuilderBase::CreateCJGCResult(Instruction *Statepoint, Type *ResultType,
+                                          const Twine &Name) {
+  return cast<CallInst>(CreateIntrinsic(Intrinsic::cj_gc_result, {ResultType}, {Statepoint}, {}, Name));
+}
+CallInst *IRBuilderBase::CreateCJGCRelocate(Instruction *Statepoint, int BaseOffset,
+                                            int DerivedOffset, Type *ResultType,
+                                            const Twine &Name) {
+  return cast<CallInst>(CreateIntrinsic(Intrinsic::cj_gc_relocate, {ResultType},
+                         {Statepoint, getInt32(BaseOffset), getInt32(DerivedOffset)}, {}, Name));
 }
 
 CallInst *IRBuilderBase::CreateGCResult(Instruction *Statepoint,

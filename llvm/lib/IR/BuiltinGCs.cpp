@@ -114,6 +114,18 @@ public:
   }
 };
 
+class CangjieGC : public GCStrategy {
+public:
+  CangjieGC() {
+    UseStatepoints = true;
+    NeededSafePoints = false;
+    UsesMetadata = false;
+  }
+  std::optional<bool> isGCManagedPointer(const Type *Ty) const override {
+    return cast<PointerType>(Ty)->getAddressSpace() == 1;
+  }
+};
+
 } // end anonymous namespace
 
 // Register all the above so that they can be found at runtime.  Note that
@@ -127,6 +139,7 @@ static GCRegistry::Add<ShadowStackGC>
 static GCRegistry::Add<StatepointGC> D("statepoint-example",
                                        "an example strategy for statepoint");
 static GCRegistry::Add<CoreCLRGC> E("coreclr", "CoreCLR-compatible GC");
+static GCRegistry::Add<CangjieGC> F("cangjie", "Cangjie GC strategy");
 
 // Provide hook to ensure the containing library is fully loaded.
 void llvm::linkAllBuiltinGCs() {}

@@ -326,6 +326,8 @@ class StoreInst : public Instruction {
       Bitfield::areContiguous<VolatileField, AlignmentField, OrderingField>(),
       "Bitfields must be contiguous");
 
+  uint8_t CJStoreStrength = 0;
+
   void AssertOK();
 
   constexpr static IntrusiveOperandsAllocMarker AllocMarker{2};
@@ -335,6 +337,13 @@ protected:
   friend class Instruction;
 
   LLVM_ABI StoreInst *cloneImpl() const;
+
+public:
+  unsigned getCJStoreStrength() const { return CJStoreStrength; }
+  void setCJStoreStrength(unsigned Strength) {
+    assert(Strength <= 2 && "invalid Cangjie store strength");
+    CJStoreStrength = Strength;
+  }
 
 public:
   LLVM_ABI StoreInst(Value *Val, Value *Ptr, InsertPosition InsertBefore);

@@ -190,6 +190,42 @@ public:
     isExternallyInitializedConstant = Val;
   }
 
+  bool isCJMeta() const {
+    return hasAttribute("CFileKlass") || hasAttribute("CFileGCTib") ||
+           hasAttribute("CFileReflect") || hasAttribute("CFileReflectPkgInfo") ||
+           hasAttribute("CFileReflectStr") || hasAttribute("cj_generic_ti") ||
+           hasAttribute("CFileMTable") || hasAttribute("CJGlobalValue") ||
+           hasAttribute("CFileStaticGenericTI") || hasAttribute("InnerTypeExtensions") ||
+           hasAttribute("OuterTypeExtensions") || hasAttribute("cj_tt") ||
+           hasAttribute("CJTypeName") || hasAttribute("CJTIOffsets") ||
+           hasAttribute("CJTITypeArgs") || hasAttribute("CJTIFields") ||
+           hasAttribute("CJTTFieldsFns") || hasAttribute("CJTIUpperBounds") ||
+           hasAttribute("CJFuncTable") || getName() == "cj.sdk.version" ||
+           hasAttribute("CFileTIExt");
+  }
+  bool isCJSDKVersion() const { return getName() == "cj.sdk.version"; }
+  bool isCJTypeInfo() const { return hasAttribute("CFileKlass"); }
+  bool isCJTypeTemplate() const { return hasAttribute("cj_tt"); }
+  bool isCJTypeName() const { return hasAttribute("CJTypeName"); }
+  bool isCJTIOffsets() const { return hasAttribute("CJTIOffsets"); }
+  bool isCJTITypeArgs() const { return hasAttribute("CJTITypeArgs"); }
+  bool isCJTIFields() const { return hasAttribute("CJTIFields"); }
+  bool isCJTTFieldsFns() const { return hasAttribute("CJTTFieldsFns"); }
+  bool isCJFunctableTable() const { return hasAttribute("CJFuncTable"); }
+  bool isCJGlobalValue() const { return hasAttribute("CJGlobalValue"); }
+  bool isCJGCTib() const { return hasAttribute("CFileGCTib"); }
+  bool isCJMTable() const { return hasAttribute("CFileMTable"); }
+  bool isCJTypeExt() const { return hasAttribute("CFileTIExt"); }
+  bool isCJInnerTypeExtensions() const { return hasAttribute("InnerTypeExtensions"); }
+  bool isCJOuterTypeExtensions() const { return hasAttribute("OuterTypeExtensions"); }
+  bool isCJReflectPkgInfo() const { return hasAttribute("CFileReflectPkgInfo"); }
+  bool isCJReflectStr() const { return hasAttribute("CFileReflectStr"); }
+  bool isCJReflectGV() const { return hasAttribute("CFileReflect") || hasAttribute("CFileReflectStr"); }
+  bool isCJReflectGeneticTI() const { return hasAttribute("cj_generic_ti"); }
+  bool isCJStaticGenericTI() const { return hasAttribute("CFileStaticGenericTI"); }
+  bool isCJReflectUpperBounds() const { return hasAttribute("CJTIUpperBounds"); }
+
+
   /// copyAttributesFrom - copy all additional attributes (those not needed to
   /// create a GlobalVariable) from the GlobalVariable Src to this one.
   LLVM_ABI void copyAttributesFrom(const GlobalVariable *Src);

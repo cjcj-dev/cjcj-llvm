@@ -229,6 +229,21 @@ FunctionCallee Module::getOrInsertFunction(StringRef Name, FunctionType *Ty) {
   return getOrInsertFunction(Name, Ty, AttributeList());
 }
 
+Function *Module::declareCJRuntimeFunc(StringRef Name, FunctionType *FT,
+                                      bool GCLeafFunc, bool GCMalloc) {
+  Function *F = getFunction(Name);
+  if (!F)
+    F = cast<Function>(getOrInsertFunction(Name, FT).getCallee());
+  F->addFnAttr(Attribute::get(Context, "cj-runtime"));
+  if (GCLeafFunc) F->addFnAttr(Attribute::get(Context, "gc-leaf-function"));
+  if (GCMalloc) {
+    F->addFnAttr(Attribute::get(Context, "cj-heapmalloc"));
+    F->addFnAttr(Attribute::get(Context, "argmemonly"));
+    F->addRetAttr(Attribute::NoAlias);
+  }
+  return F;
+}
+
 // getFunction - Look up the specified function in the module symbol table.
 // If it does not exist, return null.
 //

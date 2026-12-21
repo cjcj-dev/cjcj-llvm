@@ -34,6 +34,14 @@
 
 namespace llvm {
 
+namespace Cangjie {
+enum CJStatepointID : uint64_t {
+  Default = 0, Safepoint = 3, SafepointStub = 4, StackCheck = 5,
+  NewArrayFast = 6,
+};
+} // namespace Cangjie
+
+
 /// The statepoint intrinsic accepts a set of flags as its third argument.
 /// Valid values come out of this set.
 enum class StatepointFlags {
@@ -66,7 +74,8 @@ public:
 
   static bool classof(const CallBase *I) {
     if (const Function *CF = I->getCalledFunction())
-      return CF->getIntrinsicID() == Intrinsic::experimental_gc_statepoint;
+      return CF->getIntrinsicID() == Intrinsic::experimental_gc_statepoint ||
+             CF->getIntrinsicID() == Intrinsic::cj_gc_statepoint;
     return false;
   }
 
@@ -120,8 +129,12 @@ public:
   /// Return the type of the value returned by the call underlying the
   /// statepoint.
   Type *getActualReturnType() const {
-    auto *FT = cast<FunctionType>(getParamElementType(CalledFunctionPos));
-    return FT->getReturnType();
+    if (const Function *F = getActualCalledFunction())
+      return F->getReturnType();
+    if (auto *FT = dyn_cast_or_null<FunctionType>(
+            getParamElementType(CalledFunctionPos)))
+      return FT->getReturnType();
+    return Type::getVoidTy(getContext());
   }
 
 
@@ -195,6 +208,20 @@ public:
     return make_range(gc_live_begin(), gc_live_end());
   }
 
+  const_op_iterator struct_args_begin() const {
+    if (auto Opt = getOperandBundle(LLVMContext::OB_struct_live))
+      return Opt->Inputs.begin();
+    return arg_end();
+  }
+  const_op_iterator struct_args_end() const {
+    if (auto Opt = getOperandBundle(LLVMContext::OB_struct_live))
+      return Opt->Inputs.end();
+    return arg_end();
+  }
+  iterator_range<const_op_iterator> struct_args() const {
+    return make_range(struct_args_begin(), struct_args_end());
+  }
+
 
   /// Get list of all gc reloactes linked to this statepoint
   /// May contain several relocations for the same base/derived pair.
@@ -248,6 +275,7 @@ parseStatepointDirectivesFromAttrs(AttributeList AS);
 /// Return \c true if the \p Attr is an attribute that is a statepoint
 /// directive.
 LLVM_ABI bool isStatepointDirectiveAttr(Attribute Attr);
+uint64_t getCJStatepointID(CallBase *Call);
 
 } // end namespace llvm
 

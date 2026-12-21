@@ -87,6 +87,7 @@ private:
 
   mutable Argument *Arguments = nullptr;  ///< The formal arguments
   uint32_t NumArgs;
+  uint64_t EscapedInfo = 0;
   MaybeAlign PreferredAlign;
   std::unique_ptr<ValueSymbolTable>
       SymTab;                             ///< Symbol table of args/instructions
@@ -250,6 +251,8 @@ public:
   /// returns Intrinsic::not_intrinsic!
   bool isIntrinsic() const { return HasLLVMReservedName; }
 
+  bool isCJIntrinsic() const;
+
   /// isTargetIntrinsic - Returns true if this function is an intrinsic and the
   /// intrinsic is specific to a certain target. If this is not an intrinsic
   /// or a generic intrinsic, false is returned.
@@ -259,6 +262,8 @@ public:
   /// Intrinsics". Returns false if not, and returns false when
   /// getIntrinsicID() returns Intrinsic::not_intrinsic.
   bool isConstrainedFPIntrinsic() const;
+
+  bool hasCangjieGC() const { return hasGC() && getGC() == "cangjie"; }
 
   /// Update internal caches that depend on the function name (such as the
   /// intrinsic ID and libcall cache).
@@ -1003,6 +1008,23 @@ public:
   /// Return value: false => null pointer dereference is undefined.
   /// Return value: true =>  null pointer dereference is not undefined.
   bool nullPointerIsDefined() const;
+
+  bool isCangjieSafePoint() const { return getName() == "CJ_MCC_HandleSafepoint"; }
+  bool isCangjieSafepointStub() const { return getName() == "CJ_Safepoint_Stub"; }
+  bool isGetCJThreadId() const { return getName() == "GetCJThreadIdForMutexOpt"; }
+  bool isCangjieNewObject() const { return getName() == "CJ_MCC_NewObject"; }
+  bool isCangjieNativeStub(const Function &Caller) const {
+    return hasFnAttribute("cj2c") ||
+           (hasFnAttribute("c2cj") && Caller.hasFnAttribute("cjstub"));
+  }
+  bool isCangjieStackCheck() const { return getName() == "CJ_MCC_StackCheck"; }
+  bool isCangjieThrowException() const { return getName() == "CJ_MCC_ThrowException"; }
+  bool isCangjieIntrinsic() const { return isIntrinsic() && getName().starts_with("llvm.cj."); }
+  void setEscapeAnalysis() { addFnAttr("EscapeAnalysis"); }
+  bool hasEscapeAnalysis() const { return hasFnAttribute("EscapeAnalysis"); }
+  void setEscapeInfo(uint64_t EI) { EscapedInfo = EI; }
+  uint64_t getEscapeInfo() const { return EscapedInfo; }
+
 
   /// Returns the alignment of the given function.
   ///

@@ -601,6 +601,7 @@ lltok::Kind LLLexer::LexIdentifier() {
   KEYWORD(unwind);
   KEYWORD(datalayout);
   KEYWORD(volatile);
+  KEYWORD(cj_strength);
   KEYWORD(elementwise);
   KEYWORD(atomic);
   KEYWORD(unordered);
@@ -698,6 +699,8 @@ lltok::Kind LLLexer::LexIdentifier() {
   KEYWORD(amdgpu_gfx);
   KEYWORD(amdgpu_gfx_whole_wave);
   KEYWORD(tailcc);
+  KEYWORD(cangjiegccc);
+  KEYWORD(cangjiecc);
   KEYWORD(m68k_rtdcc);
   KEYWORD(graalcc);
   KEYWORD(riscv_vector_cc);

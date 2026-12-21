@@ -38,3 +38,9 @@ llvm::parseStatepointDirectivesFromAttrs(AttributeList AS) {
 
   return Result;
 }
+
+uint64_t llvm::getCJStatepointID(CallBase *Call) {
+  if (!Call || !GCStatepointInst::classof(Call))
+    return Cangjie::Default;
+  return cast<GCStatepointInst>(Call)->getID();
+}

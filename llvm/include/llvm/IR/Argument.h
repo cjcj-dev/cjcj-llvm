@@ -32,6 +32,7 @@ class ConstantRange;
 class Argument final : public Value {
   Function *Parent;
   unsigned ArgNo;
+  uint64_t EscapeArgInfo = 0;
 
   friend class Function;
   void setParent(Function *parent);
@@ -47,6 +48,12 @@ public:
   /// Return the index of this formal argument in its containing function.
   ///
   /// For example in "void foo(int a, float b)" a is 0 and b is 1.
+  uint64_t getEscapeInfo() const {
+    assert(Parent && "can't get number of unparented arg.");
+    return EscapeArgInfo;
+  }
+  void setEscapeInfo(uint64_t EscapeInfo) { EscapeArgInfo = EscapeInfo; }
+
   unsigned getArgNo() const {
     assert(Parent && "can't get number of unparented arg");
     return ArgNo;

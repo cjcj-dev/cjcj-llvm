@@ -99,6 +99,7 @@ public:
     OB_ptrauth,                // "ptrauth"
     OB_kcfi,                   // "kcfi"
     OB_convergencectrl,        // "convergencectrl"
+    OB_struct_live,           // "struct-live"
     OB_deactivation_symbol,    // "deactivation-symbol"
     OB_LastBundleID = OB_deactivation_symbol
   };

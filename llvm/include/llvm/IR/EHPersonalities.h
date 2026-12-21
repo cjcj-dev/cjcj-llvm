@@ -32,6 +32,7 @@ enum class EHPersonality {
   MSVC_CXX,
   CoreCLR,
   Rust,
+  Cangjie,
   Wasm_CXX,
   XL_CXX,
   ZOS_CXX,

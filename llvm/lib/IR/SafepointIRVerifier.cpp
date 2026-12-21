@@ -245,7 +245,7 @@ INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
 INITIALIZE_PASS_END(SafepointIRVerifier, "verify-safepoint-ir",
                     "Safepoint IR Verifier", false, false)
 
-static bool isGCPointerType(Type *T) {
+bool llvm::isGCPointerType(Type *T) {
   if (auto *PT = dyn_cast<PointerType>(T))
     // For the sake of this example GC, we arbitrarily pick addrspace(1) as our
     // GC managed heap.  We know that a pointer into this heap needs to be
@@ -254,7 +254,7 @@ static bool isGCPointerType(Type *T) {
   return false;
 }
 
-static bool containsGCPtrType(Type *Ty) {
+bool llvm::containsGCPtrType(Type *Ty) {
   if (isGCPointerType(Ty))
     return true;
   if (VectorType *VT = dyn_cast<VectorType>(Ty))
@@ -338,7 +338,10 @@ static enum BaseType getBaseType(const Value *Val) {
       continue;
 
     if (const auto *CI = dyn_cast<CastInst>(V)) {
-      Worklist.push_back(CI->stripPointerCasts());
+      const Value *Base = CI->stripPointerCasts();
+      if (Base == CI)
+        return NonConstant;
+      Worklist.push_back(Base);
       continue;
     }
     if (const auto *GEP = dyn_cast<GetElementPtrInst>(V)) {

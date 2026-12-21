@@ -24,6 +24,12 @@ namespace llvm {
 
 class Function;
 class FunctionPass;
+class Type;
+class Value;
+
+bool isGCPointerType(Type *T);
+bool containsGCPtrType(Type *T);
+bool isGCPtr(Value *V);
 
 /// Run the safepoint verifier over a single function.  Crashes on failure.
 LLVM_ABI void verifySafepointIR(Function &F);

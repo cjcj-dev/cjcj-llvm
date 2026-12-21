@@ -49,6 +49,8 @@ static StringRef knownBundleName(unsigned BundleTagID) {
     return "preallocated";
   case LLVMContext::OB_gc_live:
     return "gc-live";
+  case LLVMContext::OB_struct_live:
+    return "struct-live";
   case LLVMContext::OB_clang_arc_attachedcall:
     return "clang.arc.attachedcall";
   case LLVMContext::OB_ptrauth:

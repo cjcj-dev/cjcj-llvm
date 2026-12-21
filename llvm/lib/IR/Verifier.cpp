@@ -2830,7 +2830,24 @@ void Verifier::verifyInlineAsmCall(const CallBase &Call) {
 
 /// Verify that statepoint intrinsic is well formed.
 void Verifier::verifyStatepoint(const CallBase &Call) {
-  assert(Call.getIntrinsicID() == Intrinsic::experimental_gc_statepoint);
+  Intrinsic::ID StatepointID = Call.getIntrinsicID();
+  assert(StatepointID == Intrinsic::experimental_gc_statepoint ||
+         StatepointID == Intrinsic::cj_gc_statepoint);
+
+  Check(Call.arg_size() >= GCStatepointInst::CallArgsBeginPos,
+        "gc.statepoint requires header operands", Call);
+  if (Call.arg_size() < GCStatepointInst::CallArgsBeginPos)
+    return;
+  bool ValidHeader = true;
+  for (unsigned I : {GCStatepointInst::IDPos, GCStatepointInst::NumPatchBytesPos,
+                     GCStatepointInst::NumCallArgsPos,
+                     GCStatepointInst::FlagsPos}) {
+    bool IsConstant = isa<ConstantInt>(Call.getArgOperand(I));
+    Check(IsConstant, "gc.statepoint header operand must be constant", Call);
+    ValidHeader &= IsConstant;
+  }
+  if (!ValidHeader)
+    return;
 
   Check(!Call.doesNotAccessMemory() && !Call.onlyReadsMemory() &&
             !Call.onlyAccessesArgMemory(),
@@ -2895,31 +2912,35 @@ void Verifier::verifyStatepoint(const CallBase &Call) {
     }
   }
 
-  const int EndCallArgsInx = 4 + NumCallArgs;
-
-  const Value *NumTransitionArgsV = Call.getArgOperand(EndCallArgsInx + 1);
-  Check(isa<ConstantInt>(NumTransitionArgsV),
-        "gc.statepoint number of transition arguments "
-        "must be constant integer",
-        Call);
-  const int NumTransitionArgs =
-      cast<ConstantInt>(NumTransitionArgsV)->getZExtValue();
-  Check(NumTransitionArgs == 0,
-        "gc.statepoint w/inline transition bundle is deprecated", Call);
-  const int EndTransitionArgsInx = EndCallArgsInx + 1 + NumTransitionArgs;
-
-  const Value *NumDeoptArgsV = Call.getArgOperand(EndTransitionArgsInx + 1);
-  Check(isa<ConstantInt>(NumDeoptArgsV),
-        "gc.statepoint number of deoptimization arguments "
-        "must be constant integer",
-        Call);
-  const int NumDeoptArgs = cast<ConstantInt>(NumDeoptArgsV)->getZExtValue();
-  Check(NumDeoptArgs == 0,
-        "gc.statepoint w/inline deopt operands is deprecated", Call);
-
-  const int ExpectedNumArgs = 7 + NumCallArgs;
-  Check(ExpectedNumArgs == (int)Call.arg_size(),
-        "gc.statepoint too many arguments", Call);
+  if (StatepointID == Intrinsic::cj_gc_statepoint) {
+    Check(5 + NumCallArgs == (int)Call.arg_size(),
+          "cj.gc.statepoint has invalid operand count", Call);
+  } else {
+    const int EndCallArgsInx = 4 + NumCallArgs;
+    const Value *NumTransitionArgsV = Call.getArgOperand(EndCallArgsInx + 1);
+    Check(isa<ConstantInt>(NumTransitionArgsV),
+          "gc.statepoint number of transition arguments must be constant integer",
+          Call);
+    if (!isa<ConstantInt>(NumTransitionArgsV))
+      return;
+    const int NumTransitionArgs =
+        cast<ConstantInt>(NumTransitionArgsV)->getZExtValue();
+    Check(NumTransitionArgs == 0,
+          "gc.statepoint w/inline transition bundle is deprecated", Call);
+    const int EndTransitionArgsInx = EndCallArgsInx + 1 + NumTransitionArgs;
+    const Value *NumDeoptArgsV = Call.getArgOperand(EndTransitionArgsInx + 1);
+    Check(isa<ConstantInt>(NumDeoptArgsV),
+          "gc.statepoint number of deoptimization arguments must be constant integer",
+          Call);
+    if (!isa<ConstantInt>(NumDeoptArgsV))
+      return;
+    const int NumDeoptArgs = cast<ConstantInt>(NumDeoptArgsV)->getZExtValue();
+    Check(NumDeoptArgs == 0,
+          "gc.statepoint w/inline deopt operands is deprecated", Call);
+    const int ExpectedNumArgs = 7 + NumCallArgs;
+    Check(ExpectedNumArgs == (int)Call.arg_size(),
+          "gc.statepoint too many arguments", Call);
+  }
 
   // Check that the only uses of this gc.statepoint are gc.result or
   // gc.relocate calls which are tied to this statepoint and thus part
@@ -3996,7 +4017,8 @@ void Verifier::visitCallBase(CallBase &Call) {
 
       // Statepoint intrinsic is vararg but the wrapped function may be not.
       // Allow sret here and check the wrapped function in verifyStatepoint.
-      if (Call.getIntrinsicID() != Intrinsic::experimental_gc_statepoint)
+      if (Call.getIntrinsicID() != Intrinsic::experimental_gc_statepoint &&
+          Call.getIntrinsicID() != Intrinsic::cj_gc_statepoint)
         Check(!ArgAttrs.hasAttribute(Attribute::StructRet),
               "Attribute 'sret' cannot be used for vararg call arguments!",
               Call);
@@ -5748,6 +5770,20 @@ void Verifier::visitInstruction(Instruction &I) {
                 F->getIntrinsicID() == Intrinsic::experimental_gc_statepoint ||
                 F->getIntrinsicID() == Intrinsic::wasm_throw ||
                 F->getIntrinsicID() == Intrinsic::wasm_rethrow ||
+                F->getIntrinsicID() == Intrinsic::cj_gc_statepoint ||
+                F->getIntrinsicID() == Intrinsic::cj_malloc_object ||
+                F->getIntrinsicID() == Intrinsic::cj_malloc_array ||
+                F->getIntrinsicID() == Intrinsic::cj_malloc_array_generic ||
+                F->getIntrinsicID() == Intrinsic::cj_malloc_local_object ||
+                F->getIntrinsicID() == Intrinsic::cj_malloc_local_array ||
+                F->getIntrinsicID() == Intrinsic::cj_malloc_local_array_generic ||
+                F->getIntrinsicID() == Intrinsic::cj_division_check_sdiv ||
+                F->getIntrinsicID() == Intrinsic::cj_division_check_udiv ||
+                F->getIntrinsicID() == Intrinsic::cj_division_check_srem ||
+                F->getIntrinsicID() == Intrinsic::cj_division_check_urem ||
+                F->getIntrinsicID() == Intrinsic::cj_throw_exception ||
+                F->getIntrinsicID() == Intrinsic::cj_alloca_generic ||
+                F->getIntrinsicID() == Intrinsic::cj_alloca_local_generic ||
                 IsAttachedCallOperand(F, CBI, i),
             "Cannot invoke an intrinsic other than donothing, patchpoint, "
             "statepoint, coro_resume, coro_destroy, clang.arc.attachedcall or "
@@ -6409,6 +6445,7 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
     break;
   }
 
+  case Intrinsic::cj_gc_statepoint:
   case Intrinsic::experimental_gc_statepoint:
     if (auto *CI = dyn_cast<CallInst>(&Call))
       Check(!CI->isInlineAsm(),
@@ -6418,6 +6455,7 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
 
     verifyStatepoint(Call);
     break;
+  case Intrinsic::cj_gc_result:
   case Intrinsic::experimental_gc_result: {
     Check(Call.getParent()->getParent()->hasGC(),
           "Enclosing function does not use GC.", Call);
@@ -6428,18 +6466,21 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
 
     // Are we tied to a statepoint properly?
     const auto *StatepointCall = dyn_cast<CallBase>(Statepoint);
-    Check(StatepointCall && StatepointCall->getIntrinsicID() ==
-                                Intrinsic::experimental_gc_statepoint,
+    Check(StatepointCall && (StatepointCall->getIntrinsicID() ==
+                                Intrinsic::experimental_gc_statepoint ||
+                             StatepointCall->getIntrinsicID() == Intrinsic::cj_gc_statepoint),
           "gc.result operand #1 must be from a statepoint", Call,
           Call.getArgOperand(0));
 
     // Check that result type matches wrapped callee.
-    auto *TargetFuncType =
-        cast<FunctionType>(StatepointCall->getParamElementType(2));
-    Check(Call.getType() == TargetFuncType->getReturnType(),
-          "gc.result result type does not match wrapped callee", Call);
+    if (StatepointCall->getIntrinsicID() == Intrinsic::experimental_gc_statepoint) {
+      auto *TargetFuncType = cast<FunctionType>(StatepointCall->getParamElementType(2));
+      Check(Call.getType() == TargetFuncType->getReturnType(),
+            "gc.result result type does not match wrapped callee", Call);
+    }
     break;
   }
+  case Intrinsic::cj_gc_relocate:
   case Intrinsic::experimental_gc_relocate: {
     Check(Call.arg_size() == 3, "wrong number of arguments", Call);
 

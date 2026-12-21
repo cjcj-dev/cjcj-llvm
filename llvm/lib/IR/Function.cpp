@@ -914,6 +914,10 @@ void Function::setOnlyAccessesInaccessibleMemOrArgMem() {
                    MemoryEffects::inaccessibleOrArgMemOnly());
 }
 
+bool Function::isCJIntrinsic() const {
+  return isIntrinsic() && getName().starts_with("llvm.cj.");
+}
+
 bool Function::isTargetIntrinsic() const {
   return Intrinsic::isTargetIntrinsic(IntID);
 }

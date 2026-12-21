@@ -6,6 +6,7 @@ add_llvm_component_library(LLVMCore
   AutoUpgrade.cpp
   BasicBlock.cpp
   BuiltinGCs.cpp
+  CJIntrinsics.cpp
   BundleAttributes.cpp
   Comdat.cpp
   ConstantFold.cpp
@@ -69,6 +70,7 @@ add_llvm_component_library(LLVMCore
   PseudoProbe.cpp
   ReplaceConstant.cpp
   Statepoint.cpp
+  CJStructTypeGCInfo.cpp
   StructuralHash.cpp
   Type.cpp
   TypedPointerType.cpp

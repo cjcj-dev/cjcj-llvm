@@ -33,7 +33,7 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
     Name.consume_front("#");
   }
 
-  return StringSwitch<EHPersonality>(Name)
+  EHPersonality Known = StringSwitch<EHPersonality>(Name)
       .Case("__gnat_eh_personality", EHPersonality::GNU_Ada)
       .Case("__gxx_personality_v0", EHPersonality::GNU_CXX)
       .Case("__gxx_personality_seh0", EHPersonality::GNU_CXX)

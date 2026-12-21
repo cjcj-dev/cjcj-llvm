@@ -629,6 +629,12 @@ Error StructType::checkBody(ArrayRef<Type *> Elements) {
   return Error::success();
 }
 
+void StructType::setBodyForCJ(ArrayRef<Type *> Elements) {
+  setSubclassData(getSubclassData() | SCDB_HasBody);
+  NumContainedTys = Elements.size();
+  ContainedTys = Elements.empty() ? nullptr : Elements.copy(getContext().pImpl->Alloc).data();
+}
+
 void StructType::setName(StringRef Name) {
   if (Name == getName()) return;
 

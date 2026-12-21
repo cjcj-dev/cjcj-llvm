@@ -611,6 +611,10 @@ public:
     return CreateMemSet(Ptr, Val, getInt64(Size), Align, isVolatile, AAInfo);
   }
 
+  CallInst *CreateCJMemSet(Value *Ptr, Value *Val, Value *Size, MaybeAlign Align,
+                           bool isVolatile = false, MDNode *TBAATag = nullptr,
+                           MDNode *ScopeTag = nullptr, MDNode *NoAliasTag = nullptr);
+
   LLVM_ABI CallInst *CreateMemSet(Value *Ptr, Value *Val, Value *Size,
                                   MaybeAlign Align, bool isVolatile = false,
                                   const AAMDNodes &AAInfo = AAMDNodes());
@@ -910,6 +914,18 @@ public:
                            BasicBlock *UnwindDest, ArrayRef<Use> InvokeArgs,
                            std::optional<ArrayRef<Value *>> DeoptArgs,
                            ArrayRef<Value *> GCArgs, const Twine &Name = "");
+
+  CallInst *CreateCJGCStatepointCall(uint64_t ID, uint32_t NumPatchBytes,
+                                     FunctionCallee ActualCallee,
+                                     uint32_t Flags, ArrayRef<Value *> CallArgs,
+                                     ArrayRef<Value *> GCArgs,
+                                     ArrayRef<Value *> StructArgs,
+                                     const Twine &Name = "");
+  CallInst *CreateCJGCResult(Instruction *Statepoint, Type *ResultType,
+                             const Twine &Name = "");
+  CallInst *CreateCJGCRelocate(Instruction *Statepoint, int BaseOffset,
+                               int DerivedOffset, Type *ResultType,
+                               const Twine &Name = "");
 
   /// Create a call to the experimental.gc.result intrinsic to extract
   /// the result from a call wrapped in a statepoint.

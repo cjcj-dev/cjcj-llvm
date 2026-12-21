@@ -399,6 +399,7 @@ public:
   /// Specify a body for an opaque identified type, which must not make the type
   /// recursive.
   LLVM_ABI void setBody(ArrayRef<Type *> Elements, bool isPacked = false);
+  void setBodyForCJ(ArrayRef<Type *> Elements);
 
   /// Specify a body for an opaque identified type or return an error if it
   /// would make the type recursive.

@@ -495,6 +495,9 @@ public:
   /// exist, return null.
   Function *getFunction(StringRef Name) const;
 
+  Function *declareCJRuntimeFunc(StringRef Name, FunctionType *FT,
+                                 bool GCLeafFunc = false, bool GCMalloc = false);
+
 /// @}
 /// @name Global Variable Accessors
 /// @{

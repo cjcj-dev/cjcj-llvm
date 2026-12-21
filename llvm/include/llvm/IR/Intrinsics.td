@@ -625,6 +625,21 @@ def llvm_f80_ty        : LLVMType<f80>;
 def llvm_f128_ty       : LLVMType<f128>;
 def llvm_ppcf128_ty    : LLVMType<ppcf128>;
 def llvm_ptr_ty        : LLVMQualPointerType<0>; // ptr
+// Cangjie managed pointers use opaque pointers in address space 1.
+class LLVMGCPointerType : LLVMQualPointerType<1>;
+def llvm_i1gcptr_ty      : LLVMGCPointerType;
+def llvm_i16gcptr_ty     : LLVMGCPointerType;
+def llvm_i32gcptr_ty     : LLVMGCPointerType;
+def llvm_i64gcptr_ty     : LLVMGCPointerType;
+def llvm_anygcptr_ty     : LLVMGCPointerType;
+def llvm_halfgcptr_ty    : LLVMGCPointerType;
+def llvm_floatgcptr_ty   : LLVMGCPointerType;
+def llvm_doublegcptr_ty  : LLVMGCPointerType;
+def llvm_gcptrptr_ty     : LLVMGCPointerType;
+def llvm_gcptr_ty        : LLVMGCPointerType;
+def llvm_ptrgcptr_ty     : LLVMQualPointerType<0>;
+def llvm_gcptrgcptr_ty   : LLVMGCPointerType;
+def llvm_ptrptr_ty       : LLVMQualPointerType<0>;
 def llvm_empty_ty      : LLVMType<OtherVT>;      // { }
 def llvm_metadata_ty   : LLVMType<MetadataVT>;   // !{...}
 def llvm_token_ty      : LLVMType<token>;        // token
@@ -880,6 +895,287 @@ def int_gcwrite : Intrinsic<[],
                             [llvm_ptr_ty, llvm_ptr_ty, llvm_ptr_ty],
                             [IntrArgMemOnly, NoCapture<ArgIndex<1>>,
                              NoCapture<ArgIndex<2>>]>;
+
+//===------------------- Cangjie GC Barrier Intrinsics --------------------===//
+//
+// Optional i32 strength: 0 unknown (also legacy omission), 1 strong, 2 no-keep-alive.
+def int_cj_gcwrite_ref              : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_vararg_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+def int_cj_gcwrite_struct           : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<1>>,
+                                                 NoAlias<ArgIndex<2>>, WriteOnly<ArgIndex<1>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+def int_cj_gcwrite_static_ref       : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_ptrgcptr_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>]>;
+def int_cj_gcwrite_static_struct    : Intrinsic<[],
+                                                [llvm_ptr_ty, llvm_ptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
+                                                 NoAlias<ArgIndex<0>>, NoAlias<ArgIndex<1>>, WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<1>>, IntrHasSideEffects]>;
+def int_cj_gcread_ref               : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_gcptr_ty, llvm_gcptrgcptr_ty],
+                                                [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+def int_cj_gcread_weakref           : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_gcptr_ty, llvm_gcptrgcptr_ty],
+                                                [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+
+def int_cj_gcread_struct            : Intrinsic<[],
+                                                [llvm_ptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<1>>,
+                                                 NoAlias<ArgIndex<2>>, WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+def int_cj_gcread_static_ref        : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_ptrgcptr_ty],
+                                                [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<0>>]>;
+def int_cj_gcread_static_struct     : Intrinsic<[],
+                                                [llvm_ptr_ty, llvm_ptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
+                                                 NoAlias<ArgIndex<0>>, NoAlias<ArgIndex<1>>, WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<1>>, IntrHasSideEffects]>;
+// A concrete, whole-object AS0 copy whose AggType is recursively free of AS1
+// fields.  CJIRVerifier validates the metadata and exact size; Cangjie barrier
+// lowering deterministically restores a non-volatile llvm.memcpy.
+def int_cj_copy_no_ref_struct       : Intrinsic<[],
+                                                [llvm_ptr_ty, llvm_ptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
+                                                 WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<1>>]>;
+def int_cj_array_copy_ref           : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_array_copy_struct        : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_copy_struct_field        : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_maybe_local_write_ref    : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+// Both maybe-local and demode aggregate writes update the local root registry.
+def int_cj_maybe_local_write_struct : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_maybe_local_write_generic : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_i32_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>,
+                                                 NoCapture<ArgIndex<1>>, WriteOnly<ArgIndex<1>>,
+                                                 NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+def int_cj_demode_write_ref         : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+def int_cj_cross_access_barrier    : Intrinsic<[], [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_exported_ref        : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_remove_exported_ref     : Intrinsic<[], [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_create_export_handle         : Intrinsic<[llvm_i64_ty],
+                                                [llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_lambda_addr          : Intrinsic<[llvm_ptr_ty],
+                                                [llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+
+//===------------------- Cangjie runtime Intrinsics ------------------------===//
+//
+def int_cj_get_obj_klass                       : Intrinsic<[llvm_ptr_ty],
+                                                           [llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_memset                              : Intrinsic<[],
+                                                           [llvm_anyptr_ty, llvm_i8_ty, llvm_i64_ty, llvm_i1_ty],
+                                                           [IntrArgMemOnly, IntrWriteMem, IntrHasSideEffects,
+                                                            NoCapture<ArgIndex<0>>, WriteOnly<ArgIndex<0>>]>;
+def int_cj_malloc_object                       : Intrinsic<[llvm_gcptr_ty],
+                                                           [llvm_ptr_ty, llvm_i32_ty],
+                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_malloc_array                        : Intrinsic<[llvm_gcptr_ty],
+                                                           [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
+                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_division_check_sdiv                 : Intrinsic<[llvm_anyint_ty],
+                                                           [llvm_anyint_ty, llvm_anyint_ty],
+                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_division_check_udiv                 : Intrinsic<[llvm_anyint_ty],
+                                                           [llvm_anyint_ty, llvm_anyint_ty],
+                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_division_check_srem                 : Intrinsic<[llvm_anyint_ty],
+                                                           [llvm_anyint_ty, llvm_anyint_ty],
+                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_division_check_urem                 : Intrinsic<[llvm_anyint_ty],
+                                                           [llvm_anyint_ty, llvm_anyint_ty],
+                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_acquire_rawdata                     : Intrinsic<[llvm_ptr_ty],
+                                                           [llvm_gcptr_ty, llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_release_rawdata                     : Intrinsic<[],
+                                                           [llvm_gcptr_ty, llvm_ptr_ty, llvm_i32_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_post_throw_exception                : Intrinsic<[llvm_gcptr_ty],
+                                                           [llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_throw_exception                     : Intrinsic<[],
+                                                           [llvm_gcptr_ty],
+                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_exception_wrapper               : Intrinsic<[llvm_ptr_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_exception_typeid                : Intrinsic<[llvm_i32_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_pre_initialize_package              : Intrinsic<[],
+                                                           [llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_fill_in_stack_trace                 : Intrinsic<[llvm_gcptr_ty],
+                                                           [llvm_ptr_ty, llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_string_dedup_canonical              : Intrinsic<[llvm_gcptr_ty],
+                                                           [llvm_ptr_ty, llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_real_heap_size                  : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_allocated_heap_size             : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_max_heap_size                   : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_dump_heap_data                      : Intrinsic<[llvm_i1_ty],
+                                                           [llvm_i32_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_thread_number                   : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_blocking_thread_number          : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_native_thread_number            : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_gc_count                        : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_gc_time_us                      : Intrinsic<[llvm_i64_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_get_gc_freed_size                   : Intrinsic<[llvm_anyint_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_start_cpu_profiling                 : Intrinsic<[llvm_i1_ty],
+                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_stop_cpu_profiling                  : Intrinsic<[llvm_i1_ty],
+                                                           [llvm_i32_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_set_gc_threshold                    : Intrinsic<[],
+                                                           [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_invoke_gc                           : Intrinsic<[],
+                                                           [llvm_i1_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_register_implicit_exception_raisers : Intrinsic<[],
+                                                           [llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+
+//===------------------- Cangjie atomic Operations Intrinsics --------------===//
+//
+def int_cj_atomic_store         : Intrinsic<[],
+                                            [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty],
+                                            [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_atomic_load          : Intrinsic<[llvm_gcptr_ty],
+                                            [llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty],
+                                            [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_atomic_swap          : Intrinsic<[llvm_gcptr_ty],
+                                            [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty],
+                                            [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_atomic_compare_swap  : Intrinsic<[llvm_i1_ty],
+                                            [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty, llvm_i32_ty],
+                                            [IntrArgMemOnly, IntrHasSideEffects]>;
+
+//===------------------- Cangjie backend Intrinsics ------------------------===//
+//
+def int_cj_get_fp_state         : Intrinsic<[llvm_i64_ty], [llvm_anyint_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_reset_fp_state       : Intrinsic<[], [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_set_location         : Intrinsic<[], [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_blackhole           : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty], [IntrNoMem, IntrHasSideEffects]>;
+
+//===------------------- Cangjie generic Intrinsics ------------------------===//
+//
+def int_cj_get_type_info            : Intrinsic<[llvm_ptr_ty],
+                                                [llvm_ptr_ty, llvm_i32_ty, llvm_ptrptr_ty],
+                                                [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects, IntrWillReturn]>;
+def int_cj_get_field_offset         : Intrinsic<[llvm_i64_ty],
+                                                [llvm_ptr_ty, llvm_i64_ty, llvm_i32_ty],
+                                                [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_is_subtype               : Intrinsic<[llvm_i1_ty],
+                                                [llvm_ptr_ty, llvm_ptr_ty],
+                                                [IntrNoMem, IntrSpeculatable, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+def int_cj_is_tupletype_of          : Intrinsic<[llvm_i1_ty],
+                                                [llvm_anyptr_ty, llvm_ptr_ty, llvm_ptr_ty],
+                                                [IntrSpeculatable, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+def int_cj_is_typeinfo_equal        : Intrinsic<[llvm_i1_ty],
+                                                [llvm_ptr_ty, llvm_ptr_ty], [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
+def int_cj_is_reference             : Intrinsic<[llvm_i1_ty],
+                                                [llvm_ptr_ty], [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
+def int_cj_alloca_generic           : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_ptr_ty, llvm_i32_ty],
+                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_gcwrite_generic          : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_i32_ty],
+                                                [IntrArgMemOnly, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>,
+                                                 NoCapture<ArgIndex<1>>, WriteOnly<ArgIndex<1>>,
+                                                 NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+def int_cj_gcread_generic           : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_i32_ty],
+                                                [IntrArgMemOnly, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>, NoAlias<ArgIndex<0>>,
+                                                 NoCapture<ArgIndex<1>>, ReadOnly<ArgIndex<1>>,
+                                                 NoCapture<ArgIndex<2>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+def int_cj_get_mtable_func          : Intrinsic<[llvm_ptr_ty],
+                                                [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
+                                                [IntrNoMem, IntrWillReturn, IntrSpeculatable]>;
+def int_cj_get_method_outertype     : Intrinsic<[llvm_ptr_ty],
+                                                [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
+                                                [IntrNoMem, IntrWillReturn, IntrSpeculatable]>;
+// Fused interface dispatch: {method pointer, outer TypeInfo} for one
+// (ti, itf, index) site in a single runtime lookup. No memory, speculation or
+// willreturn properties: every call reads, and may register into or update,
+// mutable runtime metadata that can change across library unload/load, and the
+// lowered call writes the outer TypeInfo through an out-parameter. It must not
+// be CSEd, hoisted or speculated like the legacy pair above.
+def int_cj_get_mtable_func_outertype : Intrinsic<[llvm_ptr_ty, llvm_ptr_ty],
+                                                 [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
+                                                 [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+// Pure lookup of a class virtual method: (ti, vtable slot, func-table index,
+// outer TypeInfo). The lazily initialized extension table it may publish is
+// idempotent, so repeated calls with the same operands return the same value
+// and can be CSE'd / hoisted. It is NOT speculatable: %ti is only valid on
+// paths where the receiver is non-null, so LICM may hoist it only when it is
+// guaranteed to execute. CJRuntimeLowering defers its lowering until after
+// the main scalar/loop pipeline at -O2.
+def int_cj_get_vtable_func          : Intrinsic<[llvm_ptr_ty],
+                                                [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty, llvm_ptr_ty],
+                                                [IntrNoMem, IntrWillReturn]>;
+// Binds a virtual/interface function pointer with its VFE metadata (objType
+// and FuncTable offset) as explicit intrinsic arguments, so that the metadata
+// survives optimization passes.
+def int_cj_vfe_info                 : Intrinsic<[llvm_ptr_ty],
+                                                [llvm_ptr_ty, llvm_metadata_ty,
+                                                 llvm_i64_ty],
+                                                [IntrNoMem, IntrWillReturn,
+                                                 IntrSpeculatable]>;
+def int_cj_assign_generic           : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_ptr_ty],
+                                                [IntrArgMemOnly, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>, NoAlias<ArgIndex<0>>,
+                                                 NoCapture<ArgIndex<1>>, NoAlias<ArgIndex<1>>, ReadOnly<ArgIndex<1>>,
+                                                 NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+def int_cj_assign_local_generic     : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_ptr_ty],
+                                                [IntrArgMemOnly, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>, NoAlias<ArgIndex<0>>,
+                                                 NoCapture<ArgIndex<1>>, NoAlias<ArgIndex<1>>, ReadOnly<ArgIndex<1>>,
+                                                 NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>]>;
+def int_cj_malloc_array_generic     : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_ptr_ty, llvm_i64_ty],
+                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_array_copy_generic       : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
+                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_gcwrite_generic_payload  : Intrinsic<[],
+                                                [llvm_gcptr_ty, llvm_ptr_ty, llvm_i32_ty], [IntrArgMemOnly, IntrHasSideEffects]>;
+def int_cj_gcread_generic_payload   : Intrinsic<[],
+                                                [llvm_ptr_ty, llvm_gcptr_ty, llvm_i32_ty],
+                                                [IntrArgMemOnly, IntrWillReturn,
+                                                 NoCapture<ArgIndex<0>>, NoAlias<ArgIndex<0>>,
+                                                 NoCapture<ArgIndex<1>>, ReadOnly<ArgIndex<1>>, IntrHasSideEffects]>;
+def int_cj_malloc_local_object      : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_ptr_ty, llvm_i32_ty],
+                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_malloc_local_array       : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
+                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_malloc_local_array_generic     : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_ptr_ty, llvm_i64_ty],
+                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+def int_cj_alloca_local_generic     : Intrinsic<[llvm_gcptr_ty],
+                                                [llvm_ptr_ty, llvm_i32_ty],
+                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+
 
 //===------------------- ObjC ARC runtime Intrinsics --------------------===//
 //
@@ -1943,6 +2239,25 @@ def int_experimental_gc_get_pointer_base : DefaultAttrsIntrinsic<
 def int_experimental_gc_get_pointer_offset : DefaultAttrsIntrinsic<
     [llvm_i64_ty], [llvm_anyptr_ty],
     [IntrNoMem, ReadNone<ArgIndex<0>>, NoCapture<ArgIndex<0>>]>;
+
+//===---------------- Cangjie Garbage Collection Intrinsics ---------------===//
+def int_cj_gc_statepoint : Intrinsic<[llvm_token_ty],
+                                     [llvm_i64_ty, llvm_i32_ty, llvm_ptr_ty,
+                                      llvm_i32_ty, llvm_i32_ty, llvm_vararg_ty],
+                                     [Throws, ImmArg<ArgIndex<0>>,
+                                      ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<3>>,
+                                      ImmArg<ArgIndex<4>>]>;
+def int_cj_gc_result     : Intrinsic<[llvm_any_ty], [llvm_token_ty],
+                                     [IntrNoMem]>;
+def int_cj_gc_relocate   : Intrinsic<[llvm_any_ty],
+                                     [llvm_token_ty, llvm_i32_ty,
+                                      llvm_i32_ty],
+                                     [IntrNoMem, ImmArg<ArgIndex<1>>,
+                                      ImmArg<ArgIndex<2>>]>;
+def int_cj_stack_relocate : Intrinsic<[llvm_any_ty],
+                                      [llvm_token_ty, llvm_i32_ty],
+                                      [IntrNoMem, ImmArg<ArgIndex<1>>]>;
+
 
 //===------------------------ Coroutine Intrinsics ---------------===//
 // These are documented in docs/Coroutines.md
