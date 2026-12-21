@@ -47,6 +47,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/Casting.h"
@@ -85,6 +86,10 @@ static const size_t kNumberOfAccessSizes = 5;
 static const size_t kDefaultShadowScale = 4;
 
 static const unsigned kShadowBaseAlignment = 32;
+
+static cl::opt<bool> ClEnableCjHwAsan(
+    "cj-hwasan", cl::desc("Enable Cangjie HWASan support"), cl::Hidden,
+    cl::init(false));
 
 namespace {
 enum class OffsetKind {
@@ -308,6 +313,8 @@ bool shouldInstrumentStack(const Triple &TargetTriple) {
 }
 
 bool shouldInstrumentWithCalls(const Triple &TargetTriple) {
+  if (ClEnableCjHwAsan)
+    return false;
   return optOr(ClInstrumentWithCalls, TargetTriple.getArch() == Triple::x86_64);
 }
 
@@ -332,8 +339,9 @@ public:
   HWAddressSanitizer(Module &M, bool CompileKernel, bool Recover,
                      const StackSafetyGlobalInfo *SSI)
       : M(M), SSI(SSI) {
-    this->Recover = optOr(ClRecover, Recover);
-    this->CompileKernel = optOr(ClEnableKhwasan, CompileKernel);
+    this->Recover = !ClEnableCjHwAsan && optOr(ClRecover, Recover);
+    this->CompileKernel =
+        !ClEnableCjHwAsan && optOr(ClEnableKhwasan, CompileKernel);
     this->Rng = ClRandomKeepRate.getNumOccurrences() ? M.createRNG(DEBUG_TYPE)
                                                      : nullptr;
 
@@ -703,7 +711,7 @@ void HWAddressSanitizer::initializeModule() {
   bool NewRuntime =
       !TargetTriple.isAndroid() || !TargetTriple.isAndroidVersionLT(30);
 
-  UseShortGranules = optOr(ClUseShortGranules, NewRuntime);
+  UseShortGranules = !ClEnableCjHwAsan && optOr(ClUseShortGranules, NewRuntime);
   OutlinedChecks = (TargetTriple.isAArch64() || TargetTriple.isRISCV64()) &&
                    TargetTriple.isOSBinFormatELF() &&
                    !optOr(ClInlineAllChecks, Recover);
@@ -725,7 +733,8 @@ void HWAddressSanitizer::initializeModule() {
   InstrumentLandingPads = optOr(ClInstrumentLandingPads, !NewRuntime);
 
   InstrumentGlobals =
-      !CompileKernel && !UsePageAliases && optOr(ClGlobals, NewRuntime);
+      !CompileKernel && !UsePageAliases &&
+      (ClEnableCjHwAsan || optOr(ClGlobals, NewRuntime));
 
   if (!CompileKernel) {
     if (InstrumentGlobals)
@@ -818,8 +827,9 @@ void HWAddressSanitizer::initializeCallbacks(Module &M) {
   ShadowGlobal =
       M.getOrInsertGlobal("__hwasan_shadow", ArrayType::get(Int8Ty, 0));
 
-  HwasanHandleVfork =
-      M.getOrInsertFunction("__hwasan_handle_vfork", VoidTy, IntptrTy);
+  HwasanHandleVfork = M.getOrInsertFunction(
+      ClEnableCjHwAsan ? "CJ_MCC_AsanHandleNoReturn" : "__hwasan_handle_vfork",
+      VoidTy, IntptrTy);
 }
 
 Value *HWAddressSanitizer::getOpaqueNoopCast(IRBuilder<> &IRB, Value *Val) {
@@ -1617,8 +1627,12 @@ void HWAddressSanitizer::sanitizeFunction(Function &F,
   if (F.hasFnAttribute(Attribute::Naked))
     return;
 
-  if (!F.hasFnAttribute(Attribute::SanitizeHWAddress))
+  if (ClEnableCjHwAsan) {
+    if (!F.hasFnAttribute("address_sanitize_stack"))
+      return;
+  } else if (!F.hasFnAttribute(Attribute::SanitizeHWAddress)) {
     return;
+  }
 
   if (F.empty())
     return;
@@ -1641,6 +1655,7 @@ void HWAddressSanitizer::sanitizeFunction(Function &F,
   SmallVector<InterestingMemoryOperand, 16> OperandsToInstrument;
   SmallVector<MemIntrinsic *, 16> IntrinToInstrument;
   SmallVector<Instruction *, 8> LandingPadVec;
+  SmallVector<CallBase *, 8> NoReturnCalls;
   const TargetLibraryInfo &TLI = FAM.getResult<TargetLibraryAnalysis>(F);
 
   memtag::StackInfoBuilder SIB(SSI, DEBUG_TYPE);
@@ -1652,14 +1667,31 @@ void HWAddressSanitizer::sanitizeFunction(Function &F,
     if (InstrumentLandingPads && isa<LandingPadInst>(Inst))
       LandingPadVec.push_back(&Inst);
 
-    getInterestingMemoryOperands(ORE, &Inst, TLI, OperandsToInstrument);
+    if (!ClEnableCjHwAsan)
+      getInterestingMemoryOperands(ORE, &Inst, TLI, OperandsToInstrument);
 
-    if (MemIntrinsic *MI = dyn_cast<MemIntrinsic>(&Inst))
+    if (!ClEnableCjHwAsan)
+      if (MemIntrinsic *MI = dyn_cast<MemIntrinsic>(&Inst))
       if (!ignoreMemIntrinsic(ORE, MI))
         IntrinToInstrument.push_back(MI);
+
+    if (ClEnableCjHwAsan)
+      if (auto *CB = dyn_cast<CallBase>(&Inst))
+        if (CB->doesNotReturn())
+          NoReturnCalls.push_back(CB);
   }
 
   memtag::StackInfo &SInfo = SIB.get();
+
+  if (ClEnableCjHwAsan) {
+    for (auto It = SInfo.AllocasToInstrument.begin();
+         It != SInfo.AllocasToInstrument.end();) {
+      if (containsGCPtrType(It->first->getAllocatedType()))
+        It = SInfo.AllocasToInstrument.erase(It);
+      else
+        ++It;
+    }
+  }
 
   initializeCallbacks(*F.getParent());
 
@@ -1674,7 +1706,7 @@ void HWAddressSanitizer::sanitizeFunction(Function &F,
   }
 
   if (SInfo.AllocasToInstrument.empty() && OperandsToInstrument.empty() &&
-      IntrinToInstrument.empty())
+      IntrinToInstrument.empty() && NoReturnCalls.empty())
     return;
 
   assert(!ShadowBase);
@@ -1713,13 +1745,27 @@ void HWAddressSanitizer::sanitizeFunction(Function &F,
   LoopInfo *LI = FAM.getCachedResult<LoopAnalysis>(F);
   DomTreeUpdater DTU(DT, PDT, DomTreeUpdater::UpdateStrategy::Lazy);
   const DataLayout &DL = F.getDataLayout();
-  for (auto &Operand : OperandsToInstrument)
-    instrumentMemAccess(Operand, DTU, LI, DL);
-  DTU.flush();
+  if (!ClEnableCjHwAsan) {
+    for (auto &Operand : OperandsToInstrument)
+      instrumentMemAccess(Operand, DTU, LI, DL);
+    DTU.flush();
+  }
 
-  if (ClInstrumentMemIntrinsics && !IntrinToInstrument.empty()) {
+  if (!ClEnableCjHwAsan && ClInstrumentMemIntrinsics &&
+      !IntrinToInstrument.empty()) {
     for (auto *Inst : IntrinToInstrument)
       instrumentMemIntrinsic(Inst);
+  }
+
+  if (ClEnableCjHwAsan) {
+    for (CallBase *CB : NoReturnCalls) {
+      IRBuilder<> IRB(CB);
+      IRB.CreateCall(HwasanHandleVfork,
+                     {memtag::readRegister(
+                         IRB, TargetTriple.getArch() == Triple::x86_64
+                                  ? "rsp"
+                                  : "sp")});
+    }
   }
 
   ShadowBase = nullptr;
@@ -1812,6 +1858,11 @@ void HWAddressSanitizer::instrumentGlobals() {
 
     if (GV.isDeclarationForLinker() || GV.getName().starts_with("llvm.") ||
         GV.isThreadLocal())
+      continue;
+
+    if (ClEnableCjHwAsan &&
+        (!GV.hasAttribute("address_sanitize_global") ||
+         containsGCPtrType(GV.getValueType())))
       continue;
 
     // Common symbols can't have aliases point to them, so they can't be tagged.

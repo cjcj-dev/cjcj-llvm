@@ -203,6 +203,10 @@ MODULE_PASS_WITH_PARAMS(
     [](AddressSanitizerOptions Opts) { return AddressSanitizerPass(Opts); },
     parseASanPassOptions, "kernel;use-after-scope")
 MODULE_PASS_WITH_PARAMS(
+    "asan-module", "AddressSanitizerPass",
+    [](AddressSanitizerOptions Opts) { return AddressSanitizerPass(Opts); },
+    parseASanPassOptions, "kernel;use-after-scope")
+MODULE_PASS_WITH_PARAMS(
     "cg-profile", "CGProfilePass",
     [](bool InLTOPostLink) { return CGProfilePass(InLTOPostLink); },
     parseCGProfilePassOptions, "in-lto-post-link")

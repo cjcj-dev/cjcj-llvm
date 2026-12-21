@@ -62,6 +62,7 @@
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Use.h"
 #include "llvm/IR/Value.h"
@@ -152,6 +153,7 @@ const char kAsanVersionCheckNamePrefix[] = "__asan_version_mismatch_check_v";
 const char kAsanPtrCmp[] = "__sanitizer_ptr_cmp";
 const char kAsanPtrSub[] = "__sanitizer_ptr_sub";
 const char kAsanHandleNoReturnName[] = "__asan_handle_no_return";
+const char kCjAsanHandleNoReturnName[] = "CJ_MCC_AsanHandleNoReturn";
 static const int kMaxAsanStackMallocSizeClass = 10;
 const char kAsanStackMallocNameTemplate[] = "__asan_stack_malloc_";
 const char kAsanStackMallocAlwaysNameTemplate[] =
@@ -186,6 +188,7 @@ const char kAMDGPUUnreachableName[] = "llvm.amdgcn.unreachable";
 static const size_t kNumberOfAccessSizes = 5;
 
 static const uint64_t kAllocaRzSize = 32;
+static const uint64_t kCjRedZoneAlign = 16;
 
 // ASanAccessInfo implementation constants.
 constexpr size_t kCompileKernelShift = 0;
@@ -196,6 +199,10 @@ constexpr size_t kIsWriteShift = 5;
 constexpr size_t kIsWriteMask = 0x1;
 
 // Command-line flags.
+
+static cl::opt<bool> ClEnableCjAsan(
+    "cj-asan", cl::desc("Enable Cangjie ASan support"), cl::Hidden,
+    cl::init(false));
 
 static cl::opt<bool> ClEnableKasan(
     "asan-kernel", cl::desc("Enable KernelAddressSanitizer instrumentation"),
@@ -524,7 +531,7 @@ static ShadowMapping getShadowMapping(const Triple &TargetTriple, int LongSize,
   ShadowMapping Mapping;
 
   Mapping.Scale = kDefaultShadowScale;
-  if (ClMappingScale.getNumOccurrences() > 0) {
+  if (!ClEnableCjAsan && ClMappingScale.getNumOccurrences() > 0) {
     Mapping.Scale = ClMappingScale;
   }
 
@@ -699,6 +706,8 @@ ASanAccessInfo::ASanAccessInfo(bool IsWrite, bool CompileKernel,
       CompileKernel(CompileKernel) {}
 
 static uint64_t getRedzoneSizeForScale(int MappingScale) {
+  if (ClEnableCjAsan)
+    return std::max<uint64_t>(kCjRedZoneAlign, 1ULL << MappingScale);
   // Redzone used for stack and globals is at least 32 bytes.
   // For scales 6 and 7, the redzone has to be 64 and 128 bytes respectively.
   return std::max(32U, 1U << MappingScale);
@@ -810,10 +819,11 @@ struct AddressSanitizer {
                    AsanDetectStackUseAfterReturnMode UseAfterReturn =
                        AsanDetectStackUseAfterReturnMode::Runtime)
       : M(M), Inserter(M),
-        CompileKernel(ClEnableKasan.getNumOccurrences() > 0 ? ClEnableKasan
-                                                            : CompileKernel),
+        CompileKernel(!ClEnableCjAsan &&
+                      (ClEnableKasan.getNumOccurrences() > 0 ? ClEnableKasan
+                                                            : CompileKernel)),
         Recover(ClRecover.getNumOccurrences() > 0 ? ClRecover : Recover),
-        UseAfterScope(UseAfterScope || ClUseAfterScope),
+        UseAfterScope(!ClEnableCjAsan && (UseAfterScope || ClUseAfterScope)),
         UseAfterReturn(ClUseAfterReturn.getNumOccurrences() ? ClUseAfterReturn
                                                             : UseAfterReturn),
         SSGI(SSGI),
@@ -965,8 +975,9 @@ public:
                          AsanDtorKind DestructorKind = AsanDtorKind::Global,
                          AsanCtorKind ConstructorKind = AsanCtorKind::Global)
       : M(M), Inserter(M),
-        CompileKernel(ClEnableKasan.getNumOccurrences() > 0 ? ClEnableKasan
-                                                            : CompileKernel),
+        CompileKernel(!ClEnableCjAsan &&
+                      (ClEnableKasan.getNumOccurrences() > 0 ? ClEnableKasan
+                                                            : CompileKernel)),
         InsertVersionCheck(ClInsertVersionCheck.getNumOccurrences() > 0
                                ? ClInsertVersionCheck
                                : InsertVersionCheck),
@@ -986,7 +997,8 @@ public:
         // argument is designed as workaround. Therefore, disable both
         // ClWithComdat and ClUseGlobalsGC unless the frontend says it's ok to
         // do globals-gc.
-        UseCtorComdat(UseGlobalsGC && ClWithComdat && !this->CompileKernel),
+        UseCtorComdat(!ClEnableCjAsan && UseGlobalsGC && ClWithComdat &&
+                      !this->CompileKernel),
         DestructorKind(DestructorKind),
         ConstructorKind(ClConstructorKind.getNumOccurrences() > 0
                             ? ClConstructorKind
@@ -1131,7 +1143,8 @@ struct FunctionStackPoisoner : public InstVisitor<FunctionStackPoisoner> {
         PoisonStack(ClStack && !F.getParent()->getTargetTriple().isAMDGPU()) {}
 
   bool runOnFunction() {
-    if (!PoisonStack)
+    if (!PoisonStack ||
+        (ClEnableCjAsan && !F.hasFnAttribute("address_sanitize_stack")))
       return false;
 
     if (ClRedzoneByvalArgs)
@@ -1480,7 +1493,10 @@ bool AddressSanitizer::isInterestingAlloca(const AllocaInst &AI) {
        // swifterror allocas are register promoted by ISel
        !AI.isSwiftError() &&
        // safe allocas are not interesting
-       !(SSGI && SSGI->isSafe(AI)));
+       !(SSGI && SSGI->isSafe(AI)) &&
+       // Cangjie managed references are relocated by safepoints and must not
+       // be passed through ordinary ASan stack instrumentation.
+       !(ClEnableCjAsan && containsGCPtrType(AI.getAllocatedType())));
 
   It->second = IsInteresting;
   return IsInteresting;
@@ -2159,6 +2175,12 @@ bool ModuleAddressSanitizer::shouldInstrumentGlobal(GlobalVariable *G) const {
   if (G->isThreadLocal()) return false;
   // For now, just ignore this Global if the alignment is large.
   if (G->getAlign() && *G->getAlign() > getMinRedzoneSizeForGlobal()) return false;
+
+  if (ClEnableCjAsan) {
+    if (!G->hasAttribute("address_sanitize_global") ||
+        containsGCPtrType(Ty))
+      return false;
+  }
 
   // For non-COFF targets, only instrument globals known to be defined by this
   // TU.
@@ -2962,8 +2984,12 @@ void AddressSanitizer::initializeCallbacks(const TargetLibraryInfo *TLI) {
                                                /*Signed=*/false),
                               PtrTy, PtrTy, IRB.getInt32Ty(), IntptrTy);
 
-  AsanHandleNoReturnFunc =
-      Inserter.insertFunction(kAsanHandleNoReturnName, IRB.getVoidTy());
+  if (ClEnableCjAsan)
+    AsanHandleNoReturnFunc = Inserter.insertFunction(
+        kCjAsanHandleNoReturnName, IRB.getVoidTy(), PtrTy);
+  else
+    AsanHandleNoReturnFunc =
+        Inserter.insertFunction(kAsanHandleNoReturnName, IRB.getVoidTy());
 
   AsanPtrCmpFunction =
       Inserter.insertFunction(kAsanPtrCmp, IRB.getVoidTy(), IntptrTy, IntptrTy);
@@ -3092,10 +3118,13 @@ bool AddressSanitizer::instrumentFunction(Function &F,
   if (maybeInsertAsanInitAtFunctionEntry(F))
     FunctionModified = true;
 
-  // Leave if the function doesn't need instrumentation.
-  if (!F.hasFnAttribute(Attribute::SanitizeAddress)) return FunctionModified;
+  // Cangjie marks only functions whose stack objects need redzones. Ordinary
+  // accesses are already covered by frontend CJ_MCC_AsanRead/Write hooks.
+  if (!ClEnableCjAsan && !F.hasFnAttribute(Attribute::SanitizeAddress))
+    return FunctionModified;
 
-  if (F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation))
+  if (!ClEnableCjAsan &&
+      F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation))
     return FunctionModified;
 
   LLVM_DEBUG(dbgs() << "ASAN instrumenting:\n" << F << "\n");
@@ -3134,68 +3163,68 @@ bool AddressSanitizer::instrumentFunction(Function &F,
       // Skip instructions inserted by another instrumentation.
       if (Inst.hasMetadata(LLVMContext::MD_nosanitize))
         continue;
-      SmallVector<InterestingMemoryOperand, 1> InterestingOperands;
-      getInterestingMemoryOperands(&Inst, InterestingOperands, TTI);
+      if (!ClEnableCjAsan) {
+        SmallVector<InterestingMemoryOperand, 1> InterestingOperands;
+        getInterestingMemoryOperands(&Inst, InterestingOperands, TTI);
 
-      if (!InterestingOperands.empty()) {
-        for (auto &Operand : InterestingOperands) {
-          if (ClOpt && ClOptSameTemp) {
-            Value *Ptr = Operand.getPtr();
-            // If we have a mask, skip instrumentation if we've already
-            // instrumented the full object. But don't add to TempsToInstrument
-            // because we might get another load/store with a different mask.
-            if (Operand.MaybeMask) {
-              if (TempsToInstrument.count(Ptr))
-                continue; // We've seen this (whole) temp in the current BB.
-            } else {
-              if (!TempsToInstrument.insert(Ptr).second)
-                continue; // We've seen this temp in the current BB.
+        if (!InterestingOperands.empty()) {
+          for (auto &Operand : InterestingOperands) {
+            if (ClOpt && ClOptSameTemp) {
+              Value *Ptr = Operand.getPtr();
+              // If we have a mask, skip instrumentation if we've already
+              // instrumented the full object. But don't add to TempsToInstrument
+              // because we might get another load/store with a different mask.
+              if (Operand.MaybeMask) {
+                if (TempsToInstrument.count(Ptr))
+                  continue; // We've seen this (whole) temp in the current BB.
+              } else {
+                if (!TempsToInstrument.insert(Ptr).second)
+                  continue; // We've seen this temp in the current BB.
+              }
             }
+            OperandsToInstrument.push_back(Operand);
+            NumInsnsPerBB++;
           }
-          OperandsToInstrument.push_back(Operand);
+        } else if (((ClInvalidPointerPairs || ClInvalidPointerCmp) &&
+                    isInterestingPointerComparison(&Inst)) ||
+                   ((ClInvalidPointerPairs || ClInvalidPointerSub) &&
+                    isInterestingPointerSubtraction(&Inst))) {
+          PointerComparisonsOrSubtracts.push_back(&Inst);
+        } else if (MemIntrinsic *MI = dyn_cast<MemIntrinsic>(&Inst)) {
+          IntrinToInstrument.push_back(MI);
           NumInsnsPerBB++;
-        }
-      } else if (((ClInvalidPointerPairs || ClInvalidPointerCmp) &&
-                  isInterestingPointerComparison(&Inst)) ||
-                 ((ClInvalidPointerPairs || ClInvalidPointerSub) &&
-                  isInterestingPointerSubtraction(&Inst))) {
-        PointerComparisonsOrSubtracts.push_back(&Inst);
-      } else if (MemIntrinsic *MI = dyn_cast<MemIntrinsic>(&Inst)) {
-        // ok, take it.
-        IntrinToInstrument.push_back(MI);
-        NumInsnsPerBB++;
-      } else {
-        if (auto *CB = dyn_cast<CallBase>(&Inst)) {
-          // A call inside BB.
-          TempsToInstrument.clear();
-          if (CB->doesNotReturn())
-            NoReturnCalls.push_back(CB);
-        }
-        if (CallInst *CI = dyn_cast<CallInst>(&Inst))
+        } else if (CallInst *CI = dyn_cast<CallInst>(&Inst)) {
           maybeMarkSanitizerLibraryCallNoBuiltin(CI, TLI);
+        }
+      }
+      if (auto *CB = dyn_cast<CallBase>(&Inst)) {
+        if (CB->doesNotReturn())
+          NoReturnCalls.push_back(&Inst);
+        TempsToInstrument.clear();
       }
       if (NumInsnsPerBB >= ClMaxInsnsToInstrumentPerBB) break;
     }
   }
 
-  bool UseCalls = (InstrumentationWithCallsThreshold >= 0 &&
-                   OperandsToInstrument.size() + IntrinToInstrument.size() >
-                       (unsigned)InstrumentationWithCallsThreshold);
-  const DataLayout &DL = F.getDataLayout();
-  ObjectSizeOffsetVisitor ObjSizeVis(DL, TLI, F.getContext());
+  if (!ClEnableCjAsan) {
+    bool UseCalls = (InstrumentationWithCallsThreshold >= 0 &&
+                     OperandsToInstrument.size() + IntrinToInstrument.size() >
+                         (unsigned)InstrumentationWithCallsThreshold);
+    const DataLayout &DL = F.getDataLayout();
+    ObjectSizeOffsetVisitor ObjSizeVis(DL, TLI, F.getContext());
 
-  // Instrument.
-  int NumInstrumented = 0;
-  for (auto &Operand : OperandsToInstrument) {
-    if (!suppressInstrumentationSiteForDebug(NumInstrumented))
-      instrumentMop(ObjSizeVis, Operand, UseCalls,
-                    F.getDataLayout(), RTCI);
-    FunctionModified = true;
-  }
-  for (auto *Inst : IntrinToInstrument) {
-    if (!suppressInstrumentationSiteForDebug(NumInstrumented))
-      instrumentMemIntrinsic(Inst, RTCI);
-    FunctionModified = true;
+    int NumInstrumented = 0;
+    for (auto &Operand : OperandsToInstrument) {
+      if (!suppressInstrumentationSiteForDebug(NumInstrumented))
+        instrumentMop(ObjSizeVis, Operand, UseCalls,
+                      F.getDataLayout(), RTCI);
+      FunctionModified = true;
+    }
+    for (auto *Inst : IntrinToInstrument) {
+      if (!suppressInstrumentationSiteForDebug(NumInstrumented))
+        instrumentMemIntrinsic(Inst, RTCI);
+      FunctionModified = true;
+    }
   }
 
   FunctionStackPoisoner FSP(F, *this, RTCI);
@@ -3205,12 +3234,20 @@ bool AddressSanitizer::instrumentFunction(Function &F,
   // See e.g. https://github.com/google/sanitizers/issues/37
   for (auto *CI : NoReturnCalls) {
     IRBuilder<> IRB(CI);
-    RTCI.createRuntimeCall(IRB, AsanHandleNoReturnFunc, {});
+    Value *Stack = ClEnableCjAsan
+                       ? IRB.CreateIntrinsic(Intrinsic::stacksave, {PtrTy}, {})
+                       : nullptr;
+    if (Stack)
+      RTCI.createRuntimeCall(IRB, AsanHandleNoReturnFunc, {Stack});
+    else
+      RTCI.createRuntimeCall(IRB, AsanHandleNoReturnFunc, {});
   }
 
-  for (auto *Inst : PointerComparisonsOrSubtracts) {
-    instrumentPointerComparisonOrSubtraction(Inst, RTCI);
-    FunctionModified = true;
+  if (!ClEnableCjAsan) {
+    for (auto *Inst : PointerComparisonsOrSubtracts) {
+      instrumentPointerComparisonOrSubtraction(Inst, RTCI);
+      FunctionModified = true;
+    }
   }
 
   if (ChangedStack || !NoReturnCalls.empty())
@@ -3427,8 +3464,10 @@ Value *FunctionStackPoisoner::createAllocaForLayout(
                               nullptr, "MyAlloca");
     assert(Alloca->isStaticAlloca());
   }
-  assert((ClRealignStack & (ClRealignStack - 1)) == 0);
-  uint64_t FrameAlignment = std::max(L.FrameAlignment, uint64_t(ClRealignStack));
+  const uint64_t Alignment =
+      ClEnableCjAsan ? kCjRedZoneAlign : uint64_t(ClRealignStack);
+  assert((Alignment & (Alignment - 1)) == 0);
+  uint64_t FrameAlignment = std::max(L.FrameAlignment, Alignment);
   Alloca->setAlignment(Align(FrameAlignment));
   return Alloca;
 }
@@ -3438,7 +3477,8 @@ void FunctionStackPoisoner::createDynamicAllocasInitStorage() {
   IRBuilder<> IRB(dyn_cast<Instruction>(FirstBB.begin()));
   DynamicAllocaLayout = IRB.CreateAlloca(IntptrTy, nullptr);
   IRB.CreateStore(Constant::getNullValue(IntptrTy), DynamicAllocaLayout);
-  DynamicAllocaLayout->setAlignment(Align(32));
+  DynamicAllocaLayout->setAlignment(
+      Align(ClEnableCjAsan ? kCjRedZoneAlign : 32));
 }
 
 void FunctionStackPoisoner::processDynamicAllocas() {
@@ -3632,7 +3672,7 @@ void FunctionStackPoisoner::processStaticAllocas() {
   bool DoStackMalloc =
       ASan.UseAfterReturn != AsanDetectStackUseAfterReturnMode::Never &&
       !ASan.CompileKernel && LocalStackSize <= kMaxStackMallocSize;
-  bool DoDynamicAlloca = ClDynamicAllocaStack;
+  bool DoDynamicAlloca = !ClEnableCjAsan && ClDynamicAllocaStack;
   // Don't do dynamic alloca or stack malloc if:
   // 1) There is inline asm: too often it makes assumptions on which registers
   //    are available.
