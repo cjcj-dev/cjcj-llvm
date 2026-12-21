@@ -39,8 +39,28 @@ llvm::parseStatepointDirectivesFromAttrs(AttributeList AS) {
   return Result;
 }
 
+// Pick the statepoint ID for a call that is about to be wrapped in a
+// gc.statepoint. The ID selects the special lowering for safepoint polls,
+// stack checks and the fast new-array path (X86/AArch64 MCInstLower).
 uint64_t llvm::getCJStatepointID(CallBase *Call) {
-  if (!Call || !GCStatepointInst::classof(Call))
-    return Cangjie::Default;
-  return cast<GCStatepointInst>(Call)->getID();
+  using namespace Cangjie;
+  if (!Call)
+    return CJStatepointID::Default;
+  if (auto *SP = dyn_cast<GCStatepointInst>(Call))
+    return SP->getID();
+
+  Function *Callee = Call->getCalledFunction();
+  if (!Callee)
+    return CJStatepointID::Default;
+
+  if (Callee->isCangjieSafePoint())
+    return CJStatepointID::Safepoint;
+
+  if (Callee->isCangjieStackCheck())
+    return CJStatepointID::StackCheck;
+
+  if (Call->getMetadata("fast_new_array"))
+    return CJStatepointID::NewArrayFast;
+
+  return CJStatepointID::Default;
 }
