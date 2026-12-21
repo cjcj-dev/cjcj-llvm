@@ -2185,12 +2185,22 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getAlignedCallFrameSize();
+  // Cangjie FFI stubs (CJ_MCC_C2NStub/N2CStub) copy the outgoing stack
+  // arguments themselves, so record the real argument area size on the callee
+  // before a sibcall clears NumBytes.
+  unsigned CallFrameSizeForCJFFI = NumBytes;
   if (IsSibcall)
     // This is a sibcall. The memory operands are available in caller's
     // own caller's stack.
     NumBytes = 0;
-  else if (ShouldGuaranteeTCO && canGuaranteeTCO(CallConv))
+  else if (ShouldGuaranteeTCO && canGuaranteeTCO(CallConv)) {
     NumBytes = GetAlignedArgumentStackSize(NumBytes, DAG);
+    CallFrameSizeForCJFFI = NumBytes;
+  }
+  if (auto *GANode = dyn_cast<GlobalAddressSDNode>(Callee.getNode()))
+    CCInfo.AddAlignedCallFrameSizeMetaDataForCJFFI(
+        const_cast<Function *>(dyn_cast<Function>(GANode->getGlobal())),
+        CallFrameSizeForCJFFI);
 
   // A sibcall is ABI-compatible and does not need to adjust the stack pointer.
   int FPDiff = 0;
