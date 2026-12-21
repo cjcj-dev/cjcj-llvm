@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "X86FrameLowering.h"
+#include "llvm/CodeGen/CangjieStackSizeCheck.h"
 #include "MCTargetDesc/X86MCTargetDesc.h"
 #include "X86.h"
 #include "X86InstrBuilder.h"
@@ -46,6 +47,7 @@ STATISTIC(NumFrameExtraProbe,
 STATISTIC(NumFunctionUsingPush2Pop2, "Number of functions using push2/pop2");
 
 using namespace llvm;
+namespace llvm { extern cl::opt<bool> CangjieJIT; }
 
 bool llvm::requireWinX64UnwindV3(const MachineFunction &MF) {
   const Function &Fn = MF.getFunction();
@@ -130,7 +132,9 @@ bool X86FrameLowering::hasFPImpl(const MachineFunction &MF) const {
           MF.getInfo<X86MachineFunctionInfo>()->hasPreallocatedCall() ||
           MF.callsUnwindInit() || MF.hasEHFunclets() || MF.callsEHReturn() ||
           MFI.hasStackMap() || MFI.hasPatchPoint() ||
-          (isWin64Prologue(MF) && MFI.hasCopyImplyingStackAdjustment()));
+          MF.getFunction().hasCangjieGC() ||
+          (isWin64Prologue(MF) && MFI.hasCopyImplyingStackAdjustment()) ||
+          CangjieJIT);
 }
 
 static unsigned getSUBriOpcode(bool IsLP64) {
@@ -250,8 +254,6 @@ void X86FrameLowering::emitSPUpdate(MachineBasicBlock &MBB,
                                     bool InEpilogue) const {
   bool isSub = NumBytes < 0;
   uint64_t Offset = isSub ? -NumBytes : NumBytes;
-  MachineInstr::MIFlag Flag =
-      isSub ? MachineInstr::FrameSetup : MachineInstr::FrameDestroy;
 
   if (!Uses64BitFramePtr && !isUInt<32>(Offset)) {
     // We're being asked to adjust a 32-bit stack pointer by 4 GiB or more.
@@ -262,6 +264,8 @@ void X86FrameLowering::emitSPUpdate(MachineBasicBlock &MBB,
   }
 
   MachineFunction &MF = *MBB.getParent();
+  bool CangjieFunc = MF.getFunction().hasCangjieGC();
+  MachineInstr::MIFlag Flag = (isSub || (CangjieFunc && !InEpilogue)) ? MachineInstr::FrameSetup : MachineInstr::FrameDestroy;
   const X86Subtarget &STI = MF.getSubtarget<X86Subtarget>();
   const X86TargetLowering &TLI = *STI.getTargetLowering();
   const bool EmitInlineStackProbe = TLI.hasInlineStackProbe(MF);
@@ -1617,10 +1621,20 @@ static bool isOpcodeRep(unsigned Opcode) {
   - for 32-bit code, substitute %e?? registers for %r??
 */
 
+const std::vector<MCPhysReg>
+X86FrameLowering::getArgRegs(const MachineFunction &MF) const {
+  if (isWin64Prologue(MF)) {
+    return { X86::RCX, X86::RDX, X86::R8, X86::R9 };
+  } else {
+    return { X86::RDI, X86::RSI, X86::RDX, X86::RCX, X86::R8, X86::R9 };
+  }
+}
+
 void X86FrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
   assert(&STI == &MF.getSubtarget<X86Subtarget>() &&
          "MF used frame lowering for wrong subtarget");
+
   MachineBasicBlock::iterator MBBI = MBB.begin();
   MachineFrameInfo &MFI = MF.getFrameInfo();
   const Function &Fn = MF.getFunction();
@@ -1816,6 +1830,8 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
   //        ELSE                        => DW_CFA_offset_extended
 
   uint64_t NumBytes = 0;
+  bool CangjieFunc = Fn.hasCangjieGC();
+  uint64_t FrameSize = 0;
   int stackGrowth = -SlotSize;
 
   // Find the funclet establisher parameter
@@ -1840,7 +1856,18 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     assert(MF.getRegInfo().isReserved(MachineFramePtr) && "FP reserved");
 
     // Calculate required stack adjustment.
-    uint64_t FrameSize = StackSize - SlotSize;
+    FrameSize = StackSize - SlotSize;
+    unsigned CJAdjustSize = 0;
+    if (STI.isTargetMachO()) {
+      // 2: Need 2 slotsize in macos: StorePC and .Lmethod_desc.xxx
+      CJAdjustSize = SlotSize * 2;
+    } else if (STI.isTargetLinux()) {
+      // For StorePC in Linux
+      CJAdjustSize = SlotSize;
+    }
+    if (!IsWin64Prologue && CangjieFunc) {
+      FrameSize -= CJAdjustSize;
+    }
     NumBytes =
         FrameSize - (X86FI->getCalleeSavedFrameSize() + TailCallArgReserveSize);
 
@@ -1968,6 +1995,11 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
               .addImm(0)
               .setMIFlag(MachineInstr::FrameSetup);
         }
+        if (CangjieFunc) {
+          // Use PUSHPC64 to store method info to stack slot.
+          // see PUSHPC64 in X86InstrCompiler.td.
+          BuildMI(MBB, MBBI, DL, TII.get(X86::PUSHPC64)).addImm(0);
+        }
       }
     }
   } else {
@@ -2076,6 +2108,8 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
 
   // Adjust stack pointer: ESP -= numbytes.
 
+  bool HasProcessSOFE = false;
+
   // Windows and cygwin/mingw require a prologue helper routine when allocating
   // more than 4K bytes on the stack.  Windows uses __chkstk and cygwin/mingw
   // uses __alloca.  __alloca and the 32-bit version of __chkstk will probe the
@@ -2102,6 +2136,9 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
 
     // Check whether EAX is livein for this block.
     bool isEAXAlive = isEAXLiveIn(MBB);
+
+    MBBI = preCJStackCheck(MF, MBBI, NumBytes, false);
+    HasProcessSOFE = true;
 
     if (isEAXAlive) {
       if (Is64Bit) {
@@ -2531,6 +2568,9 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
   unsigned TailCallArgReserveSize = -X86FI->getTCReturnAddrDelta();
   bool HasFP = hasFP(MF);
   uint64_t NumBytes = 0;
+  bool CangjieFunc = MF.getFunction().hasCangjieGC();
+  bool NeedCangjiePCSlot = CangjieFunc && !IsWin64Prologue;
+  unsigned CJSlotSize = STI.isTargetMachO() ? SlotSize * 2 : SlotSize;
 
   bool NeedsDwarfCFI = (!MF.getTarget().getTargetTriple().isOSDarwin() &&
                         !MF.getTarget().getTargetTriple().isOSWindows() &&
@@ -2572,7 +2612,9 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
     // Calculate required stack adjustment.
     uint64_t FrameSize = StackSize - SlotSize;
     NumBytes = FrameSize - CSSize - TailCallArgReserveSize;
-
+    if (NeedCangjiePCSlot) {
+      NumBytes -= CJSlotSize;
+    }
     // Callee-saved registers were pushed on stack before the stack was
     // realigned.
     if (TRI->hasStackRealignment(MF) && !IsWin64Prologue)
@@ -2589,6 +2631,9 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
   // AfterPop is the position to insert .cfi_restore.
   MachineBasicBlock::iterator AfterPop = MBBI;
   if (HasFP) {
+    if (NeedCangjiePCSlot) {
+      emitSPUpdate(MBB, MBBI, DL, CJSlotSize, true);
+    }
     if (X86FI->hasSwiftAsyncContext()) {
       // Discard the context.
       int64_t Offset = mergeSPAdd(MBB, MBBI, 16, true);
@@ -4840,4 +4885,21 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
       saveAndRestoreFPBPUsingSP(MF, &(*DefMI), &(*KillMI), SpillFP, SpillBP);
     }
   }
+}
+
+StackOffset X86FrameLowering::getFrameIndexRefForCJ(const MachineFunction &MF,
+                                                    int FI,
+                                                    Register &FrameReg) const {
+  if (MF.getTarget().getMCAsmInfo().usesWindowsCFI()) {
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    bool IsFixed = MFI.isFixedObjectIndex(FI);
+    if (TRI->hasBasePointer(MF))
+      FrameReg = IsFixed ? TRI->getFramePtr() : TRI->getBaseRegister();
+    else if (TRI->hasStackRealignment(MF))
+      FrameReg = IsFixed ? TRI->getFramePtr() : TRI->getStackRegister();
+    else
+      FrameReg = TRI->getFrameRegister(MF);
+    return StackOffset::getFixed(MFI.getObjectOffset(FI) - getOffsetOfLocalArea() + 8);
+  }
+  return getFrameIndexReference(MF, FI, FrameReg);
 }

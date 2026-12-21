@@ -3608,6 +3608,7 @@ MachineBasicBlock *AArch64TargetLowering::EmitInstrWithCustomInserter(
   case AArch64::F128CSEL:
     return EmitF128CSEL(MI, BB);
   case TargetOpcode::STATEPOINT:
+  case TargetOpcode::STATEPOINT_TAIL_CALL:
     // STATEPOINT is a pseudo instruction which has no implicit defs/uses
     // while bl call instruction (where statepoint will be lowered at the end)
     // has implicit def. This def is early-clobber as it will be set at
@@ -9006,6 +9007,8 @@ AArch64TargetLowering::CCAssignFnForReturn(CallingConv::ID CC) const {
   switch (CC) {
   default:
     return RetCC_AArch64_AAPCS;
+  case CallingConv::CangjieGC:
+    return RetCC_AArch64_Cangjie_GCCheck;
   case CallingConv::ARM64EC_Thunk_X64:
     return RetCC_AArch64_Arm64EC_Thunk;
   case CallingConv::CFGuard_Check:
@@ -10286,6 +10289,7 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getStackSize();
+  unsigned CallFrameSizeForCJFFI = NumBytes;
 
   if (IsSibCall) {
     // Since we're not changing the ABI to make this a tail call, the memory
@@ -10727,6 +10731,9 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
   const GlobalValue *CalledGlobal = nullptr;
   unsigned OpFlags = 0;
   if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee)) {
+    CCInfo.AddAlignedCallFrameSizeMetaDataForCJFFI(
+        const_cast<Function *>(dyn_cast<Function>(G->getGlobal())),
+        CallFrameSizeForCJFFI);
     CalledGlobal = G->getGlobal();
     OpFlags = Subtarget->classifyGlobalFunctionReference(CalledGlobal,
                                                          getTargetMachine());
@@ -35398,3 +35405,5 @@ SDValue AArch64TargetLowering::LowerFCANONICALIZE(SDValue Op,
   In = DAG.getNode(AArch64ISD::FMINNM_PRED, DL, ContainerVT, Pg, In, In);
   return convertFromScalableVector(DAG, VT, In);
 }
+
+bool llvm::AArch64TargetLowering::isCangjieGetFPStateInstr(unsigned) const { return false; }

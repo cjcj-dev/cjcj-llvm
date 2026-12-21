@@ -30,6 +30,7 @@ set(sources
   X86ArgumentStackSlotRebase.cpp
   X86AsmPrinter.cpp
   X86AvoidTrailingCall.cpp
+  CangjieX86MCInstLower.cpp
   X86CallFrameOptimization.cpp
   X86CallingConv.cpp
   X86CleanupLocalDynamicTLS.cpp

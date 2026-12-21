@@ -20,6 +20,7 @@
 #include "llvm/CodeGen/GlobalISel/InstructionSelector.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/PassRegistry.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Support/CodeGen.h"
 
 namespace llvm {
@@ -34,6 +35,9 @@ ModulePass *createWebAssemblyAddMissingPrototypes();
 ModulePass *createWebAssemblyFixFunctionBitcasts();
 FunctionPass *createWebAssemblyOptimizeReturned();
 FunctionPass *createWebAssemblyRefTypeMem2Local();
+FunctionPass *createWebAssemblyCJLowerLandingPads();
+FunctionPass *createWebAssemblyCJLowerForeignInvokes();
+namespace WebAssembly { inline bool isCJWasmEHTriple(const Triple &TT) { return TT.getArch() == Triple::wasm32 && (TT.isOSWASI() || TT.getOS() == Triple::UnknownOS); } }
 FunctionPass *createWebAssemblyReduceToAnyAllTrue(WebAssemblyTargetMachine &TM);
 
 // GlobalISel
@@ -110,6 +114,8 @@ void initializeWebAssemblyRegNumberingPass(PassRegistry &);
 void initializeWebAssemblyRegStackifyPass(PassRegistry &);
 void initializeWebAssemblyReplacePhysRegsPass(PassRegistry &);
 void initializeWebAssemblySetP2AlignOperandsPass(PassRegistry &);
+void initializeWebAssemblyCJLowerLandingPadsPass(PassRegistry &);
+void initializeWebAssemblyCJLowerForeignInvokesPass(PassRegistry &);
 
 namespace WebAssembly {
 enum TargetIndex {

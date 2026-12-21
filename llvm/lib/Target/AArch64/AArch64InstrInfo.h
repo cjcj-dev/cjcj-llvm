@@ -25,6 +25,7 @@
 namespace llvm {
 
 class AArch64Subtarget;
+class MDString;
 
 static const MachineMemOperand::Flags MOSuppressPair =
     MachineMemOperand::MOTargetFlag1;
@@ -183,6 +184,9 @@ class AArch64InstrInfo final : public AArch64GenInstrInfo {
 
 public:
   explicit AArch64InstrInfo(const AArch64Subtarget &STI);
+
+  static const MDString *getCJReturnPollDescriptorPackage(
+      const MachineFunction &MF);
 
   /// getRegisterInfo - TargetInstrInfo is a superset of MRegister info.  As
   /// such, whenever a client has an instance of instruction info, it should

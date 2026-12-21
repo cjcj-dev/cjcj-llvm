@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "X86RegisterInfo.h"
+#include "llvm/MC/MCAsmInfo.h"
 #include "X86FrameLowering.h"
 #include "X86MachineFunctionInfo.h"
 #include "X86Subtarget.h"
@@ -541,6 +542,16 @@ const uint32_t *X86RegisterInfo::getDarwinTLSCallPreservedMask() const {
 BitVector X86RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());
   const X86FrameLowering *TFI = getFrameLowering(MF);
+
+  if (MF.getFunction().hasCangjieGC() ||
+      MF.getFunction().hasFnAttribute("pkg_c_wrapper")) {
+    Reserved.set(X86::R15B);
+    Reserved.set(X86::R15BH);
+    Reserved.set(X86::R15WH);
+    Reserved.set(X86::R15W);
+    Reserved.set(X86::R15D);
+    Reserved.set(X86::R15);
+  }
 
   // Set the floating point control register as reserved.
   Reserved.set(X86::FPCW);
@@ -1297,4 +1308,12 @@ bool X86RegisterInfo::isNonRex2RegClass(const TargetRegisterClass *RC) const {
   case X86::GR64_with_sub_16bit_in_GR16_NOREX2RegClassID:
     return true;
   }
+}
+
+
+const std::vector<MCPhysReg>
+X86RegisterInfo::getArgRegs(const MachineFunction &MF) const {
+  if (MF.getTarget().getMCAsmInfo().usesWindowsCFI())
+    return {X86::RCX, X86::RDX, X86::R8, X86::R9};
+  return {X86::RDI, X86::RSI, X86::RDX, X86::RCX, X86::R8, X86::R9};
 }

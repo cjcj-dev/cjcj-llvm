@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AArch64.h"
+#include "llvm/CodeGen/CJMetadata.h"
 #include "AArch64MCInstLower.h"
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64RegisterInfo.h"
@@ -47,6 +48,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Mangler.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -96,6 +98,9 @@ namespace {
 class AArch64AsmPrinter : public AsmPrinter {
   AArch64MCInstLower MCInstLowering;
   FaultMaps FM;
+  StackMaps SM;
+  CJMetadataInfo CMI;
+  bool EnableSafepointOutline = false;
   const AArch64Subtarget *STI;
   bool ShouldEmitWeakSwiftAsyncExtendedFramePointerFlags = false;
   bool PtrauthInitFini = false;
@@ -113,7 +118,7 @@ public:
 
   AArch64AsmPrinter(TargetMachine &TM, std::unique_ptr<MCStreamer> Streamer)
       : AsmPrinter(TM, std::move(Streamer), ID),
-        MCInstLowering(OutContext, *this), FM(*this) {}
+        MCInstLowering(OutContext, *this), FM(*this), SM(*this), CMI(*this, SM) {}
 
   StringRef getPassName() const override { return "AArch64 Assembly Printer"; }
 
@@ -164,6 +169,7 @@ public:
   void LowerKCFI_CHECK(const MachineInstr &MI);
   void LowerHWASAN_CHECK_MEMACCESS(const MachineInstr &MI);
   void emitHwasanMemaccessSymbols(Module &M);
+  void emitCJReturnPollStubs() {}
 
   void emitSled(const MachineInstr &MI, SledKind Kind);
 
@@ -1097,6 +1103,8 @@ void AArch64AsmPrinter::emitEndOfAsmFile(Module &M) {
                                            MCSA_ELF_TypeFunction);
   }
 
+  emitCJMetadataInfo(CMI, M);
+
   // Emit stack and fault map information.
   FM.serializeToFaultMapSection();
 
@@ -1150,6 +1158,17 @@ void AArch64AsmPrinter::emitLOHs() {
 }
 
 void AArch64AsmPrinter::emitFunctionBodyEnd() {
+  emitCJReturnPollStubs();
+  if (EnableSafepointOutline && MF && MF->getFunction().hasCangjieGC()) {
+    bool HasSafepoint = false;
+    for (const MachineBasicBlock &MBB : *MF)
+      for (const MachineInstr &MI : MBB)
+        if (isStatepointOpcode(MI.getOpcode()) &&
+            StatepointOpers(&MI).getID() == Cangjie::CJStatepointID::Safepoint)
+          HasSafepoint = true;
+    if (HasSafepoint)
+      emitCJSafepointOutlineStub();
+  }
   if (!AArch64FI->getLOHRelated().empty())
     emitLOHs();
 }
@@ -3242,6 +3261,9 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
 
+  if (tryEmitCangjieSpecificCall(MI))
+    return;
+
   if (MI->getOpcode() == AArch64::ADRP) {
     for (auto &Opd : MI->operands()) {
       if (Opd.isSymbol() && StringRef(Opd.getSymbolName()) ==
@@ -3705,6 +3727,7 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return LowerPATCHPOINT(*OutStreamer, SM, *MI);
 
   case TargetOpcode::STATEPOINT:
+  case TargetOpcode::STATEPOINT_TAIL_CALL:
     return LowerSTATEPOINT(*OutStreamer, SM, *MI);
 
   case TargetOpcode::FAULTING_OP:

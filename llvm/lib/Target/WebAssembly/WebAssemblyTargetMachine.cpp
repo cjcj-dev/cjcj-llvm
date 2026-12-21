@@ -139,10 +139,18 @@ using WebAssembly::WasmEnableEmEH;
 using WebAssembly::WasmEnableEmSjLj;
 using WebAssembly::WasmEnableSjLj;
 
+static bool useDefaultCangjieEH(const Triple &TT) {
+  return WebAssembly::isCJWasmEHTriple(TT) &&
+         WebAssembly::WasmEnableEH.getNumOccurrences() == 0 &&
+         !WasmEnableEmEH && !WasmEnableEmSjLj && !WasmEnableSjLj;
+}
+
 static void basicCheckForEHAndSjLj(TargetMachine *TM) {
+  const bool EnableEH = WasmEnableEH ||
+                        useDefaultCangjieEH(TM->getTargetTriple());
 
   // You can't enable two modes of EH at the same time
-  if (WasmEnableEmEH && WasmEnableEH)
+  if (WasmEnableEmEH && EnableEH)
     report_fatal_error(
         "-enable-emscripten-cxx-exceptions not allowed with -wasm-enable-eh");
   // You can't enable two modes of SjLj at the same time
@@ -168,13 +176,13 @@ static void basicCheckForEHAndSjLj(TargetMachine *TM) {
   if (WasmEnableEmEH && TM->Options.ExceptionModel == ExceptionHandling::Wasm)
     report_fatal_error("-exception-model=wasm not allowed with "
                        "-enable-emscripten-cxx-exceptions");
-  if (WasmEnableEH && TM->Options.ExceptionModel != ExceptionHandling::Wasm)
+  if (EnableEH && TM->Options.ExceptionModel != ExceptionHandling::Wasm)
     report_fatal_error(
         "-wasm-enable-eh only allowed with -exception-model=wasm");
   if (WasmEnableSjLj && TM->Options.ExceptionModel != ExceptionHandling::Wasm)
     report_fatal_error(
         "-wasm-enable-sjlj only allowed with -exception-model=wasm");
-  if ((!WasmEnableEH && !WasmEnableSjLj) &&
+  if ((!EnableEH && !WasmEnableSjLj) &&
       TM->Options.ExceptionModel == ExceptionHandling::Wasm)
     report_fatal_error(
         "-exception-model=wasm only allowed with at least one of "
@@ -205,6 +213,10 @@ WebAssemblyTargetMachine::WebAssemblyTargetMachine(
   // necessary.
   this->Options.TrapUnreachable = true;
   this->Options.NoTrapAfterNoreturn = false;
+
+  if (useDefaultCangjieEH(TT) &&
+      this->Options.ExceptionModel == ExceptionHandling::None)
+    this->Options.ExceptionModel = ExceptionHandling::Wasm;
 
   // WebAssembly treats each function as an independent unit. Force
   // -ffunction-sections, effectively, so that we can emit them independently.
@@ -499,13 +511,22 @@ void WebAssemblyPassConfig::addIRPasses() {
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createWebAssemblyOptimizeReturned());
 
+  const bool EnableCJWasmEH =
+      (WasmEnableEH || useDefaultCangjieEH(TM->getTargetTriple())) &&
+      WebAssembly::isCJWasmEHTriple(TM->getTargetTriple());
+  if (EnableCJWasmEH) {
+    addPass(createWebAssemblyCJLowerLandingPads());
+    addPass(createWebAssemblyCJLowerForeignInvokes());
+    addPass(createUnreachableBlockEliminationPass());
+  }
+
   // If exception handling is not enabled and setjmp/longjmp handling is
   // enabled, we lower invokes into calls and delete unreachable landingpad
   // blocks. Lowering invokes when there is no EH support is done in
   // TargetPassConfig::addPassesToHandleExceptions, but that runs after these IR
   // passes and Emscripten SjLj handling expects all invokes to be lowered
   // before.
-  if (!WasmEnableEmEH && !WasmEnableEH) {
+  if (!WasmEnableEmEH && !EnableCJWasmEH && !WasmEnableEH) {
     addPass(createLowerInvokePass());
     // The lower invoke pass may create unreachable code. Remove it in order not
     // to process dead blocks in setjmp/longjmp handling.

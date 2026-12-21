@@ -28,6 +28,9 @@ class AArch64RegisterInfo final : public AArch64GenRegisterInfo {
   const Triple &TT;
 
 public:
+  MCPhysReg getX8Register() const;
+  const std::vector<MCPhysReg>
+  getArgRegs(const MachineFunction &MF) const;
   AArch64RegisterInfo(const Triple &TT, unsigned HwMode);
 
   // FIXME: This should be tablegen'd like getDwarfRegNum is

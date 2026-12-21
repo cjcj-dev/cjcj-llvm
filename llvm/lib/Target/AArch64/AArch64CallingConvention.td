@@ -701,6 +701,17 @@ def CSR_AArch64_AAPCS_SwiftTail
 // case)
 def CSR_AArch64_AAPCS_ThisReturn : CalleeSavedRegs<(add CSR_AArch64_AAPCS, X0)>;
 
+let Entry = 1 in
+def RetCC_AArch64_Cangjie_GCCheck : CallingConv<[
+  CCIfType<[i32], CCAssignToReg<[W9]>>,
+  CCIfType<[i64], CCAssignToReg<[X9]>>
+]>;
+
+def CSR_AArch64_CangjieGC
+    : CalleeSavedRegs<(add (sequence "X%u", 0, 8),
+                           (sequence "X%u", 10, 28), FP, LR, SP,
+                           (sequence "Q%u", 0, 31))>;
+
 def CSR_AArch64_AAPCS_SwiftError
     : CalleeSavedRegs<(sub CSR_AArch64_AAPCS, X21)>;
 

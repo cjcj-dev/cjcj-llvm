@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AArch64InstrInfo.h"
+#include "llvm/IR/Metadata.h"
 #include "AArch64ExpandImm.h"
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64PointerAuth.h"
@@ -63,6 +64,12 @@
 #include <utility>
 
 using namespace llvm;
+
+const MDString *AArch64InstrInfo::getCJReturnPollDescriptorPackage(
+    const MachineFunction &MF) {
+  return dyn_cast_or_null<MDString>(
+      MF.getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID"));
+}
 
 #define GET_INSTRINFO_CTOR_DTOR
 #include "AArch64GenInstrInfo.inc"

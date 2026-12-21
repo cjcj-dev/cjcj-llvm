@@ -56,7 +56,7 @@ using namespace llvm;
 
 X86AsmPrinter::X86AsmPrinter(TargetMachine &TM,
                              std::unique_ptr<MCStreamer> Streamer)
-    : AsmPrinter(TM, std::move(Streamer), ID), FM(*this) {
+    : AsmPrinter(TM, std::move(Streamer), ID), FM(*this), SM(*this), CMI(*this, SM) {
   GetPSI = [this](Module &M) -> ProfileSummaryInfo * {
     if (auto *PSIW = getAnalysisIfAvailable<ProfileSummaryInfoWrapperPass>())
       return &PSIW->getPSI();
@@ -109,6 +109,8 @@ bool X86AsmPrinter::runOnMachineFunction(MachineFunction &MF) {
   // Emit the XRay table for this function.
   emitXRayTable();
 
+  CMI.recordCurrentFunc();
+
   EmitFPOData = false;
 
   IndCSPrefix = false;
@@ -128,6 +130,7 @@ void X86AsmPrinter::emitFunctionBodyStart() {
 }
 
 void X86AsmPrinter::emitFunctionBodyEnd() {
+  emitCJReturnPollStubs();
   if (EmitFPOData) {
     auto *XTS =
         static_cast<X86TargetStreamer *>(OutStreamer->getTargetStreamer());
@@ -1066,6 +1069,7 @@ void X86AsmPrinter::emitEndOfAsmFile(Module &M) {
     // Mach-O uses non-lazy symbol stubs to encode per-TU information into
     // global table for symbol lookup.
     emitNonLazyStubs(MMI, *OutStreamer);
+    emitCJMetadataInfo(CMI, M);
 
     // Emit fault map information.
     FM.serializeToFaultMapSection();
@@ -1124,9 +1128,11 @@ void X86AsmPrinter::emitEndOfAsmFile(Module &M) {
           (TT.getArch() == Triple::x86) ? "__fltused" : "_fltused";
       MCSymbol *S = MMI->getContext().getOrCreateSymbol(SymbolName);
       OutStreamer->emitSymbolAttribute(S, MCSA_Global);
+      emitCJMetadataInfo(CMI, M);
       return;
     }
   } else if (TT.isOSBinFormatELF()) {
+    emitCJMetadataInfo(CMI, M);
     FM.serializeToFaultMapSection();
   }
 

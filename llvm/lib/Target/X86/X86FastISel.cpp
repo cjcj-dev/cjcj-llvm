@@ -327,6 +327,12 @@ bool X86FastISel::X86FastEmitLoad(MVT VT, X86AddressMode &AM,
   bool HasAVX512 = Subtarget->hasAVX512();
   bool HasVLX = Subtarget->hasVLX();
   bool IsNonTemporal = MMO && MMO->isNonTemporal();
+  if (!Subtarget->getRegisterInfo()->canRealignStack(*FuncInfo.MF)) {
+    unsigned MaxStackAlign =
+        Subtarget->getFrameLowering()->getStackAlign().value();
+    if (Alignment > MaxStackAlign)
+      Alignment = MaxStackAlign;
+  }
 
   // Treat i1 loads the same as i8 loads. Masking will be done when storing.
   if (VT == MVT::i1)
@@ -488,6 +494,11 @@ bool X86FastISel::X86FastEmitStore(EVT VT, Register ValReg, X86AddressMode &AM,
   bool HasAVX512 = Subtarget->hasAVX512();
   bool HasVLX = Subtarget->hasVLX();
   bool IsNonTemporal = MMO && MMO->isNonTemporal();
+  if (Aligned && !Subtarget->getRegisterInfo()->canRealignStack(*FuncInfo.MF) &&
+      VT.getStoreSize() >
+          Subtarget->getFrameLowering()->getStackAlign().value()) {
+    Aligned = false;
+  }
 
   // Get opcode and regclass of the output for the given store instruction.
   unsigned Opc = 0;
@@ -1298,6 +1309,14 @@ bool X86FastISel::X86SelectRet(const Instruction *I) {
   }
   for (Register Reg : RetRegs)
     MIB.addReg(Reg, RegState::Implicit);
+  if (F.hasCangjieGC() && Ret->getNumOperands() == 1) {
+    if (auto *PT = dyn_cast<PointerType>(Ret->getOperand(0)->getType())) {
+      if (PT->getAddressSpace() == 1) {
+        for (Register Reg : RetRegs)
+          FuncInfo.MF->addCJReturnRootReg(Reg);
+      }
+    }
+  }
   return true;
 }
 
@@ -3344,6 +3363,11 @@ bool X86FastISel::fastLowerCall(CallLoweringInfo &CLI) {
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getAlignedCallFrameSize();
+  // Cangjie needs frame information for Cangjie FFI stubs.
+  if (Callee) {
+    CCInfo.AddAlignedCallFrameSizeMetaDataForCJFFI(
+        const_cast<Function *>(dyn_cast<Function>(Callee)), NumBytes);
+  }
 
   // Issue CALLSEQ_START
   unsigned AdjStackDown = TII.getCallFrameSetupOpcode();

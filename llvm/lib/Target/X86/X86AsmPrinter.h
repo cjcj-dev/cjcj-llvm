@@ -10,6 +10,8 @@
 #define LLVM_LIB_TARGET_X86_X86ASMPRINTER_H
 
 #include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/CJMetadata.h"
+#include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/FaultMaps.h"
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/Passes/CodeGenPassBuilder.h"
@@ -32,6 +34,8 @@ public:
 private:
   const X86Subtarget *Subtarget = nullptr;
   FaultMaps FM;
+  StackMaps SM;
+  CJMetadataInfo CMI;
   std::unique_ptr<MCCodeEmitter> CodeEmitter;
   bool EmitFPOData = false;
   bool ShouldEmitWeakSwiftAsyncExtendedFramePointerFlags = false;
@@ -172,6 +176,17 @@ public:
 
   void emitEndOfAsmFile(Module &M) override;
 
+  void emitStackCmp(const MachineInstr &MI);
+  void emitCJStackCheck(const MachineInstr &MI) override;
+  int emitSOFECall(const MachineInstr &MI) override;
+  int emitStackGrow(const MachineInstr &MI) override;
+  void emitCJSafepointInlineCheck(const MachineInstr &MI);
+  void emitCJReturnPoll();
+  void emitCJReturnPollStubs();
+  int emitCJSafepointInlineCall(unsigned Index) override;
+  void emitMetadataAddress() override;
+  void tryDoAdaptionForFP16InCJ(const MachineInstr *MI, bool &IsTruncToFP16, bool IsWindows);
+  void reloadSPForEpilogue(MachineFunction &MF) override;
   void emitInstruction(const MachineInstr *MI) override;
 
   void emitInlineAsmEnd(const MCSubtargetInfo &StartInfo,
@@ -200,7 +215,19 @@ public:
   bool shouldEmitWeakSwiftAsyncExtendedFramePointerFlags() const override {
     return ShouldEmitWeakSwiftAsyncExtendedFramePointerFlags;
   }
+  void emitGetCJTLSData(int64_t Offset);
+  void emitCJSafepointOutlineStub() override;
 
+private:
+  void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *, const MachineOperand &, unsigned) override;
+  void extendStackAndInsertFFIInfoForJmp(MCInst &, unsigned);
+  void emitMccNewObjectForCopyGC(MCInst &);
+  void emitMccNewObjectFastPath(const MachineInstr *, const MachineOperand &, unsigned) override;
+  void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) override;
+  void emitCJThrowException(const MachineInstr *, const MachineOperand &, unsigned) override;
+  void emitGetCJThreadId() override;
+
+public:
   std::function<ProfileSummaryInfo *(Module &)> GetPSI;
   std::function<const StaticDataProfileInfo *(Module &)> GetSDPI;
 };

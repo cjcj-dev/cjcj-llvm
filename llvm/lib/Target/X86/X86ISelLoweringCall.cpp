@@ -2174,8 +2174,14 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     report_fatal_error("failed to perform tail call elimination on a call "
                        "site marked musttail");
 
-  assert(!(isVarArg && canGuaranteeTCO(CallConv)) &&
-         "Var args not supported with calling convention fastcc, ghc or hipe");
+  // Cangjie-generated vararg calls can carry a tail-call-capable calling
+  // convention. They still need ordinary call lowering, since the guaranteed
+  // TCO path has no vararg ABI. Disable that path instead of tripping the
+  // generic LLVM assertion.
+  if (isVarArg && canGuaranteeTCO(CallConv)) {
+    ShouldGuaranteeTCO = false;
+    isTailCall = false;
+  }
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getAlignedCallFrameSize();

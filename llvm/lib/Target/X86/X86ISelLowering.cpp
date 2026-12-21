@@ -19979,6 +19979,8 @@ static SDValue LowerToTLSExecModel(GlobalAddressSDNode *GA, SelectionDAG &DAG,
   // Most TLS accesses are not RIP relative, even on x86-64.  One exception is
   // initialexec.
   unsigned WrapperKind = X86ISD::Wrapper;
+  if ((GA->getGlobal()->getName().compare("mutatorInfo") == 0))
+    model = TLSModel::LocalExec;
   if (model == TLSModel::LocalExec) {
     OperandFlags = is64Bit ? X86II::MO_TPOFF : X86II::MO_NTPOFF;
   } else if (model == TLSModel::InitialExec) {
@@ -20016,8 +20018,40 @@ static SDValue LowerToTLSExecModel(GlobalAddressSDNode *GA, SelectionDAG &DAG,
   return DAG.getNode(ISD::ADD, dl, PtrVT, ThreadPointer, Offset);
 }
 
-SDValue
-X86TargetLowering::LowerGlobalTLSAddress(SDValue Op, SelectionDAG &DAG) const {
+static SDValue
+LowerToTLSGeneralDynamicModelCJMutator(const GlobalAddressSDNode *GA,
+                                       SelectionDAG &DAG, const EVT PtrVT) {
+  SDLoc dl(GA);
+  Value *Ptr = Constant::getNullValue(PointerType::get(*DAG.getContext(),
+                                                       257)); // 64 bit %fs
+  SDValue ThreadPointer =
+      DAG.getLoad(PtrVT, dl, DAG.getEntryNode(), DAG.getIntPtrConstant(0, dl),
+                  MachinePointerInfo(Ptr));
+  // -16 for mutatorInfo total size.
+  SDValue Offset = DAG.getConstant(0xfffffffffffffff0, dl, PtrVT);
+
+  return DAG.getNode(ISD::ADD, dl, PtrVT, ThreadPointer, Offset);
+}
+
+static SDValue LowerToTLSGeneralDynamicModel(const X86Subtarget &Subtarget,
+                                             const GlobalValue *GV,
+                                             GlobalAddressSDNode *GA,
+                                             SelectionDAG &DAG,
+                                             const EVT PtrVT) {
+  if (Subtarget.is64Bit()) {
+    if (GV->getName().compare("mutatorInfo") == 0) {
+      return LowerToTLSGeneralDynamicModelCJMutator(GA, DAG, PtrVT);
+    }
+    if (Subtarget.isTarget64BitLP64()) {
+      return LowerToTLSGeneralDynamicModel64(GA, DAG, PtrVT);
+    }
+    return LowerToTLSGeneralDynamicModelX32(GA, DAG, PtrVT);
+  }
+  return LowerToTLSGeneralDynamicModel32(GA, DAG, PtrVT);
+}
+
+SDValue X86TargetLowering::LowerGlobalTLSAddress(SDValue Op,
+                                                 SelectionDAG &DAG) const {
 
   GlobalAddressSDNode *GA = cast<GlobalAddressSDNode>(Op);
 
@@ -22658,6 +22692,23 @@ X86TargetLowering::LowerFP_TO_INT_SAT(SDValue Op, SelectionDAG &DAG) const {
 
   // Result of direct conversion, which may be selected away.
   SDValue FpToInt = DAG.getNode(FpToIntOpcode, dl, TmpVT, Src);
+
+  // In Cangjie numeric loops the two separate selects below can turn into
+  // two branches per conversion. For a full-width signed result CVTT already
+  // returns INT_MIN on negative overflow. Compare once with the rounded-down
+  // maximum: above selects INT_MAX, unordered selects zero. The two different
+  // conditions share EFLAGS and must both survive CMOV conversion.
+  if (IsSigned && SatWidth == TmpWidth && DstVT == MVT::i64 &&
+      (SrcVT == MVT::f32 || SrcVT == MVT::f64) &&
+      DAG.getMachineFunction().getFunction().hasCangjieGC()) {
+    SDValue Flags = DAG.getNode(X86ISD::FCMP, dl, MVT::i32, Src, MaxFloatNode);
+    SDValue Above = DAG.getTargetConstant(X86::COND_A, dl, MVT::i8);
+    SDValue Unordered = DAG.getTargetConstant(X86::COND_P, dl, MVT::i8);
+    SDValue Clamped =
+        DAG.getNode(X86ISD::CMOV, dl, DstVT, FpToInt, MaxIntNode, Above, Flags);
+    return DAG.getNode(X86ISD::CMOV, dl, DstVT, Clamped,
+                       DAG.getConstant(0, dl, DstVT), Unordered, Flags);
+  }
 
   if (DstVT != TmpVT) {
     // NaN will become INDVAL, with the top bit set and the rest zero.
@@ -55547,6 +55598,48 @@ static SDValue combineFaddCFmul(SDNode *N, SelectionDAG &DAG,
   SDValue CFmul =
       DAG.getNode(NewOp, SDLoc(N), CVT, MulOp0, MulOp1, FAddOp1, N->getFlags());
   return DAG.getBitcast(VT, CFmul);
+}
+
+// A factor-two unroll of a sum of quotients exposes independent divisions,
+// even when the additions must stay in source order. Form DIVPD while
+// leaving the reduction scalar. Require adjacent loads so one side of the
+// divide can be packed without another shuffle.
+static SDValue combineOrderedDivisions(SDNode *N, SelectionDAG &DAG,
+                                       const X86Subtarget &Subtarget) {
+  if (N->getValueType(0) != MVT::f64 || !Subtarget.hasSSE2() ||
+      !Subtarget.is64Bit())
+    return SDValue();
+  SDValue Sum = N->getOperand(0), Hi = N->getOperand(1);
+  if (Sum.getOpcode() != ISD::FADD || Hi.getOpcode() != ISD::FDIV ||
+      !Sum.hasOneUse() || !Hi.hasOneUse())
+    return SDValue();
+  SDValue Lo = Sum.getOperand(1);
+  const Function &F = DAG.getMachineFunction().getFunction();
+  if (Lo.getOpcode() != ISD::FDIV || !Lo.hasOneUse() || !F.hasCangjieGC() ||
+      F.hasOptSize() || F.hasFnAttribute(Attribute::NoImplicitFloat) ||
+      F.hasFnAttribute(Attribute::StrictFP) ||
+      !DAG.getTargetLoweringInfo().isOperationLegal(ISD::FDIV, MVT::v2f64))
+    return SDValue();
+  auto *A = dyn_cast<LoadSDNode>(Lo.getOperand(0));
+  auto *B = dyn_cast<LoadSDNode>(Hi.getOperand(0));
+  if (!A || !B || !A->isSimple() || A->getMemoryVT() != MVT::f64 ||
+      B->getMemoryVT() != MVT::f64 ||
+      !DAG.areNonVolatileConsecutiveLoads(B, A, 8, 1))
+    return SDValue();
+
+  SDLoc DL(N);
+  auto Pack = [&](unsigned Idx) {
+    return DAG.getBuildVector(MVT::v2f64, DL,
+                              {Lo.getOperand(Idx), Hi.getOperand(Idx)});
+  };
+  SDValue Div = DAG.getNode(ISD::FDIV, DL, MVT::v2f64, Pack(0), Pack(1));
+  auto Lane = [&](unsigned Idx) {
+    return DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, MVT::f64, Div,
+                       DAG.getVectorIdxConstant(Idx, DL));
+  };
+  SDValue Partial = DAG.getNode(ISD::FADD, SDLoc(Sum), MVT::f64,
+                                Sum.getOperand(0), Lane(0), Sum->getFlags());
+  return DAG.getNode(ISD::FADD, DL, MVT::f64, Partial, Lane(1), N->getFlags());
 }
 
 /// Do target-specific dag combines on floating-point adds/subs.

@@ -32,8 +32,12 @@
 #include "llvm/CodeGen/MachineModuleInfoImpls.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/StackMaps.h"
+#include "llvm/CodeGen/CangjieRuntimeLayout.h"
+#include "llvm/CodeGen/CangjieTLABLayout.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Mangler.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -49,12 +53,17 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/Target/TargetMachine.h"
+#include "../../CodeGen/CJGCState.h"
 #include "llvm/Transforms/CFGuard.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizerCommon.h"
 #include <string>
 
 using namespace llvm;
+
+namespace llvm {
+extern cl::opt<bool> EnableSafepointOutline;
+}
 
 static cl::opt<bool> EnableBranchHint("enable-branch-hint",
                                       cl::desc("Enable branch hint."),
@@ -790,34 +799,138 @@ static void emitX86Nops(MCStreamer &OS, unsigned NumBytes,
   }
 }
 
+// movq Offset(%r15), %rax
+
+
+
+
+//   subq   numbytes, %rsp
+//   movq  40(%r15), %rax    # stack.check
+//   cmpq  %rax, %rsp
+//   jbe   .Lstack.overflow:
+// .Lstack.check.end:
+
+
+// .Lsofe.end.xxx:
+//   addq    $AddSize, %rsp
+//   callq   CJ_MCC_ThrowStackOverflowError
+
+
+// .Lstack.overflow:
+//   addq   numbytes, %rsp
+//   mov    allocabytes, %rax
+//   callq  CJ_MCC_StackGrowStub
+// .LTemp
+//   subq   numbytes, %rsp
+//   jmp    .Lstack.check.end
+
+
+// load tls data
+//   testq  $1, %rax
+//   jne    Label
+
+
+
+
+
+
+// mov  CJ_MCC_HandleSafepoint.CJStubGV(%rip), %r9
+// call %r9
+// jmp  Label1
+int X86AsmPrinter::emitCJSafepointInlineCall(unsigned Index) {
+  auto *AddrGV = MF->getFunction().getParent()->getGlobalVariable(
+      "CJ_MCC_HandleSafepoint.CJStubGV", true);
+  MachineOperand MOAddr = MachineOperand::CreateGA(AddrGV, 0);
+  X86MCInstLower MCInstLowering(*MF, *this);
+  const MCSymbolRefExpr *Sym = MCSymbolRefExpr::create(
+      MCInstLowering.GetSymbolFromOperand(MOAddr), OutStreamer->getContext());
+  auto SS = SafepointStackMap[Index];
+  MCSymbol *MILabel = std::get<1>(SS);
+  MCSymbol *MILabel1 = std::get<2>(SS);
+  OutStreamer->emitLabel(MILabel);
+
+  MCInst MovGVToRAX = MCInstBuilder(X86::MOV64rm)
+                          .addReg(X86::RAX)
+                          .addReg(X86::RIP)
+                          .addImm(1)
+                          .addReg(0)
+                          .addExpr(Sym)
+                          .addReg(0);
+  OutStreamer->emitInstruction(MovGVToRAX, getSubtargetInfo());
+  MCInst CallSafepointInst;
+  CallSafepointInst.setOpcode(X86::CALL64r);
+  CallSafepointInst.addOperand(MCOperand::createReg(X86::RAX));
+  OutStreamer->emitInstruction(CallSafepointInst, getSubtargetInfo());
+  SM.recordCJStackMap(*std::get<0>(SS), true);
+
+  const MCSymbolRefExpr *MILabelExpr =
+      MCSymbolRefExpr::create(MILabel1, OutContext);
+  MCInst JccInst;
+  JccInst.setOpcode(X86::JMP_1);
+  JccInst.addOperand(MCOperand::createExpr(MILabelExpr));
+  OutStreamer->emitInstruction(JccInst, getSubtargetInfo());
+  // 3: instruction nums.
+  return 3;
+}
+
+
+
 void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
                                     X86MCInstLower &MCIL) {
   assert(Subtarget->is64Bit() && "Statepoint currently only supports X86-64");
 
   NoAutoPaddingScope NoPadScope(*OutStreamer);
-
   StatepointOpers SOpers(&MI);
+  const bool IsTailCallStatepoint =
+      MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL;
+  // Lower call target and choose correct opcode
+  const MachineOperand &CallTarget = SOpers.getCallTarget();
+  if (MF->getFunction().hasCangjieGC()) {
+    uint64_t ID = SOpers.getID();
+    // `call CJ_MCC_HandleSafepoint` in cangjie function.
+    if (!EnableSafepointOutline && ID == Cangjie::CJStatepointID::Safepoint) {
+      emitCJSafepointInlineCheck(MI);
+      return;
+    }
+    if (ID == Cangjie::CJStatepointID::StackCheck) {
+      emitCJStackCheck(MI);
+      return;
+    }
+    if (ID == Cangjie::CJStatepointID::NewArrayFast) {
+      emitCJNewArrayFastPath(MI, CallTarget);
+      return;
+    }
+  }
+
   if (unsigned PatchBytes = SOpers.getNumPatchBytes()) {
+    assert(!IsTailCallStatepoint &&
+           "tail call statepoint cannot request patch bytes");
     emitX86Nops(*OutStreamer, PatchBytes, Subtarget);
   } else {
-    // Lower call target and choose correct opcode
-    const MachineOperand &CallTarget = SOpers.getCallTarget();
     MCOperand CallTargetMCOp;
     unsigned CallOpcode;
     switch (CallTarget.getType()) {
     case MachineOperand::MO_GlobalAddress:
-    case MachineOperand::MO_ExternalSymbol:
+    case MachineOperand::MO_ExternalSymbol: {
       CallTargetMCOp = MCIL.LowerSymbolOperand(
           CallTarget, MCIL.GetSymbolFromOperand(CallTarget));
-      CallOpcode = X86::CALL64pcrel32;
+      CallOpcode =
+          IsTailCallStatepoint ? X86::TAILJMPd64 : X86::CALL64pcrel32;
+      if (tryEmitCangjieSpecificCallByMOSym(&MI, CallTarget, CallOpcode)) {
+        return;
+      }
+      CallOpcode = IsTailCallStatepoint ? convertTailJumpOpcode(CallOpcode)
+                                        : CallOpcode;
       // Currently, we only support relative addressing with statepoints.
       // Otherwise, we'll need a scratch register to hold the target
       // address.  You'll fail asserts during load & relocation if this
       // symbol is to far away. (TODO: support non-relative addressing)
       break;
+    }
     case MachineOperand::MO_Immediate:
       CallTargetMCOp = MCOperand::createImm(CallTarget.getImm());
-      CallOpcode = X86::CALL64pcrel32;
+      CallOpcode = IsTailCallStatepoint ? convertTailJumpOpcode(X86::TAILJMPd64)
+                                        : X86::CALL64pcrel32;
       // Currently, we only support relative addressing with statepoints.
       // Otherwise, we'll need a scratch register to hold the target
       // immediate.  You'll fail asserts during load & relocation if this
@@ -829,7 +942,7 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
         report_fatal_error("Lowering register statepoints with thunks not "
                            "yet implemented.");
       CallTargetMCOp = MCOperand::createReg(CallTarget.getReg());
-      CallOpcode = X86::CALL64r;
+      CallOpcode = IsTailCallStatepoint ? X86::JMP64r : X86::CALL64r;
       break;
     default:
       llvm_unreachable("Unsupported operand type in statepoint call target");
@@ -2270,7 +2383,122 @@ bool hasJumpTableInfoInBlock(const llvm::MachineInstr *MI) {
   return false;
 }
 
+
+
+static bool isC2NNoFPScalar(Type *T) {
+  if (auto *I = dyn_cast<IntegerType>(T))
+    return I->getBitWidth() <= 64;
+  auto *P = dyn_cast<PointerType>(T);
+  return P && P->getAddressSpace() == 0;
+}
+
+static bool hasC2NNoFPValueAttrs(AttributeSet AS) {
+  for (Attribute A : AS) {
+    if (!A.isEnumAttribute() && !A.isIntAttribute())
+      return false;
+    switch (A.getKindAsEnum()) {
+    case Attribute::SExt:
+    case Attribute::ZExt:
+    case Attribute::NoUndef:
+    case Attribute::NoAlias:
+    case Attribute::NonNull:
+    case Attribute::Captures:
+    case Attribute::ReadOnly:
+    case Attribute::WriteOnly:
+    case Attribute::ReadNone:
+    case Attribute::Alignment:
+    case Attribute::Dereferenceable:
+    case Attribute::DereferenceableOrNull:
+      break;
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool hasC2NNoFPSpecialAttrs(AttributeList AL) {
+  return AL.hasFnAttr(Attribute::StackAlignment) ||
+         AL.hasFnAttr("no_caller_saved_registers") ||
+         AL.hasFnAttr("no_callee_saved_registers");
+}
+
+static bool qualifiesC2NNoFP(const Function &F, const MachineInstr &MI) {
+  const Triple T(F.getParent()->getTargetTriple());
+  FunctionType *FT = F.getFunctionType();
+  if (T.getArch() != Triple::x86_64 || !T.isOSLinux() ||
+      T.getEnvironment() != Triple::GNU || !F.isDeclaration() ||
+      !F.hasFnAttribute("cj2c") || !F.getMetadata("c2n-nofp-call-sites") ||
+      F.getAddressSpace() != 0 || F.getCallingConv() != CallingConv::C ||
+      FT->isVarArg() || FT->getNumParams() > 6 ||
+      (!FT->getReturnType()->isVoidTy() &&
+       !isC2NNoFPScalar(FT->getReturnType())) ||
+      hasC2NNoFPSpecialAttrs(F.getAttributes()) ||
+      !hasC2NNoFPValueAttrs(F.getAttributes().getRetAttrs()))
+    return false;
+  for (unsigned I = 0; I < FT->getNumParams(); ++I)
+    if (!isC2NNoFPScalar(FT->getParamType(I)) ||
+        !hasC2NNoFPValueAttrs(F.getAttributes().getParamAttrs(I)))
+      return false;
+
+  // RA has already consumed this mask. Require the ordinary caller-clobbered
+  // XMM contract, and no actual vector argument/result operand on the call.
+  bool HasMask = false;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isRegMask()) {
+      HasMask = true;
+      for (MCPhysReg R : X86::VR128RegClass)
+        if (!MO.clobbersPhysReg(R))
+          return false;
+    }
+    if (MO.isReg() && MO.getReg() &&
+        (X86::VR128RegClass.contains(MO.getReg()) ||
+         X86::VR256RegClass.contains(MO.getReg()) ||
+         X86::VR512RegClass.contains(MO.getReg())))
+      return false;
+  }
+  if (!HasMask)
+    return false;
+
+  for (const User *U : F.users()) {
+    if (auto *GV = dyn_cast<GlobalVariable>(U)) {
+      if (GV->hasInternalLinkage() && GV->hasAttribute("cj-native") &&
+          GV->getName() == F.getName().str() + ".CJStubGV" &&
+          GV->getInitializer() == &F)
+        continue;
+      return false;
+    }
+    const auto *CB = dyn_cast<CallBase>(U);
+    if (!CB || CB->getCallingConv() != CallingConv::C ||
+        hasC2NNoFPSpecialAttrs(CB->getAttributes()))
+      return false;
+    unsigned Begin = 0;
+    if (const auto *SP = dyn_cast<GCStatepointInst>(CB)) {
+      if (SP->getActualCalledOperand() != &F ||
+          SP->actual_arg_size() != FT->getNumParams() ||
+          SP->getNumPatchBytes() != 0 || SP->getFlags() != 0)
+        return false;
+      Type *ET = SP->getParamElementType(GCStatepointInst::CalledFunctionPos);
+      if (ET && ET != FT)
+        return false;
+      Begin = GCStatepointInst::CallArgsBeginPos;
+    } else if (CB->getCalledFunction() != &F || CB->getFunctionType() != FT ||
+               CB->arg_size() != FT->getNumParams() ||
+               !hasC2NNoFPValueAttrs(CB->getAttributes().getRetAttrs())) {
+      return false;
+    }
+    for (unsigned I = 0; I < FT->getNumParams(); ++I)
+      if (CB->getArgOperand(Begin + I)->getType() != FT->getParamType(I) ||
+          !hasC2NNoFPValueAttrs(CB->getAttributes().getParamAttrs(Begin + I)))
+        return false;
+  }
+  return true;
+}
+
 void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
+  if (MI->getOpcode() == X86::RET64 && needsCJReturnPoll())
+    emitCJReturnPoll();
+
   // FIXME: Enable feature predicate checks once all the test pass.
   // X86_MC::verifyInstructionPredicates(MI->getOpcode(),
   //                                     Subtarget->getFeatureBits());
@@ -2476,6 +2704,47 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
     }
     return;
   }
+  case X86::MOV64ri: {
+    const MachineOperand &MOSym = MI->getOperand(1);
+    if (!MOSym.isGlobal())
+      break;
+
+    const auto *Callee = dyn_cast<const Function>(MOSym.getGlobal());
+    if (Callee == nullptr)
+      break;
+
+    if (Callee->isCangjieStackCheck() || Callee->isCangjieSafePoint()) {
+      return;
+    }
+    break;
+  }
+  case X86::PUSHPC64: {
+    // call $nextInst for cangjie
+    MCSymbol *NextIns = OutContext.createTempSymbol("StorePC", true);
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::CALL64pcrel32)
+            .addExpr(MCSymbolRefExpr::create(NextIns, OutContext)));
+    OutStreamer->emitLabel(NextIns);
+    if (MF->getTarget().getTargetTriple().isOSBinFormatMachO()) {
+      Function &Func = MF->getFunction();
+      Metadata *MD = Func.getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
+      if (MD == nullptr)
+        report_fatal_error("There is not cangjie package id in module!");
+      StringRef PACKAGEID = dyn_cast<MDString>(MD)->getString();
+      MCSymbol *DescSymbol = OutContext.getOrCreateSymbol(
+          ".Lmethod_desc." + PACKAGEID + "._" + MF->getName());
+      EmitAndCountInstruction(
+          MCInstBuilder(X86::LEA64r)
+              .addReg(X86::R10)
+              .addReg(X86::RIP)
+              .addImm(0)
+              .addReg(0)
+              .addExpr(MCSymbolRefExpr::create(DescSymbol, OutContext))
+              .addReg(0));
+      EmitAndCountInstruction(MCInstBuilder(X86::PUSH64r).addReg(X86::R10));
+    }
+    return;
+  }
 
   case X86::ADD32ri: {
     // Lower the MO_GOT_ABSOLUTE_ADDRESS form of ADD32ri.
@@ -2510,6 +2779,7 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case TargetOpcode::STATEPOINT:
+  case TargetOpcode::STATEPOINT_TAIL_CALL:
     return LowerSTATEPOINT(*MI, MCInstLowering);
 
   case TargetOpcode::FAULTING_OP:
@@ -2883,4 +3153,240 @@ void X86AsmPrinter::emitLabelAndRecordForImportCallOptimization(
 
   SectionToImportedFunctionCalls[OutStreamer->getCurrentSectionOnly()]
       .push_back({CallSiteSymbol, Kind});
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+void X86AsmPrinter::emitMccNewObjectFastPath(const MachineInstr *MI,
+                                             const MachineOperand &MOSym,
+                                             unsigned int Opcode) {
+  X86MCInstLower MCInstLowering(*MF, *this);
+  MCInst CallNewObjSlowPath = MCInstBuilder(X86::JCC_1)
+      .addOperand(MCInstLowering.LowerMachineOperand(MI, MOSym))
+      .addImm(X86::COND_G);
+  emitMccNewObjectForCopyGC(CallNewObjSlowPath);
+  SM.recordCJStackMap(*MI);
+}
+
+void X86AsmPrinter::emitCJThrowException(const MachineInstr *MI,
+                                         const MachineOperand &MOSym,
+                                         unsigned int Opcode) {
+  X86MCInstLower MCInstLowering(*MF, *this);
+  MCInst CallThrowException = MCInstBuilder(Opcode).addOperand(
+      MCInstLowering.LowerMachineOperand(MI, MOSym));
+  EmitAndCountInstruction(CallThrowException);
+  StackMaps::CallsiteInfo CSInfo;
+  SM.updateOrInsertFnInfo(CurrentFnSym, CSInfo);
+}
+
+void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
+                                           const MachineOperand &MOSym) {
+  if (!isStatepointOpcode(MI.getOpcode())) {
+    report_fatal_error("New Array Must be in Statepoint");
+  }
+
+  MCSymbol *LFast = OutContext.createTempSymbol("NewArrayFastPath", true);
+  MCSymbol *LSlow = OutContext.createTempSymbol("NewArraySlowPath", true);
+  const MCSymbolRefExpr *SlowExpr = MCSymbolRefExpr::create(LSlow, OutContext);
+  unsigned AllocBufferReg = X86::R9;
+  unsigned AllocPtrReg = X86::RAX;
+  unsigned LimitReg = X86::R10;
+  unsigned TmpReg;
+  unsigned ArgReg0;
+  unsigned ArgReg1;
+  unsigned ArgReg2;
+
+  OutStreamer->emitLabel(LFast);
+  if (!getSubtargetInfo().getTargetTriple().isOSWindows()) {
+    TmpReg = X86::R8;
+    ArgReg0 = X86::RDI;
+    ArgReg1 = X86::RSI;
+    ArgReg2 = X86::RDX;
+  } else {
+    TmpReg = X86::R11;
+    ArgReg0 = X86::RCX;
+    ArgReg1 = X86::RDX;
+    ArgReg2 = X86::R8;
+  }
+  MCInst AllocBuffer = MCInstBuilder(X86::MOV64rm)
+                           .addReg(AllocBufferReg)
+                           .addReg(X86::R15)
+                           .addImm(1)
+                           .addReg(0)
+                           .addImm(getAllocBufferOffsetInCJTLS())
+                           .addReg(0);
+  EmitAndCountInstruction(AllocBuffer);
+
+  MCInst GetAllocPtr = MCInstBuilder(X86::MOV64rm)
+                           .addReg(AllocPtrReg)
+                           .addReg(AllocBufferReg)
+                           .addImm(1)
+                           .addReg(0)
+                           .addImm(CangjieTLABLayout::TopOffset)
+                           .addReg(0);
+  MCInst GetLimit = MCInstBuilder(X86::MOV64rm)
+                        .addReg(LimitReg)
+                        .addReg(AllocBufferReg)
+                        .addImm(1)
+                        .addReg(0)
+                        .addImm(CangjieTLABLayout::EndOffset)
+                        .addReg(0);
+  MCInst CalNewAllocPtr = MCInstBuilder(X86::LEA64r)
+                              .addReg(TmpReg)
+                              .addReg(AllocPtrReg)
+                              .addImm(1)
+                              .addReg(ArgReg2)
+                              .addImm(0)
+                              .addReg(0);
+
+  MCInst CmpNewAllocPtrWithLimit =
+      MCInstBuilder(X86::CMP64rr).addReg(TmpReg).addReg(LimitReg);
+
+  MCInst JmpGToLSLow =
+      MCInstBuilder(X86::JCC_1).addExpr(SlowExpr).addImm(X86::COND_G);
+
+  MCInst SetKlass = MCInstBuilder(X86::MOV64mr)
+                        .addReg(AllocPtrReg)
+                        .addImm(1)
+                        .addReg(0)
+                        .addImm(CangjieRuntimeLayout::ObjectStateWordOffset)
+                        .addReg(0)
+                        .addReg(ArgReg0);
+  MCInst StoreArrayLength = MCInstBuilder(X86::MOV64mr)
+                                .addReg(AllocPtrReg)
+                                .addImm(0)
+                                .addReg(0)
+                                .addImm(CangjieRuntimeLayout::ArrayLengthOffset)
+                                .addReg(0)
+                                .addReg(ArgReg1);
+  MCInst StoreNewAllocPtr = MCInstBuilder(X86::MOV64mr)
+                                .addReg(AllocBufferReg)
+                                .addImm(1)
+                                .addReg(0)
+                                .addImm(CangjieTLABLayout::TopOffset)
+                                .addReg(0)
+                                .addReg(TmpReg);
+  MCSymbol *LFinish = OutContext.createTempSymbol("NewArrayFin", true);
+  const MCSymbolRefExpr *FinExpr = MCSymbolRefExpr::create(LFinish, OutContext);
+  MCInst JmpToLFin = MCInstBuilder(X86::JMP_1).addExpr(FinExpr);
+
+  X86MCInstLower MCInstLowering(*MF, *this);
+  MCInst CallNewArraySlowPath = MCInstBuilder(X86::CALL64pcrel32).addOperand(
+      MCInstLowering.LowerMachineOperand(&MI, MOSym));
+  EmitAndCountInstruction(GetAllocPtr);
+  EmitAndCountInstruction(GetLimit);
+  EmitAndCountInstruction(CalNewAllocPtr);
+  EmitAndCountInstruction(CmpNewAllocPtrWithLimit);
+  EmitAndCountInstruction(JmpGToLSLow);
+  EmitAndCountInstruction(SetKlass);
+  EmitAndCountInstruction(StoreArrayLength);
+  EmitAndCountInstruction(StoreNewAllocPtr);
+  EmitAndCountInstruction(JmpToLFin);
+  OutStreamer->emitLabel(LSlow);
+  EmitAndCountInstruction(CallNewArraySlowPath);
+  OutStreamer->emitLabel(LFinish);
+  SM.recordCJStackMap(MI);
+}
+
+void X86AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
+                                                const Function *F,
+                                                const MachineOperand &MOSym,
+                                                unsigned Opcode) {
+  const auto *OriCalled = dyn_cast<Function>(MOSym.getGlobal());
+  X86MCInstLower MCInstLowering(*MF, *this);
+  MachineOperand MOOriAddr(MOSym), MONewAddr(MOSym);
+  auto *AddrGV = F->getParent()->getGlobalVariable(
+      OriCalled->getName().str() + ".CJStubGV", true);
+  MOOriAddr.ChangeToGA(AddrGV, 0);
+  const MCSymbolRefExpr *Sym =
+      MCSymbolRefExpr::create(MCInstLowering.GetSymbolFromOperand(MOOriAddr),
+                              OutStreamer->getContext());
+  // push called-addr and CallFrameSize to stack. This operation extends
+  // the sp of the caller by 16 bytes and will be fixed in MCC_XXXStub
+  MDNode *Metadata = OriCalled->getMetadata("CallFrameSizeForCJFFI");
+  unsigned CallFrameSize = 0;
+  if (Metadata && Metadata->getNumOperands() > 0)
+    CallFrameSize = dyn_cast<ConstantInt>(
+                        dyn_cast<ConstantAsMetadata>(
+                            Metadata->getOperand(0).get())
+                            ->getValue())
+                        ->getSExtValue();
+  // Selection stays in the existing direct-call emitter: the callee GV,
+  // 16-byte argument header, stackmap and canonical runtime frame are unchanged.
+  if (Opcode == X86::CALL64pcrel32 && CallFrameSize == 0 &&
+      F->getName() == "CJ_MCC_C2NStub" && qualifiesC2NNoFP(*OriCalled, *MI))
+    if (const Function *NoFP = F->getParent()->getFunction("CJ_MCC_C2NStubNoFP"))
+      F = NoFP;
+  MCInst MovGVToR11 = MCInstBuilder(X86::MOV64rm)
+                          .addReg(X86::R11)
+                          .addReg(X86::RIP)
+                          .addImm(1)
+                          .addReg(0)
+                          .addExpr(Sym)
+                          .addReg(0);
+  // MCC_XXXStub expect the end of caller stack is like:
+  // |  callee-addr                        |
+  // |  param-stack-size (16 bytes align)  |
+  // |  return addr                        |
+  if (Opcode == X86::TAILJMPd64) {
+    Opcode = X86::JMP_1;
+    // return addr has been push on stack already for jmp inst scenario
+    // so we need to insert callee-addr and size before return addr
+
+    // movq (rsp) r11
+    // subq $16 rsp
+    // movq r11 (rsp)
+    // movq xxx.CJStubGV(%rip), %r11
+    // movq r11 16(rsp)
+    // movq $OnStackParamSize 8(rsp)
+    extendStackAndInsertFFIInfoForJmp(MovGVToR11, CallFrameSize);
+  } else {
+    assert(
+        Opcode == X86::CALL64pcrel32 &&
+        "Opcode should be CALL64pcrel32 or TAILJMPd64 for Cangjie Call Stub");
+    // movq xxx.CJStubGV(%rip), %r11
+    // pushq r11
+    // pushq $OnStackParamSize
+    EmitAndCountInstruction(MovGVToR11);
+    EmitAndCountInstruction(MCInstBuilder(X86::PUSH64r).addReg(X86::R11));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::PUSH64i32).addImm(CallFrameSize));
+  }
+
+  MCInst TemInst;
+  MONewAddr.ChangeToGA(F, 0);
+  auto SymNewAddr = MCInstLowering.LowerMachineOperand(MI, MONewAddr);
+
+  TemInst.setOpcode(Opcode);
+  TemInst.addOperand(SymNewAddr);
+  // Count then size of the call towards the shadow
+  SMShadowTracker.count(TemInst, getSubtargetInfo(), CodeEmitter.get());
+  // Then flush the shadow so that we fill with nops before the call, not
+  // after it.
+  SMShadowTracker.emitShadowPadding(*OutStreamer, getSubtargetInfo());
+  // Then emit the call
+  OutStreamer->emitInstruction(TemInst, getSubtargetInfo());
+  SM.recordCJStackMap(*MI);
+  return;
 }

@@ -45,6 +45,14 @@ AArch64RegisterInfo::AArch64RegisterInfo(const Triple &TT, unsigned HwMode)
   AArch64_MC::initLLVMToCVRegMapping(this);
 }
 
+MCPhysReg AArch64RegisterInfo::getX8Register() const { return AArch64::X8; }
+
+const std::vector<MCPhysReg>
+AArch64RegisterInfo::getArgRegs(const MachineFunction &) const {
+  return {AArch64::X0, AArch64::X1, AArch64::X2, AArch64::X3,
+          AArch64::X4, AArch64::X5, AArch64::X6, AArch64::X7};
+}
+
 /// Return whether the register needs a CFI entry. Not all unwinders may know
 /// about SVE registers, so we assume the lowest common denominator, i.e. the
 /// callee-saves required by the base ABI. For the SVE registers z8-z15 only the
@@ -279,6 +287,8 @@ AArch64RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
                : CSR_AArch64_NoneRegs_RegMask;
   if (CC == CallingConv::AnyReg)
     return SCS ? CSR_AArch64_AllRegs_SCS_RegMask : CSR_AArch64_AllRegs_RegMask;
+  if (CC == CallingConv::CangjieGC)
+    return CSR_AArch64_CangjieGC_RegMask;
 
   // All the following calling conventions are handled differently on Darwin.
   if (MF.getSubtarget<AArch64Subtarget>().isTargetDarwin()) {

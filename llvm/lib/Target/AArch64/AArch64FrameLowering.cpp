@@ -264,6 +264,10 @@
 
 using namespace llvm;
 
+bool AArch64FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
+  return !MF.getFunction().hasCangjieGC();
+}
+
 #define DEBUG_TYPE "frame-info"
 
 static cl::opt<bool> EnableRedZone("aarch64-redzone",
