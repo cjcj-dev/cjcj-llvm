@@ -2301,7 +2301,8 @@ void AsmPrinter::emitFunctionBody() {
         break;
       }
       default:
-        emitInstruction(&MI);
+        if (!CangjieSrc || !tryEmitCangjieSpecificCall(&MI))
+          emitInstruction(&MI);
 
         auto CountInstruction = [&](const MachineInstr &MI) {
           // Skip Meta instructions inside bundles.
@@ -5490,8 +5491,103 @@ AnalysisKey AsmPrinterAnalysis::Key;
 
 } // namespace llvm
 
-bool llvm::AsmPrinter::tryEmitCangjieSpecificCall(const MachineInstr *) { return false; }
-bool llvm::AsmPrinter::tryEmitCangjieSpecificCallByMOSym(const MachineInstr *, const MachineOperand &, unsigned) { return false; }
+namespace llvm {
+// When the allocated space is less than the threshold and the call
+// functions are non-stack-overflow function, we do not need to check
+// for stack out-of-bounds.
+static bool isNonStackOverflowFunc(MachineFunction &MF, unsigned FrameSize) {
+  if (FrameSize > CangjieStackCheckSize)
+    return false;
+
+  for (MachineBasicBlock &BB : MF) {
+    for (MachineInstr &MI : BB) {
+      if (!isStatepointOpcode(MI.getOpcode()))
+        continue;
+
+      StatepointOpers SO(&MI);
+      uint64_t ID = SO.getID();
+      if (ID == Cangjie::CJStatepointID::Safepoint ||
+          ID == Cangjie::CJStatepointID::SafepointStub ||
+          ID == Cangjie::CJStatepointID::StackCheck)
+        continue;
+
+      const MachineOperand &CallTarget = SO.getCallTarget();
+      if (!CallTarget.isGlobal())
+        return false;
+
+      const auto *Callee = dyn_cast<const Function>(CallTarget.getGlobal());
+      if (Callee == nullptr)
+        return false;
+
+      if (!Callee->hasFnAttribute("cj-runtime"))
+        return false;
+    }
+  }
+  return true;
+}
+
+const Function *AsmPrinter::tryGetCangjieStubCallNativeFunc(
+    const MachineInstr *MI, const Function *Callee) const {
+  const auto &Caller = MI->getParent()->getParent()->getFunction();
+  if (Callee->isVarArg())
+    return nullptr;
+  if (!Callee->isCangjieNativeStub(Caller))
+    return nullptr;
+  return Callee->getParent()->getFunction(
+      Callee->hasFnAttribute("cj2c") ? "CJ_MCC_C2NStub" : "CJ_MCC_N2CStub");
+}
+
+void AsmPrinter::emitCangjieStackCheck(const MachineInstr &MI) {
+  unsigned FrameSize = MI.peekCJStackSize() & 0x7fffffff;
+  if (!isNonStackOverflowFunc(*MF, FrameSize))
+    emitCJStackCheck(MI);
+}
+
+bool AsmPrinter::tryEmitCangjieSpecificCallByMOSym(
+    const MachineInstr *MI, const MachineOperand &MOSym, unsigned Opcode) {
+  if (!MOSym.isGlobal())
+    return false;
+  const auto *Callee = dyn_cast<const Function>(MOSym.getGlobal());
+  if (!Callee)
+    return false;
+  auto &Caller = MI->getMF()->getFunction();
+  StringRef Name = Callee->getName();
+  if (Caller.isCangjieSafepointStub() && Callee->isCangjieSafePoint()) {
+    emitCJSafepointOutlineStub();
+    return true;
+  }
+  if (Callee->isCangjieStackCheck()) {
+    emitCangjieStackCheck(*MI);
+    return true;
+  }
+  if (Name == "CJ_MRT_PreInitializePackage") { emitMetadataAddress(); return true; }
+  if (Name == "CJ_MCC_ThrowException") { emitCJThrowException(MI, MOSym, Opcode); return true; }
+  // The fast path tail-jumps into the Cangjie runtime. At -O0 the unoptimized
+  // frame layout leaves that tail jump eight bytes off the ABI alignment.
+  if (Name == "CJ_MCC_NewObject" && EnableCJNewObjFast &&
+      MF->getTarget().getOptLevel() != CodeGenOptLevel::None) {
+    emitMccNewObjectFastPath(MI, MOSym, Opcode); return true;
+  }
+  if (Callee->isGetCJThreadId()) { emitGetCJThreadId(); return true; }
+  if (Callee->isVarArg())
+    return false;
+  if (const Function *Native = tryGetCangjieStubCallNativeFunc(MI, Callee)) {
+    if (!Callee->getParent()->getGlobalVariable(
+            (Callee->getName() + ".CJStubGV").str(), true))
+      return false;
+    emitCangjieCallStubInstImpl(MI, Native, MOSym, Opcode); return true;
+  }
+  return false;
+}
+
+bool AsmPrinter::tryEmitCangjieSpecificCall(const MachineInstr *MI) {
+  if (!MI->isCall() || isStatepointOpcode(MI->getOpcode()) ||
+      MI->getNumOperands() == 0)
+    return false;
+  return tryEmitCangjieSpecificCallByMOSym(MI, MI->getOperand(0), MI->getOpcode());
+}
+
+} // namespace llvm
 void llvm::AsmPrinter::emitCJMetadataInfo(CJMetadataInfo &CMI, Module &M) {
   if (llvm::any_of(M, [](const Function &F) { return F.hasCangjieGC(); }))
     CMI.emitCJMetadata(M);
