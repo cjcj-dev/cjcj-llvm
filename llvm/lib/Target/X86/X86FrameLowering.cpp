@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "X86FrameLowering.h"
+#include "llvm/CodeGen/StackMaps.h"
 #include "llvm/CodeGen/CangjieStackSizeCheck.h"
 #include "MCTargetDesc/X86MCTargetDesc.h"
 #include "X86.h"
@@ -1630,6 +1631,48 @@ X86FrameLowering::getArgRegs(const MachineFunction &MF) const {
   }
 }
 
+// Prepare for the Cangjie stack check: find the CJ_MCC_StackCheck statepoint
+// in the entry block, move it to InsertPos (right after the SP adjustment) and
+// record the frame size the stack-grow slow path must undo. The MSB of the
+// recorded size marks a check whose stack does not need to be recovered.
+static MachineBasicBlock::iterator
+placeCJStackCheck(MachineFunction &MF, MachineBasicBlock::iterator InsertPos,
+                  int32_t Size, bool NeedRecoverStack = true) {
+  if (!MF.getFunction().hasCangjieGC())
+    return InsertPos;
+
+  for (auto BBI = MF.front().begin(); BBI != MF.front().end(); BBI++) {
+    MachineInstr *MI = &*BBI;
+    if (!isStatepointOpcode(MI->getOpcode()))
+      continue;
+
+    StatepointOpers SO(MI);
+    if (!SO.isCJStackCheck())
+      continue;
+
+    assert((Size >= 0) && "Size should not be less than 0!");
+    unsigned FrameSize = Size;
+    if (!NeedRecoverStack)
+      FrameSize = FrameSize | (1u << 31);
+
+    MachineBasicBlock *CurBB = BBI->getParent();
+    if (InsertPos == BBI) {
+      MI->setCJStackSize(FrameSize);
+      return ++BBI;
+    } else if (InsertPos != CurBB->end()) {
+      MI->moveBefore(&*InsertPos);
+      MI->setCJStackSize(FrameSize);
+    } else {
+      auto *CloneMI = MF.CloneMachineInstr(MI);
+      CurBB->push_back(CloneMI);
+      CloneMI->setCJStackSize(FrameSize);
+      MI->eraseFromParent();
+    }
+    break;
+  }
+  return InsertPos;
+}
+
 void X86FrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
   assert(&STI == &MF.getSubtarget<X86Subtarget>() &&
@@ -2137,7 +2180,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     // Check whether EAX is livein for this block.
     bool isEAXAlive = isEAXLiveIn(MBB);
 
-    MBBI = preCJStackCheck(MF, MBBI, NumBytes, false);
+    MBBI = placeCJStackCheck(MF, MBBI, NumBytes, false);
     HasProcessSOFE = true;
 
     if (isEAXAlive) {
@@ -2187,6 +2230,11 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     }
   } else if (NumBytes) {
     emitSPUpdate(MBB, MBBI, DL, -(int64_t)NumBytes, /*InEpilogue=*/false);
+  }
+
+  // Prepare for SOFE
+  if (!HasProcessSOFE) {
+    MBBI = placeCJStackCheck(MF, MBBI, FrameSize);
   }
 
   if (NumBytes)
