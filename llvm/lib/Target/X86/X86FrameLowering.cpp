@@ -3099,6 +3099,21 @@ bool X86FrameLowering::assignCalleeSavedSpillSlots(
 
   bool IsFPRemovedFromCSI = false;
   if (hasFP(MF)) {
+    // Cangjie managed frames keep the function start PC (and on Mach-O the
+    // .Lmethod_desc.<fn> reference) in a dedicated slot next to the saved
+    // frame pointer; the runtime unwinder reads it from the frame address.
+    // Reserve it so callee-saved spills and locals never overlap it.
+    bool IsWin64 = MF.getTarget().getMCAsmInfo().usesWindowsCFI();
+    if (MF.getFunction().hasCangjieGC() && !IsWin64) {
+      if (STI.isTargetMachO()) {
+        // 2: Need 2 slotsize in macos: StorePC and .Lmethod_desc.xxx
+        SpillSlotOffset -= SlotSize * 2;
+        MFI.CreateFixedSpillStackObject(SlotSize * 2, SpillSlotOffset);
+      } else {
+        SpillSlotOffset -= SlotSize;
+        MFI.CreateFixedSpillStackObject(SlotSize, SpillSlotOffset);
+      }
+    }
     // emitPrologue always spills frame register the first thing.
     SpillSlotOffset -= SlotSize;
     MFI.CreateFixedSpillStackObject(SlotSize, SpillSlotOffset);
