@@ -10975,6 +10975,11 @@ AArch64TargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
        ++i, ++realRVLocIdx) {
     CCValAssign &VA = RVLocs[i];
     assert(VA.isRegLoc() && "Can only return in registers!");
+    // Record GC-ref return registers so the return-poll stackmap reports them.
+    if (MF.getFunction().hasCangjieGC() &&
+        Outs[realRVLocIdx].Flags.isPointer() &&
+        Outs[realRVLocIdx].Flags.getPointerAddrSpace() == 1)
+      MF.addCJReturnRootReg(VA.getLocReg());
     SDValue Arg = OutVals[realRVLocIdx];
 
     switch (VA.getLocInfo()) {

@@ -806,6 +806,11 @@ X86TargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
        ++I, ++OutsIndex) {
     CCValAssign &VA = RVLocs[I];
     assert(VA.isRegLoc() && "Can only return in registers!");
+    // Record GC-ref return registers so the return-poll stackmap reports them.
+    if (MF.getFunction().hasCangjieGC() &&
+        Outs[OutsIndex].Flags.isPointer() &&
+        Outs[OutsIndex].Flags.getPointerAddrSpace() == 1)
+      MF.addCJReturnRootReg(VA.getLocReg());
 
     // Add the register to the CalleeSaveDisableRegs list.
     if (ShouldDisableCalleeSavedRegister)
@@ -2218,6 +2223,11 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   unsigned NumBytesToPush = NumBytes;
   unsigned NumBytesToPop = NumBytes;
+
+  // Outgoing stack arguments move SP inside the body; the Cangjie epilogue
+  // label must reload SP so EH unwinding through the epilogue sees a sane SP.
+  if (NumBytesToPop != 0 && MF.getFunction().hasCangjieGC())
+    MF.setNeedCangjieReloadSP(true);
 
   SDValue StackPtr;
   const X86RegisterInfo *RegInfo = Subtarget.getRegisterInfo();

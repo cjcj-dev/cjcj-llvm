@@ -1498,6 +1498,14 @@ MCSection *TargetLoweringObjectFileMachO::SelectSectionForGlobal(
   if (Kind.isThreadBSS()) return TLSBSSSection;
   if (Kind.isThreadData()) return TLSDataSection;
 
+  // Cangjie package-init functions must live in __TEXT,__cjinit_func so the
+  // .Lcjinit_end marker emitted by CJMetadata bounds them (ELF/COFF parity).
+  if (const auto *F = dyn_cast<Function>(GO))
+    if (F->hasFnAttribute("cjinit"))
+      return getContext().getMachOSection("__TEXT", "__cjinit_func",
+                                          MachO::S_ATTR_PURE_INSTRUCTIONS,
+                                          SectionKind::getText());
+
   if (Kind.isText())
     return GO->isWeakForLinker() ? TextCoalSection : TextSection;
 

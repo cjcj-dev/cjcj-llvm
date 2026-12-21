@@ -11158,6 +11158,25 @@ void SelectionDAGBuilder::populateCallLoweringInfo(
     Args.push_back(Entry);
   }
 
+  // Cangjie cj2c FFI on Darwin/AArch64: lower against the real C callee type
+  // so variadic arguments follow the Apple arm64 ABI (IsVarArg/NumFixedArgs).
+  const auto *Statepoint = dyn_cast<GCStatepointInst>(Call);
+  const Function *CJActualCallee =
+      Statepoint ? Statepoint->getActualCalledFunction() : nullptr;
+  const Triple &TT = Call->getModule()->getTargetTriple();
+  if (CJActualCallee && TT.isOSBinFormatMachO() && TT.isAArch64() &&
+      CJActualCallee->hasFnAttribute("cj2c")) {
+    CLI.setDebugLoc(getCurSDLoc())
+        .setChain(getRoot())
+        .setCallee(ReturnTy, CJActualCallee->getFunctionType(), Callee,
+                   std::move(Args), *Call)
+        .setDiscardResult(Call->use_empty())
+        .setIsPatchPoint(IsPatchPoint)
+        .setIsPreallocated(
+            Call->countOperandBundlesOfType(LLVMContext::OB_preallocated) != 0);
+    return;
+  }
+
   CLI.setDebugLoc(getCurSDLoc())
       .setChain(getRoot())
       .setCallee(Call->getCallingConv(), ReturnTy, Callee, std::move(Args),
