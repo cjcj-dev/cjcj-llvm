@@ -2189,6 +2189,11 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     emitSPUpdate(MBB, MBBI, DL, -(int64_t)NumBytes, /*InEpilogue=*/false);
   }
 
+  // Prepare for SOFE
+  if (!HasProcessSOFE) {
+    MBBI = preCJStackCheck(MF, MBBI, FrameSize);
+  }
+
   if (NumBytes)
     EmitSEHAfter(EmitSEHStackAlloc);
 

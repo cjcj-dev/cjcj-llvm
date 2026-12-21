@@ -335,9 +335,12 @@ public:
   /// returned directly, and the base register is returned via FrameReg.
   virtual StackOffset getFrameIndexRefForCJ(const MachineFunction &MF, int FI,
                                             Register &FrameReg) const;
-  virtual MachineBasicBlock::iterator
-  preCJStackCheck(MachineFunction &, MachineBasicBlock::iterator InsertPos,
-                  int32_t, bool = true) const { return InsertPos; }
+  // Prepare for Cangjie StackCheck: find CJ_MCC_StackCheck, and store the size.
+  // For X86: the size is frame size
+  // For aarch64: the size is addsize calculated for sp
+  MachineBasicBlock::iterator
+  preCJStackCheck(MachineFunction &MF, MachineBasicBlock::iterator InsertPos,
+                  int32_t Size, bool NeedRecoverStack = true) const;
 
   virtual StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                              Register &FrameReg) const;

@@ -97,7 +97,8 @@ int X86AsmPrinter::emitSOFECall(const MachineInstr &MI) {
       AddSize = CalleeSaveSize + TailCallArgReserveSize;
     }
   } else if (TT.isOSLinux()) {
-    AddSize = AddSize - 8; // 8: address align(16)
+    // 8: address align(16); guard against underflow when frame size < 8.
+    AddSize = AddSize >= 8 ? AddSize - 8 : 0;
   }
 
   if (AddSize > 0) {

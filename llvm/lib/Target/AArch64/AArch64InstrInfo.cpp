@@ -46,6 +46,7 @@
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstBuilder.h"
@@ -64,6 +65,66 @@
 #include <utility>
 
 using namespace llvm;
+
+namespace llvm {
+extern cl::opt<bool> EnableStackGrow;
+extern cl::opt<bool> EnableSafepointOutline;
+} // namespace llvm
+
+static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
+  if (!MI.isCall() || MI.getNumOperands() == 0)
+    return 0;
+  const MachineFunction *MF = MI.getMF();
+  const Function &CallerFunc = MF->getFunction();
+  if (!CallerFunc.hasCangjieGC())
+    return 0;
+  const MachineOperand *MOSym = nullptr;
+  const TargetMachine &TM = MF->getTarget();
+  const Triple &TT = TM.getTargetTriple();
+  // emitCangjieRuntimeCall uses ADRP+LDR+BLR/BR for large Mach-O only.
+  const unsigned GotExtra =
+      TM.getCodeModel() == CodeModel::Large && TT.isOSBinFormatMachO() ? 8 : 0;
+  if (MI.getOpcode() == TargetOpcode::STATEPOINT ||
+      MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL) {
+    StatepointOpers SO(&MI);
+    if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
+      return 48; // 12 instructions for direct TLAB array path
+    if (SO.getID() == Cangjie::CJStatepointID::StackCheck)
+      return 20 + (EnableStackGrow ? 32 : 16) + GotExtra;
+    if (SO.getNumPatchBytes())
+      return 0;
+    MOSym = &(SO.getCallTarget());
+  } else {
+    MOSym = &(MI.getOperand(0));
+  }
+  if (!MOSym->isGlobal())
+    return 0;
+  const auto *Callee = dyn_cast<const Function>(MOSym->getGlobal());
+  if (!Callee)
+    return 0;
+  if (Callee->getName() == "CJ_MCC_NewObject") {
+    if (MI.getOpcode() == AArch64::TCRETURNdi ||
+        MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL)
+      return 4;
+    return 44; // 11 instructions for direct TLAB object path
+  }
+  if (CallerFunc.isCangjieSafepointStub() && Callee->isCangjieSafePoint())
+    return 24;
+  if (Callee->getName() == "CJ_MRT_PreInitializePackage") {
+    if (TT.isOSBinFormatMachO())
+      return 16 + GotExtra;
+    if (TT.isOSWindows())
+      return 16;
+    return 12;
+  }
+  if (Callee->isCangjieThrowException())
+    return 4 + GotExtra;
+  if (Callee->isCangjieNativeStub(CallerFunc))
+    return 24 + GotExtra;
+  if (Callee->isGetCJThreadId())
+    return 12;
+  return 0;
+}
 
 const MDString *AArch64InstrInfo::getCJReturnPollDescriptorPackage(
     const MachineFunction &MF) {
@@ -198,6 +259,27 @@ unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   // Meta-instructions emit no code.
   if (MI.isMetaInstruction())
     return 0;
+
+  if (F.hasCangjieGC()) {
+    const auto *FI = MF->getInfo<AArch64FunctionInfo>();
+    bool InlineCJSlowPaths = FI->useInlineCJSlowPaths();
+    if (MI.getOpcode() == AArch64::RET_ReallyLR) {
+      unsigned DescriptorBytes =
+          MF->getTarget().getTargetTriple().isOSBinFormatMachO() &&
+                  getCJReturnPollDescriptorPackage(*MF)
+              ? 8
+              : 0;
+      return InlineCJSlowPaths ? (40 + DescriptorBytes) : 16;
+    }
+    if (!EnableSafepointOutline &&
+        (MI.getOpcode() == TargetOpcode::STATEPOINT ||
+         MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL) &&
+        StatepointOpers(&MI).getID() == Cangjie::CJStatepointID::Safepoint) {
+      return InlineCJSlowPaths ? 24 : 12;
+    }
+    if (unsigned CJBytes = getCangjieSpecificCallInstSizeInBytes(MI))
+      return CJBytes;
+  }
 
   // FIXME: We currently only handle pseudoinstructions that don't get expanded
   //        before the assembly printer.

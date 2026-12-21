@@ -1541,28 +1541,56 @@ void AArch64AsmPrinter::LowerPATCHPOINT(MCStreamer &OutStreamer, StackMaps &SM,
 void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
                                         const MachineInstr &MI) {
   StatepointOpers SOpers(&MI);
+  const bool IsTailCallStatepoint =
+      MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL;
+  const MachineOperand &CallTarget = SOpers.getCallTarget();
+  if (MF->getFunction().hasCangjieGC()) {
+    uint64_t ID = SOpers.getID();
+    if (!EnableSafepointOutline && ID == Cangjie::CJStatepointID::Safepoint) {
+      emitCJSafepointInlineCheck(MI);
+      return;
+    }
+    if (ID == Cangjie::CJStatepointID::StackCheck) {
+      emitCangjieStackCheck(MI);
+      return;
+    }
+    if (ID == Cangjie::CJStatepointID::NewArrayFast) {
+      emitCJNewArrayFastPath(MI, CallTarget);
+      return;
+    }
+  }
+
   if (unsigned PatchBytes = SOpers.getNumPatchBytes()) {
+    assert(!IsTailCallStatepoint &&
+           "tail call statepoint cannot request patch bytes");
     assert(PatchBytes % 4 == 0 && "Invalid number of NOP bytes requested!");
     for (unsigned i = 0; i < PatchBytes; i += 4)
       EmitToStreamer(OutStreamer, MCInstBuilder(AArch64::NOP));
   } else {
     // Lower call target and choose correct opcode
-    const MachineOperand &CallTarget = SOpers.getCallTarget();
     MCOperand CallTargetMCOp;
     unsigned CallOpcode;
     switch (CallTarget.getType()) {
     case MachineOperand::MO_GlobalAddress:
-    case MachineOperand::MO_ExternalSymbol:
+    case MachineOperand::MO_ExternalSymbol: {
+      CallOpcode = IsTailCallStatepoint ? AArch64::B : AArch64::BL;
+      unsigned CangjieCallOpcode =
+          IsTailCallStatepoint ? AArch64::TCRETURNdi : CallOpcode;
+      if (tryEmitCangjieSpecificCallByMOSym(&MI, CallTarget,
+                                            CangjieCallOpcode)) {
+        SM.recordCJStackMap(MI);
+        return;
+      }
       MCInstLowering.lowerOperand(CallTarget, CallTargetMCOp);
-      CallOpcode = AArch64::BL;
       break;
+    }
     case MachineOperand::MO_Immediate:
       CallTargetMCOp = MCOperand::createImm(CallTarget.getImm());
-      CallOpcode = AArch64::BL;
+      CallOpcode = IsTailCallStatepoint ? AArch64::B : AArch64::BL;
       break;
     case MachineOperand::MO_Register:
       CallTargetMCOp = MCOperand::createReg(CallTarget.getReg());
-      CallOpcode = AArch64::BLR;
+      CallOpcode = IsTailCallStatepoint ? AArch64::BR : AArch64::BLR;
       break;
     default:
       llvm_unreachable("Unsupported operand type in statepoint call target");
@@ -1571,6 +1599,12 @@ void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
 
     EmitToStreamer(OutStreamer,
                    MCInstBuilder(CallOpcode).addOperand(CallTargetMCOp));
+  }
+
+  if (EnableSafepointOutline &&
+      SOpers.getID() == Cangjie::CJStatepointID::SafepointStub) {
+    SM.recordCJStackMap(MI, true);
+    return;
   }
 
   auto &Ctx = OutStreamer.getContext();

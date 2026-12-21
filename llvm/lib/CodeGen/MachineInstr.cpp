@@ -117,8 +117,8 @@ MachineInstr::MachineInstr(MachineFunction &MF, const MCInstrDesc &TID,
 /// uniqueness.
 MachineInstr::MachineInstr(MachineFunction &MF, const MachineInstr &MI)
     : MCID(&MI.getDesc()), NumOperands(0), Flags(0), AsmPrinterFlags(0),
-      Opcode(MI.getOpcode()), DebugInstrNum(0), Info(MI.Info),
-      DbgLoc(MI.getDebugLoc()) {
+      Opcode(MI.getOpcode()), DebugInstrNum(0), CJStackSize(MI.CJStackSize),
+      Info(MI.Info), DbgLoc(MI.getDebugLoc()) {
   CapOperands = OperandCapacity::get(MI.getNumOperands());
   Operands = MF.allocateOperandArray(CapOperands);
 

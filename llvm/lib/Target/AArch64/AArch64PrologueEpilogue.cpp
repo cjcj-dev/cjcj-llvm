@@ -815,6 +815,15 @@ void AArch64PrologueEmitter::emitPrologue() {
   if (!IsFunclet && HasFP)
     emitFramePointerSetup(AfterGPRSavesI, DL, FixedObject);
 
+  // Prepare for Cangjie StackCheck when local stack allocation is folded into
+  // the callee-save/FP setup (NumBytes == 0).
+  int64_t CJFPOffset = AFI->getCalleeSaveBaseToFrameRecordOffset();
+  if (CombineSPBump)
+    CJFPOffset += AFI->getLocalStackSize();
+  if (NumBytes == 0 && MF.getFunction().hasCangjieGC())
+    AFL.preCJStackCheck(MF, AfterGPRSavesI,
+                        std::max<int64_t>(0, CJFPOffset - 16));
+
   // Now emit the moves for whatever callee saved regs we have (including FP,
   // LR if those are saved). Frame instructions for SVE register are emitted
   // later, after the instruction which actually save SVE regs.
@@ -877,6 +886,12 @@ void AArch64PrologueEmitter::emitPrologue() {
     allocateStackSpace(AfterSVESavesI, RealignmentPadding, SVEAllocs.AfterZPRs,
                        EmitAsyncCFI && !HasFP, CFAOffset,
                        MFI.hasVarSizedObjects());
+  }
+  if (NumBytes != 0 && MF.getFunction().hasCangjieGC()) {
+    int64_t CJAddSize = Subtarget.getTargetTriple().isOSBinFormatMachO()
+                            ? (NumBytes + CJFPOffset - 16)
+                            : (NumBytes - 16);
+    AFL.preCJStackCheck(MF, AfterSVESavesI, std::max<int64_t>(0, CJAddSize));
   }
 
   // If we need a base pointer, set it up here. It's whatever the value of the
