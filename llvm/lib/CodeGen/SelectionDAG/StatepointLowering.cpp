@@ -622,6 +622,20 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
   // Lower the deopt and gc arguments for this statepoint.  Layout will be:
   // deopt argument length, deopt arguments.., gc arguments...
 
+  auto Callee = SI.ActualCalledFunction;
+  if (Callee && Callee->isCangjieStackCheck()) {
+    // Sound only while MRT_StackGrow never enters a saferegion (asserted in
+    // runtime/src/Mutator/Mutator.cpp), so no STW color flip can occur between
+    // caller argument setup and stack-grow return.
+    pushStackMapConstant(Ops, Builder, 0); // <deopt args num: 0>
+    pushStackMapConstant(Ops, Builder, 0); // <gc pointer args num: 0>
+    pushStackMapConstant(Ops, Builder, 0); // <gc allocas num: 0>
+    pushStackMapConstant(Ops, Builder, 0); // <entries in gc map num: 0>
+    pushStackMapConstant(Ops, Builder, 0); // <entries in gc fields num: 0>
+    pushStackMapConstant(Ops, Builder, 0); // <stack ptrs num: 0>
+    return;
+  }
+
   // Figure out what lowering strategy we're going to use for each part
   // Note: It is conservatively correct to lower both "live-in" and "live-out"
   // as "live-through". A "live-through" variable is one which is "live-in",
