@@ -96,6 +96,42 @@ bool canAlignStackPtrSlot(const MachineFrameInfo &MFI, int FI,
   return true;
 }
 
+// Integer argument registers of the Cangjie calling convention, in assignment
+// order. This matches X86RegisterInfo::getArgRegs / AArch64RegisterInfo::
+// getArgRegs of the LLVM 15 fork. The ABI DWARF numbers are mapped through
+// TargetRegisterInfo, so the target-independent pass needs no target enums.
+static SmallVector<MCPhysReg, 8> getCJArgRegs(const MachineFunction &MF,
+                                              const TargetRegisterInfo *TRI) {
+  const Triple &TT = MF.getTarget().getTargetTriple();
+  ArrayRef<unsigned> Dwarf;
+  // SysV x86-64: rdi, rsi, rdx, rcx, r8, r9.
+  static const unsigned X86SysV[] = {5, 4, 1, 2, 8, 9};
+  // Win64: rcx, rdx, r8, r9.
+  static const unsigned X86Win64[] = {2, 1, 8, 9};
+  // AAPCS64: x0-x7.
+  static const unsigned AArch64[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  if (TT.isX86() && TT.isArch64Bit())
+    Dwarf = MF.getTarget().getMCAsmInfo().usesWindowsCFI()
+                ? ArrayRef<unsigned>(X86Win64)
+                : ArrayRef<unsigned>(X86SysV);
+  else if (TT.isAArch64())
+    Dwarf = AArch64;
+  SmallVector<MCPhysReg, 8> Regs;
+  for (unsigned D : Dwarf) {
+    std::optional<MCRegister> R = TRI->getLLVMRegNum(D, false);
+    if (!R)
+      return {};
+    Regs.push_back(R->id());
+  }
+  return Regs;
+}
+
+// AArch64 passes the sret pointer in x8 (DWARF 8).
+static MCPhysReg getCJSRetReg(const TargetRegisterInfo *TRI) {
+  std::optional<MCRegister> R = TRI->getLLVMRegNum(8, false);
+  return R ? MCPhysReg(R->id()) : MCPhysReg(0);
+}
+
 bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
                           FuncArgPointers &OutArgPtrs) {
   const Function &F = MF.getFunction();
@@ -116,7 +152,7 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
                             F.getContext(), F.getReturnType()))
       return false;
   }
-  ArrayRef<MCPhysReg> Regs;
+  const SmallVector<MCPhysReg, 8> Regs = getCJArgRegs(MF, TRI);
   const bool Win64 = TT.isX86() && TT.isOSWindows();
   const bool DarwinPCS = TT.isAArch64() && TT.isOSDarwin();
   unsigned GPR = 0, FPR = 0;
@@ -149,7 +185,12 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
          Arg.hasStructRetAttr() ||
          (F.hasFnAttribute("record_mut") && Arg.getArgNo() == ThisIdx));
     if (Arg.hasStructRetAttr() && TT.isAArch64()) {
-      return false;
+      MCPhysReg Reg = getCJSRetReg(TRI);
+      if (!Reg)
+        return false;
+      AllArgPtrs.Regs.push_back(Reg);
+      OutArgPtrs.Regs.push_back(Reg);
+      continue;
     }
 
     const bool FP = Ty->isHalfTy() || Ty->isFloatTy() || Ty->isDoubleTy();
@@ -451,7 +492,7 @@ public:
     const TargetRegisterClass *PointerRC = TRI->getPointerRegClass();
     int FI = 0;
     TypeSize MemBytes = TypeSize::getFixed(0);
-    if (Register SrcReg = TII->isStoreToStackSlot(MI, FI))
+    if (Register SrcReg = TII->isStoreToStackSlot(MI, FI, MemBytes))
       return !PointerRC->contains(SrcReg);
     if (Target.isX86()) {
       unsigned BaseIdx = 0;
@@ -518,7 +559,7 @@ public:
 
     int FI = 0;
     TypeSize MemBytes = TypeSize::getFixed(0);
-    if (TII->isLoadFromStackSlot(MI, FI)) {
+    if (TII->isLoadFromStackSlot(MI, FI, MemBytes)) {
       if (MemBytes == 8 &&
           TRI->getPointerRegClass()->contains(getLoadReg(MI))) {
         Loads.push_back({FI, getLoadStackOffset(MI), getLoadReg(MI),
@@ -630,7 +671,7 @@ public:
 
     int FI = 0;
     TypeSize MemBytes = TypeSize::getFixed(0);
-    if (TII->isStoreToStackSlot(MI, FI)) {
+    if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
       if (MemBytes == 8) {
         Stores.push_back({FI, getStoreStackOffset(MI), getStoreReg(MI), false});
       }
