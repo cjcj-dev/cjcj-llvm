@@ -57,7 +57,7 @@ constexpr int TK_CLASS = 0;
 constexpr int TK_GENERIC = -1;
 constexpr int TK_GENERIC_CUSTOM = -2;
 static bool isCangjieNewObjFunction(StringRef Name) {
-  return Name.starts_with("CJ_MCC_NewObject") || Name.starts_with("CJ_MCC_NewArray");
+  return Name == "CJ_MCC_NewObject";
 }
 }
 

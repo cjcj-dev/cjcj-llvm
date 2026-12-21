@@ -3325,6 +3325,7 @@ void X86AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   // push called-addr and CallFrameSize to stack. This operation extends
   // the sp of the caller by 16 bytes and will be fixed in MCC_XXXStub
   MDNode *Metadata = OriCalled->getMetadata("CallFrameSizeForCJFFI");
+  assert(Metadata && "FFI Func must have CallFrameSizeForCJFFI meta!");
   unsigned CallFrameSize = 0;
   if (Metadata && Metadata->getNumOperands() > 0)
     CallFrameSize = dyn_cast<ConstantInt>(

@@ -153,7 +153,8 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
       return false;
   }
   const SmallVector<MCPhysReg, 8> Regs = getCJArgRegs(MF, TRI);
-  const bool Win64 = TT.isX86() && TT.isOSWindows();
+  const bool Win64 = TT.isX86() && TT.isArch64Bit() &&
+                     MF.getTarget().getMCAsmInfo().usesWindowsCFI();
   const bool DarwinPCS = TT.isAArch64() && TT.isOSDarwin();
   unsigned GPR = 0, FPR = 0;
   int64_t StackOffset = Win64 ? 32 : 0;

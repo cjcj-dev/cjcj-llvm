@@ -630,6 +630,8 @@ static StringRef getCJSectionPrefixForGlobal(SectionKind Kind) {
   if (Kind.isCJReflectGV()) return "cjmeta_reflect_gv";
   if (Kind.isCJInnerTypeExtensions()) return "cjmeta_innerty_eds";
   if (Kind.isCJReflectGenericTI()) return "cjmeta_reflect_generic_ti";
+  if (Kind.isCJStaticGenericTI()) return "cjmeta_static_generic_ti";
+  if (Kind.isCJOuterTypeExtensions()) return "cjmeta_outerty_eds";
   llvm_unreachable("Unknown Cangjie section kind");
 }
 
@@ -644,6 +646,8 @@ static StringRef getCJCOFFSectionPrefixForGlobal(SectionKind Kind) {
   if (Kind.isCJReflectGV()) return ".cjrflv$m";
   if (Kind.isCJInnerTypeExtensions()) return ".cjinty$m";
   if (Kind.isCJReflectGenericTI()) return ".cjrflg$m";
+  if (Kind.isCJStaticGenericTI()) return ".cjsgt$m";
+  if (Kind.isCJOuterTypeExtensions()) return ".cjouty$m";
   llvm_unreachable("Unknown Cangjie section kind");
 }
 
@@ -658,6 +662,8 @@ static StringRef getCJMachOSectionPrefixForGlobal(SectionKind Kind) {
   if (Kind.isCJReflectGV()) return "__cjref_gv";
   if (Kind.isCJInnerTypeExtensions()) return "__cjinnerty_eds";
   if (Kind.isCJReflectGenericTI()) return "__cjref_gi";
+  if (Kind.isCJStaticGenericTI()) return "__cjstatic_gi";
+  if (Kind.isCJOuterTypeExtensions()) return "__cjouterty_eds";
   llvm_unreachable("Unknown Cangjie section kind");
 }
 
@@ -1835,6 +1841,9 @@ MCSection *TargetLoweringObjectFileCOFF::getExplicitSectionGlobal(
                                       /*AddSegmentInfo=*/false) ||
       Name == ".llvmbc" || Name == ".llvmcmd")
     Kind = SectionKind::getMetadata();
+  if (const auto *F = dyn_cast<Function>(GO))
+    if (F->hasFnAttribute("cjinit"))
+      Name = ".cjinit_function";
   int Selection = 0;
   unsigned Characteristics = getCOFFSectionFlags(Kind, TM);
   StringRef COMDATSymName = "";

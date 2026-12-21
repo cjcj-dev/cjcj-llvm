@@ -40,10 +40,6 @@
 
 using namespace llvm;
 
-namespace llvm {
-extern cl::opt<bool> EnableStackGrow;
-}
-
 #define DEBUG_TYPE "localstackalloc"
 
 STATISTIC(NumAllocations, "Number of frame indices allocated into local block");
