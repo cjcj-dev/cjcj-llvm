@@ -534,6 +534,7 @@ static void assignCalleeSavedSpillSlots(MachineFunction &F,
       }
 
       CS.setFrameIdx(FrameIdx);
+
     }
   }
 
@@ -1460,14 +1461,19 @@ bool PEIImpl::replaceFrameIndexDebugInstr(MachineFunction &MF, MachineInstr &MI,
   // implementation other than historical accident.  The only
   // remaining difference is the unconditional use of the stack
   // pointer as the base register.
-  if (MI.getOpcode() == TargetOpcode::STATEPOINT) {
+  if (isStatepointOpcode(MI.getOpcode())) {
     assert((!MI.isDebugValue() || OpIdx == 0) &&
            "Frame indices can only appear as the first operand of a "
            "DBG_VALUE machine instruction");
     Register Reg;
     MachineOperand &Offset = MI.getOperand(OpIdx + 1);
-    StackOffset refOffset = TFI->getFrameIndexReferencePreferSP(
-        MF, MI.getOperand(OpIdx).getIndex(), Reg, /*IgnoreSPUpdates*/ false);
+    StackOffset refOffset =
+        MF.getFunction().hasCangjieGC()
+            ? TFI->getFrameIndexRefForCJ(MF, MI.getOperand(OpIdx).getIndex(),
+                                         Reg)
+            : TFI->getFrameIndexReferencePreferSP(
+                  MF, MI.getOperand(OpIdx).getIndex(), Reg,
+                  /*IgnoreSPUpdates*/ false);
     assert(!refOffset.getScalable() &&
            "Frame offsets with a scalable component are not supported");
     Offset.setImm(Offset.getImm() + refOffset.getFixed() + SPAdj);

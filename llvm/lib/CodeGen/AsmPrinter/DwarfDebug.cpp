@@ -27,8 +27,10 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineOperand.h"
+#include "llvm/CodeGen/StackMaps.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetLowering.h"
+#include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/DebugInfo/DWARF/DWARFDataExtractor.h"
@@ -38,6 +40,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCSection.h"
@@ -2131,6 +2134,10 @@ void DwarfDebug::beginInstruction(const MachineInstr *MI) {
            "Call bundle instructions are out of order");
     return true;
   };
+  auto IsCangjieSafepoint = [](const MachineInstr *I) {
+    return isStatepointOpcode(I->getOpcode()) &&
+           StatepointOpers(I).getID() == Cangjie::CJStatepointID::SafepointStub;
+  };
 
   // When describing calls, we need a label for the call instruction.
   if (!NoDebug && SP->areAllCallsDescribed() &&
@@ -2336,6 +2343,11 @@ findPrologueEndLoc(const MachineFunction *MF) {
   bool IsEmptyPrologue =
       !(F.hasPrologueData() || F.getMetadata(LLVMContext::MD_func_sanitize));
 
+  auto IsCangjieSafepoint = [](const MachineInstr *I) {
+    return isStatepointOpcode(I->getOpcode()) &&
+           StatepointOpers(I).getID() == Cangjie::CJStatepointID::SafepointStub;
+  };
+
   // Helper lambda to examine each instruction and potentially return it
   // as the prologue_end point.
   auto ExamineInst = [&](const MachineInstr &MI)
@@ -2345,7 +2357,7 @@ findPrologueEndLoc(const MachineFunction *MF) {
     bool isTrivRemat = TII.isTriviallyReMaterializable(MI);
     bool isFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
 
-    if (!isFrameSetup && MI.getDebugLoc()) {
+    if (!isFrameSetup && MI.getDebugLoc() && !IsCangjieSafepoint(&MI)) {
       // Scan forward to try to find a non-zero line number. The
       // prologue_end marks the first breakpoint in the function after the
       // frame setup, and a compiler-generated line 0 location is not a

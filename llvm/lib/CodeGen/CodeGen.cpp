@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/InitializePasses.h"
+#include "llvm/CodeGen/Passes.h"
 #include "llvm/PassRegistry.h"
 
 using namespace llvm;

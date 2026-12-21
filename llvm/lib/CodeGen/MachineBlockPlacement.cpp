@@ -1936,8 +1936,15 @@ void MachineBlockPlacement::buildChain(const MachineBasicBlock *HeadBB,
     // Look for the best viable successor if there is one to place immediately
     // after this block.
     auto Result = selectBestSuccessor(BB, Chain, BlockFilter);
-    MachineBasicBlock *BestSucc = Result.BB;
-    bool ShouldTailDup = Result.ShouldTailDup;
+    MachineBasicBlock *BestSucc;
+    bool ShouldTailDup = false;
+    if (F->getFunction().hasCangjieGC() && Result.BB &&
+        Result.BB->succ_empty() && !Result.BB->isReturnBlock()) {
+      BestSucc = nullptr;
+    } else {
+      BestSucc = Result.BB;
+      ShouldTailDup = Result.ShouldTailDup;
+    }
     if (allowTailDupPlacement(*F))
       ShouldTailDup |= (BestSucc && canTailDuplicateUnplacedPreds(
                                         BB, BestSucc, Chain, BlockFilter));

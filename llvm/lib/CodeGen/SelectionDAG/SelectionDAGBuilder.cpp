@@ -11,6 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "SelectionDAGBuilder.h"
+#include "../CJGCState.h"
+#include "../CJGCState.h"
 #include "SDNodeDbgValue.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -134,6 +136,9 @@ static cl::opt<unsigned> SwitchPeelThreshold(
     cl::desc("Set the case probability threshold for peeling the case from a "
              "switch statement. A value greater than 100 will void this "
              "optimization"));
+
+namespace llvm {
+}
 
 // Limit the width of DAG chains. This is important in general to prevent
 // DAG-based analysis from blowing up. For example, alias analysis and
@@ -1795,6 +1800,27 @@ SDValue SelectionDAGBuilder::getCopyFromRegs(const Value *V, Type *Ty) {
 }
 
 /// getValue - Return an SDValue for the given Value.
+SDValue SelectionDAGBuilder::getValue(const Value *V, SDValue Chain) {
+  DenseMap<const Value *, Register>::iterator It = FuncInfo.ValueMap.find(V);
+  SDValue Result;
+
+  if (It != FuncInfo.ValueMap.end()) {
+    Register InReg = It->second;
+
+    RegsForValue RFV(*DAG.getContext(), DAG.getTargetLoweringInfo(),
+                     DAG.getDataLayout(), InReg, V->getType(),
+                     std::nullopt); // This is not an ABI copy.
+    Result =
+        RFV.getCopyFromRegs(DAG, FuncInfo, getCurSDLoc(), Chain, nullptr, V);
+    resolveDanglingDebugInfo(V, Result);
+    NodeMap[V] = Result;
+    return Result;
+  } else {
+    return getValue(V);
+  }
+}
+
+/// getValue - Return an SDValue for the given Value.
 SDValue SelectionDAGBuilder::getValue(const Value *V) {
   // If we already have an SDValue for this value, use it. It's important
   // to do this first, so that we don't create a CopyFromReg if we already
@@ -2221,6 +2247,10 @@ void SelectionDAGBuilder::visitRet(const ReturnInst &I) {
   SmallVector<ISD::OutputArg, 8> Outs;
   SmallVector<SDValue, 8> OutVals;
 
+  // Skip dead return instruction.
+  if (I.getParent()->getParent()->isCangjieSafepointStub())
+    return;
+
   // Calls to @llvm.experimental.deoptimize don't generate a return value, so
   // lower
   //
@@ -2293,6 +2323,17 @@ void SelectionDAGBuilder::visitRet(const ReturnInst &I) {
 
       LLVMContext &Context = F->getContext();
       bool RetInReg = F->getAttributes().hasRetAttr(Attribute::InReg);
+      SmallVector<Type *, 4> ReturnTypes;
+      auto CollectReturnTypes = [&](auto &&Self, Type *Ty) -> void {
+        if (auto *ST = dyn_cast<StructType>(Ty)) {
+          for (Type *Element : ST->elements()) Self(Self, Element);
+        } else if (auto *AT = dyn_cast<ArrayType>(Ty)) {
+          for (uint64_t N = 0; N < AT->getNumElements(); ++N)
+            Self(Self, AT->getElementType());
+        } else if (!Ty->isVoidTy()) ReturnTypes.push_back(Ty);
+      };
+      CollectReturnTypes(CollectReturnTypes, I.getOperand(0)->getType());
+      assert(ReturnTypes.size() == NumValues && "return type decomposition");
 
       for (unsigned j = 0; j != NumValues; ++j) {
         EVT VT = TLI.getValueType(DL, Types[j]);
@@ -2314,10 +2355,11 @@ void SelectionDAGBuilder::visitRet(const ReturnInst &I) {
         if (RetInReg)
           Flags.setInReg();
 
-        if (I.getOperand(0)->getType()->isPointerTy()) {
+        Type *ReturnType = F->hasCangjieGC() ? ReturnTypes[j]
+                                           : I.getOperand(0)->getType();
+        if (auto *PT = dyn_cast<PointerType>(ReturnType)) {
           Flags.setPointer();
-          Flags.setPointerAddrSpace(
-              cast<PointerType>(I.getOperand(0)->getType())->getAddressSpace());
+          Flags.setPointerAddrSpace(PT->getAddressSpace());
         }
 
         if (NeedsRegBlock) {
@@ -3482,6 +3524,7 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
       visitPatchpoint(I, EHPadBB);
       break;
     case Intrinsic::experimental_gc_statepoint:
+    case Intrinsic::cj_gc_statepoint:
       LowerStatepoint(cast<GCStatepointInst>(I), EHPadBB);
       break;
     // wasm_throw, wasm_rethrow: This is usually done in visitTargetIntrinsic,
@@ -7806,7 +7849,33 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
   }
   case Intrinsic::gcread:
   case Intrinsic::gcwrite:
+  case Intrinsic::cj_gcread_ref:
+  case Intrinsic::cj_gcread_weakref:
+  case Intrinsic::cj_gcread_struct:
+  case Intrinsic::cj_gcread_static_ref:
+  case Intrinsic::cj_gcread_static_struct:
+  case Intrinsic::cj_gcwrite_ref:
+  case Intrinsic::cj_gcwrite_struct:
+  case Intrinsic::cj_gcwrite_static_ref:
+  case Intrinsic::cj_gcwrite_static_struct:
+  case Intrinsic::cj_maybe_local_write_struct:
+  case Intrinsic::cj_array_copy_ref:
+  case Intrinsic::cj_array_copy_struct:
+  case Intrinsic::cj_atomic_store:
+  case Intrinsic::cj_atomic_load:
+  case Intrinsic::cj_atomic_swap:
+  case Intrinsic::cj_atomic_compare_swap:
     llvm_unreachable("GC failed to lower gcread/gcwrite intrinsics!");
+  case Intrinsic::cj_get_fp_state:
+    Res = DAG.getNode(ISD::GET_FP_STATE, sdl, {MVT::i64, MVT::Other},
+                      {getRoot(), getValue(I.getArgOperand(0))});
+    setValue(&I, Res);
+    return;
+  case Intrinsic::cj_reset_fp_state:
+    Res = DAG.getNode(ISD::RESET_FP_STATE, sdl, MVT::Other, getRoot());
+    setValue(&I, Res);
+    DAG.setRoot(Res.getValue(0));
+    return;
   case Intrinsic::get_rounding:
     Res = DAG.getNode(ISD::GET_ROUNDING, sdl, {MVT::i32, MVT::Other}, getRoot());
     setValue(&I, Res);
@@ -7982,13 +8051,16 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
     visitPatchpoint(I);
     return;
   case Intrinsic::experimental_gc_statepoint:
+  case Intrinsic::cj_gc_statepoint:
     LowerStatepoint(cast<GCStatepointInst>(I));
     return;
   case Intrinsic::experimental_gc_result:
+  case Intrinsic::cj_gc_result:
     visitGCResult(cast<GCResultInst>(I));
     return;
   case Intrinsic::experimental_gc_relocate:
-    visitGCRelocate(cast<GCRelocateInst>(I));
+  case Intrinsic::cj_gc_relocate:
+    visitRelocate(cast<GCRelocateInst>(I));
     return;
   case Intrinsic::instrprof_cover:
     llvm_unreachable("instrprof failed to lower a cover");
@@ -12004,6 +12076,18 @@ findArgumentCopyElisionCandidates(const DataLayout &DL,
   }
 }
 
+static bool containsGCPtrType(const Type *Ty) {
+  if (const auto *PT = dyn_cast<PointerType>(Ty))
+    return PT->getAddressSpace() == 1;
+  if (const auto *ST = dyn_cast<StructType>(Ty))
+    return any_of(ST->elements(), containsGCPtrType);
+  if (const auto *AT = dyn_cast<ArrayType>(Ty))
+    return containsGCPtrType(AT->getElementType());
+  if (const auto *VT = dyn_cast<VectorType>(Ty))
+    return containsGCPtrType(VT->getElementType());
+  return false;
+}
+
 /// Try to elide argument copies from memory into a local alloca. Succeeds if
 /// ArgVal is a load from a suitable fixed stack object.
 static void tryToElideArgumentCopy(
@@ -13281,3 +13365,5 @@ void SelectionDAGBuilder::visitCallBrLandingPad(const CallInst &I) {
                           DAG.getVTList(ResultVTs), ResultValues);
   setValue(&I, V);
 }
+
+bool llvm::SelectionDAGBuilder::needToDisableTailCall(const CallBase &, const TargetLowering &, bool) const { return false; }

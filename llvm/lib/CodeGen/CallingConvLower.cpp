@@ -79,6 +79,18 @@ bool CCState::IsShadowAllocatedReg(MCRegister Reg) const {
   return true;
 }
 
+void CCState::AddAlignedCallFrameSizeMetaDataForCJFFI(Function *Func,
+                                                     unsigned CallFrameSize) const {
+  if (!Func || (!Func->hasFnAttribute("cj2c") && !Func->hasFnAttribute("c2cj")))
+    return;
+  LLVMContext &Ctx = Func->getContext();
+  if (!Func->isVarArg() && Func->getMetadata("CallFrameSizeForCJFFI")) return;
+  unsigned Aligned = alignTo(CallFrameSize, 16u);
+  Func->setMetadata("CallFrameSizeForCJFFI",
+                    MDTuple::get(Ctx, ConstantAsMetadata::get(
+                        ConstantInt::get(Type::getInt64Ty(Ctx), Aligned))));
+}
+
 /// Analyze an array of argument values,
 /// incorporating info about the formals into this state.
 void

@@ -222,7 +222,7 @@ void MachineFunction::init() {
 
   setUnsafeStackSize(F, *FrameInfo);
 
-  if (F.hasFnAttribute(Attribute::StackAlignment))
+  if (CanRealignSP && F.hasFnAttribute(Attribute::StackAlignment))
     FrameInfo->ensureMaxAlignment(*F.getFnStackAlign());
 
   ConstantPool = new (Allocator) MachineConstantPool(getDataLayout());

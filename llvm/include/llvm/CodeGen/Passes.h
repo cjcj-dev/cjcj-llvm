@@ -27,6 +27,7 @@ namespace llvm {
 class FunctionPass;
 class MachineFunction;
 class MachineFunctionPass;
+class PassRegistry;
 class ModulePass;
 class Pass;
 class TargetMachine;
@@ -38,6 +39,12 @@ namespace vfs {
 class FileSystem;
 } // namespace vfs
 
+extern char &CJStackPointerInserterID;
+
+LLVM_ABI FunctionPass *createCJBarrierLoweringPass(CodeGenOptLevel OptLevel);
+extern char &CJBarrierLoweringID;
+void initializeCJBarrierLoweringPass(PassRegistry &);
+void initializeCJStackPointerInserterPass(PassRegistry &);
 } // namespace llvm
 
 // List of target independent CodeGen pass IDs.

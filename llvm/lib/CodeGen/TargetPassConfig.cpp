@@ -1176,6 +1176,7 @@ void TargetPassConfig::addMachinePasses() {
   addPass(&RemoveRedundantDebugValuesID);
 
   addPass(&FixupStatepointCallerSavedID);
+  addPass(&CJStackPointerInserterID);
 
   // Insert prolog/epilog code.  Eliminate abstract frame index references...
   if (getOptLevel() != CodeGenOptLevel::None) {

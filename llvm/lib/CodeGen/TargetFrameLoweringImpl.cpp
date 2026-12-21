@@ -75,6 +75,11 @@ TargetFrameLowering::getFrameIndexReferenceFromSP(const MachineFunction &MF,
                                getOffsetOfLocalArea());
 }
 
+StackOffset TargetFrameLowering::getFrameIndexRefForCJ(const MachineFunction &MF, int FI,
+                                                      Register &FrameReg) const {
+  return getFrameIndexReference(MF, FI, FrameReg);
+}
+
 bool TargetFrameLowering::needsFrameIndexResolution(
     const MachineFunction &MF) const {
   return MF.getFrameInfo().hasStackObjects();

@@ -116,9 +116,44 @@ class SectionKind {
            /// can write to them.  If it chooses to, the dynamic linker can
            /// mark the pages these globals end up on as read-only after it is
            /// done with its relocation phase.
-           ReadOnlyWithRel
+           ReadOnlyWithRel,
+
+           CJMetadataInfo,
+               CJTypeTemplate,
+               CJStaticGenericTI,
+               CJTypeInfo,
+               CJTypeFields,
+               CJTypeExt,
+               CJMTable,
+               CJInnerTypeExtensions,
+               CJOuterTypeExtensions,
+               CJReflectPkgInfo,
+               CJReflectGV,
+               CJReflectGeneticTI,
+               CJGCTib,
   } K : 8;
+
 public:
+  bool isCJMetadataInfo() const { return K == CJMetadataInfo; }
+  bool isCJTypeInfo() const { return K == CJTypeInfo; }
+  bool isCJTypeTemplate() const { return K == CJTypeTemplate; }
+  bool isCJTypeFields() const { return K == CJTypeFields; }
+  bool isCJGCTib() const { return K == CJGCTib; }
+  bool isCJMTable() const { return K == CJMTable; }
+  bool isCJTypeExt() const { return K == CJTypeExt; }
+  bool isCJReflectPkgInfo() const { return K == CJReflectPkgInfo; }
+  bool isCJReflectGV() const { return K == CJReflectGV; }
+  bool isCJStaticGenericTI() const { return K == CJStaticGenericTI; }
+  bool isCJInnerTypeExtensions() const { return K == CJInnerTypeExtensions; }
+  bool isCJOuterTypeExtensions() const { return K == CJOuterTypeExtensions; }
+  bool isCJReflectGenericTI() const { return K == CJReflectGeneticTI; }
+  bool isCJMetaData() const {
+    return isCJMetadataInfo() || isCJTypeInfo() || isCJTypeTemplate() ||
+           isCJTypeFields() || isCJGCTib() || isCJMTable() ||
+           isCJReflectPkgInfo() || isCJReflectGV() || isCJStaticGenericTI() ||
+           isCJInnerTypeExtensions() || isCJOuterTypeExtensions() ||
+           isCJReflectGenericTI() || isCJTypeExt();
+  }
 
   bool isMetadata() const { return K == Metadata; }
 
@@ -163,7 +198,8 @@ public:
   bool isThreadBSSLocal() const { return K == ThreadBSSLocal; }
 
   bool isGlobalWriteableData() const {
-    return isBSS() || isCommon() || isData() || isReadOnlyWithRel();
+    return isBSS() || isCommon() || isData() || isReadOnlyWithRel() ||
+           isCJData();
   }
 
   bool isBSS() const { return K == BSS || K == BSSLocal || K == BSSExtern; }
@@ -173,6 +209,16 @@ public:
   bool isCommon() const { return K == Common; }
 
   bool isData() const { return K == Data; }
+  bool isCJReadOnly() const {
+    return isCJGCTib() || isCJOuterTypeExtensions() || isCJStaticGenericTI();
+  }
+  bool isCJRetained() const {
+    return isCJTypeInfo() || isCJTypeExt() || isCJReflectPkgInfo() ||
+           isCJOuterTypeExtensions() || isCJStaticGenericTI();
+  }
+  bool isCJData() const {
+    return isCJMetaData() && !isCJMetadataInfo() && !isCJReadOnly();
+  }
 
   bool isReadOnlyWithRel() const {
     return K == ReadOnlyWithRel;
@@ -211,6 +257,23 @@ public:
   static SectionKind getBSSExtern() { return get(BSSExtern); }
   static SectionKind getCommon() { return get(Common); }
   static SectionKind getData() { return get(Data); }
+  static SectionKind getCJMetadataInfo() { return get(CJMetadataInfo); }
+  static SectionKind getCJTypeTemplate() { return get(CJTypeTemplate); }
+  static SectionKind getCJTypeInfo() { return get(CJTypeInfo); }
+  static SectionKind getCJTypeFields() { return get(CJTypeFields); }
+  static SectionKind getCJGCTib() { return get(CJGCTib); }
+  static SectionKind getCJMTable() { return get(CJMTable); }
+  static SectionKind getCJTypeExt() { return get(CJTypeExt); }
+  static SectionKind getCJReflectGV() { return get(CJReflectGV); }
+  static SectionKind getCJReflectPkgInfo() { return get(CJReflectPkgInfo); }
+  static SectionKind getCJStaticGenericTI() { return get(CJStaticGenericTI); }
+  static SectionKind getCJReflectGenericTI() { return get(CJReflectGeneticTI); }
+  static SectionKind getCJInnerTypeExtensions() {
+    return get(CJInnerTypeExtensions);
+  }
+  static SectionKind getCJOuterTypeExtensions() {
+    return get(CJOuterTypeExtensions);
+  }
   static SectionKind getReadOnlyWithRel() { return get(ReadOnlyWithRel); }
 };
 

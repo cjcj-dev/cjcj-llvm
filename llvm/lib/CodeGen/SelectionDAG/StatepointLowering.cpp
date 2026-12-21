@@ -20,6 +20,8 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/TargetParser/Triple.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/FunctionLoweringInfo.h"
 #include "llvm/CodeGen/GCMetadata.h"
 #include "llvm/CodeGen/ISDOpcodes.h"
@@ -34,6 +36,7 @@
 #include "llvm/CodeGenTypes/MachineValueType.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/GCStrategy.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
@@ -52,6 +55,11 @@
 #include <utility>
 
 using namespace llvm;
+
+namespace llvm {
+extern cl::opt<bool> EnableSafepointOutline;
+extern cl::opt<unsigned> CJSafepointPollMaxRegistersForGCPointers;
+}
 
 #define DEBUG_TYPE "statepoint-lowering"
 
@@ -85,8 +93,11 @@ static void pushStackMapConstant(SmallVectorImpl<SDValue>& Ops,
 
 void StatepointLoweringState::startNewStatepoint(SelectionDAGBuilder &Builder) {
   // Consistency check
-  assert(PendingGCRelocateCalls.empty() &&
-         "Trying to visit statepoint before finished processing previous one");
+#ifndef NDEBUG
+  if (!IsFastISel)
+    assert(PendingGCRelocateCalls.empty() &&
+           "Trying to visit statepoint before finished processing previous one");
+#endif
   Locations.clear();
   NextSlotToAllocate = 0;
   // Need to resize this on each safepoint - we need the two to stay in sync and
@@ -99,8 +110,11 @@ void StatepointLoweringState::startNewStatepoint(SelectionDAGBuilder &Builder) {
 void StatepointLoweringState::clear() {
   Locations.clear();
   AllocatedStackSlots.clear();
-  assert(PendingGCRelocateCalls.empty() &&
-         "cleared before statepoint sequence completed");
+#ifndef NDEBUG
+  if (!IsFastISel)
+    assert(PendingGCRelocateCalls.empty() &&
+           "cleared before statepoint sequence completed");
+#endif
 }
 
 SDValue
@@ -165,7 +179,8 @@ static std::optional<int> findPreviousSpillSlot(const Value *Val,
     return std::nullopt;
 
   // Spill location is known for gc relocates
-  if (const auto *Relocate = dyn_cast<GCRelocateInst>(Val)) {
+  if (isa<GCRelocateInst>(Val)) {
+    const auto *Relocate = dyn_cast<GCProjectionInst>(Val);
     const Value *Statepoint = Relocate->getStatepoint();
     assert((isa<GCStatepointInst>(Statepoint) || isa<UndefValue>(Statepoint)) &&
            "GetStatepoint must return one of two types");
@@ -312,10 +327,16 @@ static void reservePreviousStackSlotForValue(const Value *IncomingValue,
   Builder.StatepointLowering.setLocation(Incoming, Loc);
 }
 
-/// Extract call from statepoint, lower it and return pointer to the
-/// call node. Also update NodeMap so that getValue(statepoint) will
-/// reference lowered call result
-static std::pair<SDValue, SDNode *> lowerCallFromStatepointLoweringInfo(
+namespace {
+struct StatepointCallLoweringResult {
+  SDValue ReturnValue;
+  SDNode *CallNode = nullptr;
+  SDNode *CallSeqEnd = nullptr;
+};
+}
+
+/// Extract call from statepoint and return the call and call sequence nodes.
+static StatepointCallLoweringResult lowerCallFromStatepointLoweringInfo(
     SelectionDAGBuilder::StatepointLoweringInfo &SI,
     SelectionDAGBuilder &Builder) {
   SDValue ReturnValue, CallEndVal;
@@ -323,9 +344,8 @@ static std::pair<SDValue, SDNode *> lowerCallFromStatepointLoweringInfo(
       Builder.lowerInvokable(SI.CLI, SI.EHPadBB);
   SDNode *CallEnd = CallEndVal.getNode();
 
-  // Get a call instruction from the call sequence chain.  Tail calls are not
-  // allowed.  The following code is essentially reverse engineering X86's
-  // LowerCallTo.
+  // Get a call instruction from the call sequence chain.  The following code is
+  // essentially reverse engineering X86's LowerCallTo.
   //
   // We are expecting DAG to have the following form:
   //
@@ -350,9 +370,20 @@ static std::pair<SDValue, SDNode *> lowerCallFromStatepointLoweringInfo(
       while (CallEnd->getOpcode() == ISD::CopyFromReg)
         CallEnd = CallEnd->getOperand(0).getNode();
   }
+  if (CallEnd->getOpcode() == ISD::TokenFactor) {
+    CallEnd = CallEnd->getOperand(0).getOperand(0).getNode();
+  }
 
   assert(CallEnd->getOpcode() == ISD::CALLSEQ_END && "expected!");
-  return std::make_pair(ReturnValue, CallEnd->getOperand(0).getNode());
+  return {ReturnValue, CallEnd->getOperand(0).getNode(), CallEnd};
+}
+
+static bool isStatepointTailCallSequenceSafe(SDNode *CallSeqEnd) {
+  assert(CallSeqEnd->getOpcode() == ISD::CALLSEQ_END && "expected!");
+  auto *AdjStackUp = dyn_cast<ConstantSDNode>(CallSeqEnd->getOperand(1));
+  auto *CalleePopBytes = dyn_cast<ConstantSDNode>(CallSeqEnd->getOperand(2));
+  return AdjStackUp && CalleePopBytes && AdjStackUp->getZExtValue() == 0 &&
+         CalleePopBytes->getZExtValue() == 0;
 }
 
 static MachineMemOperand* getMachineMemOperand(MachineFunction &MF,
@@ -405,8 +436,10 @@ spillIncomingStatepointValue(SDValue Incoming, SDValue Chain,
     auto *StoreMMO = MF.getMachineMemOperand(
         PtrInfo, MachineMemOperand::MOStore, MFI.getObjectSize(Index),
         MFI.getObjectAlign(Index));
-    Chain = Builder.DAG.getStore(Chain, Builder.getCurSDLoc(), Incoming, Loc,
-                                 StoreMMO);
+    Chain = Builder.DAG.getStore(Chain,
+                                 Builder.DAG.getMachineFunction().getFunction().hasCangjieGC()
+                                     ? SDLoc() : Builder.getCurSDLoc(),
+                                 Incoming, Loc, StoreMMO);
 
     MMO = getMachineMemOperand(MF, *cast<FrameIndexSDNode>(Loc));
 
@@ -417,6 +450,28 @@ spillIncomingStatepointValue(SDValue Incoming, SDValue Chain,
   return std::make_tuple(Loc, Chain, MMO);
 }
 
+using FieldInfo = std::pair<Value *, signed>;
+
+static void
+lowerStructFieldsValue(SmallVector<FieldInfo, 16> &Fields,
+                       SmallVectorImpl<SDValue> &Ops,
+                       SelectionDAGBuilder &Builder,
+                       DenseMap<SDValue, unsigned> &AllocaPtrsIndexMap) {
+  SDLoc L = Builder.getCurSDLoc();
+  pushStackMapConstant(Ops, Builder, Fields.size());
+  for (auto &P : Fields) {
+    SDValue PtrSD = Builder.getValue(P.first);
+    assert(AllocaPtrsIndexMap.count(PtrSD) && "struct not found in index map");
+    const DataLayout &DL = Builder.DAG.getDataLayout();
+    APInt Offsets(DL.getIndexSizeInBits(0), P.second, true);
+    auto VT =
+        Builder.DAG.getTarget().getTargetTriple().isARM() ? MVT::i32 : MVT::i64;
+    Ops.push_back(
+        Builder.DAG.getTargetConstant(AllocaPtrsIndexMap[PtrSD], L, VT));
+    Ops.push_back(Builder.DAG.getTargetConstant(Offsets, L, VT));
+  }
+}
+
 /// Lower a single value incoming to a statepoint node.  This value can be
 /// either a deopt value or a gc value, the handling is the same.  We special
 /// case constants and allocas, then fall back to spilling if required.
@@ -425,7 +480,6 @@ lowerIncomingStatepointValue(SDValue Incoming, bool RequireSpillSlot,
                              SmallVectorImpl<SDValue> &Ops,
                              SmallVectorImpl<MachineMemOperand *> &MemRefs,
                              SelectionDAGBuilder &Builder) {
-  
   if (willLowerDirectly(Incoming)) {
     if (FrameIndexSDNode *FI = dyn_cast<FrameIndexSDNode>(Incoming)) {
       // This handles allocas as arguments to the statepoint (this is only
@@ -469,8 +523,6 @@ lowerIncomingStatepointValue(SDValue Incoming, bool RequireSpillSlot,
     llvm_unreachable("unhandled direct lowering case");
   }
 
-
-
   if (!RequireSpillSlot) {
     // If this value is live in (not live-on-return, or live-through), we can
     // treat it the same way patchpoint treats it's "live in" values.  We'll
@@ -497,6 +549,31 @@ lowerIncomingStatepointValue(SDValue Incoming, bool RequireSpillSlot,
 
 }
 
+static SDValue lowerToSpillSlot(SmallVectorImpl<MachineMemOperand *> &MemRefs,
+                                SDValue SDV, SelectionDAGBuilder &Builder) {
+  auto Res = spillIncomingStatepointValue(SDV, Builder.getRoot(), Builder);
+  if (auto *MMO = std::get<2>(Res))
+    MemRefs.push_back(MMO);
+  Builder.DAG.setRoot(std::get<1>(Res));
+  return std::get<0>(Res);
+}
+
+struct LowerStackInfo {
+  SelectionDAGBuilder::StatepointLoweringInfo &SI;
+  SmallVectorImpl<SDValue> &Ops;
+  SelectionDAGBuilder &Builder;
+  SmallVectorImpl<MachineMemOperand *> &MemRefs;
+  LowerStackInfo(SelectionDAGBuilder::StatepointLoweringInfo &SI,
+                 SmallVectorImpl<SDValue> &Ops, SelectionDAGBuilder &Builder,
+                 SmallVectorImpl<MachineMemOperand *> &MemRefs)
+      : SI(SI), Ops(Ops), Builder(Builder), MemRefs(MemRefs) {}
+  void lowerStackValue(SmallSetVector<SDValue, 16> &Values) {
+    pushStackMapConstant(Ops, Builder, Values.size());
+    for (SDValue V : Values)
+      Ops.push_back(lowerToSpillSlot(MemRefs, V, Builder));
+  }
+};
+
 /// Return true if value V represents the GC value. The behavior is conservative
 /// in case it is not sure that value is not GC the function returns true.
 static bool isGCValue(const Value *V, SelectionDAGBuilder &Builder) {
@@ -507,6 +584,25 @@ static bool isGCValue(const Value *V, SelectionDAGBuilder &Builder) {
     if (auto IsManaged = GFI->getStrategy().isGCManagedPointer(Ty))
       return *IsManaged;
   return true; // conservative
+}
+
+/// An inline Cangjie safepoint poll calls CJ_MCC_HandleSafepoint only on its
+/// slow path. That stub saves every general-purpose register into the save area
+/// the runtime stack walker maps for the poll's immediate managed sender
+/// (FrameType::SAFEPOINT), so GC pointers live across the poll may stay in
+/// registers preserved by the poll's register mask; the stack map then names the
+/// register. Ordinary call statepoints keep their frame-slot roots.
+static bool
+keepsSafepointPollGCPointersInRegisters(
+    const SelectionDAGBuilder::StatepointLoweringInfo &SI,
+    SelectionDAGBuilder &Builder) {
+  if (!Builder.DAG.getMachineFunction().getFunction().hasCangjieGC() ||
+      EnableSafepointOutline ||
+      SI.ID != Cangjie::CJStatepointID::Safepoint ||
+      CJSafepointPollMaxRegistersForGCPointers == 0)
+    return false;
+  const Triple &TT = Builder.DAG.getTarget().getTargetTriple();
+  return TT.getArch() == Triple::x86_64 && TT.isOSLinux();
 }
 
 /// Lower deopt state and gc pointer arguments of the statepoint.  The actual
@@ -539,13 +635,19 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
   const bool LiveInDeopt =
     SI.StatepointFlags & (uint64_t)StatepointFlags::DeoptLiveIn;
 
-  // Decide which deriver pointers will go on VRegs
-  unsigned MaxVRegPtrs = MaxRegistersForGCPointers.getValue();
+  // Cangjie O0 statepoints must spill roots, including exceptional paths.
+  const MachineFunction &MF = Builder.DAG.getMachineFunction();
+  const bool SpillRoots = MF.getFunction().hasCangjieGC() &&
+                          (MF.getTarget().getOptLevel() == CodeGenOptLevel::None ||
+                           MF.getFunction().hasOptNone());
+  unsigned MaxVRegPtrs = SpillRoots ? 0 : MaxRegistersForGCPointers.getValue();
+  if (!SpillRoots && keepsSafepointPollGCPointersInRegisters(SI, Builder))
+    MaxVRegPtrs = std::max(MaxVRegPtrs,
+                           CJSafepointPollMaxRegistersForGCPointers.getValue());
 
-  // Pointers used on exceptional path of invoke statepoint.
-  // We cannot assing them to VRegs.
+  // Exclude roots used on the exceptional path unless explicitly enabled.
   SmallSet<SDValue, 8> LPadPointers;
-  if (!UseRegistersForGCPointersInLandingPad)
+  if (MaxVRegPtrs && !UseRegistersForGCPointersInLandingPad)
     if (const auto *StInvoke =
             dyn_cast_or_null<InvokeInst>(SI.StatepointInstr)) {
       LandingPadInst *LPI = StInvoke->getLandingPadInst();
@@ -562,6 +664,8 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
   SmallSetVector<SDValue, 16> LoweredGCPtrs;
   // Map lowered GC Pointer value to the index in above vector
   DenseMap<SDValue, unsigned> GCPtrIndexMap;
+  // List of unique lowered Stack Pointer values.
+  SmallSetVector<SDValue, 16> LoweredStackPtrs;
 
   unsigned CurNumVRegs = 0;
 
@@ -663,8 +767,32 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
     lowerIncomingStatepointValue(SDV, !LowerAsVReg.count(SDV), Ops, MemRefs,
                                  Builder);
 
-  // Copy to out vector. LoweredGCPtrs will be empty after this point.
-  GCPtrs = LoweredGCPtrs.takeVector();
+  // List of unique alloca ptr values.
+  SmallSetVector<SDValue, 16> AllocaPtrs;
+  // Map lowered Alloca value to the index in above vector
+  DenseMap<SDValue, unsigned> AllocaPtrsIndexMap;
+  SmallVector<FieldInfo, 16> Fields;
+  const DataLayout &DL = Builder.DAG.getDataLayout();
+
+  auto recordAllocaPtr = [&](const Value *V) {
+    SDValue PtrSD = Builder.getValue(V);
+    if (!AllocaPtrs.insert(PtrSD))
+      return; // skip duplicates
+    AllocaPtrsIndexMap[PtrSD] = AllocaPtrs.size() - 1;
+  };
+
+  for (Value *V : SI.StructArgs) {
+    Value *Base = nullptr;
+    if (isa<AllocaInst>(V)) {
+      Base = V;
+      Fields.push_back(std::make_pair(Base, -1));
+    } else {
+      APInt Offsets(DL.getIndexSizeInBits(0), 0);
+      Base = V->stripAndAccumulateConstantOffsets(DL, Offsets, false);
+      Fields.push_back(std::make_pair(Base, Offsets.getZExtValue()));
+    }
+    recordAllocaPtr(Base);
+  }
 
   // If there are any explicit spill slots passed to the statepoint, record
   // them, but otherwise do not do anything special.  These are user provided
@@ -672,11 +800,10 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
   // it is the contents of the slot which may get updated, not the pointer to
   // the alloca
   SmallVector<SDValue, 4> Allocas;
-  for (Value *V : SI.GCLives) {
-    SDValue Incoming = Builder.getValue(V);
-    if (FrameIndexSDNode *FI = dyn_cast<FrameIndexSDNode>(Incoming)) {
+  auto processAlloca = [&](SDValue SDV) {
+    if (FrameIndexSDNode *FI = dyn_cast<FrameIndexSDNode>(SDV)) {
       // This handles allocas as arguments to the statepoint
-      assert(Incoming.getValueType() == Builder.getFrameIndexTy() &&
+      assert(SDV.getValueType() == Builder.getFrameIndexTy() &&
              "Incoming value is a frame index!");
       Allocas.push_back(Builder.DAG.getTargetFrameIndex(
           FI->getIndex(), Builder.getFrameIndexTy()));
@@ -685,7 +812,25 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
       auto *MMO = getMachineMemOperand(MF, *FI);
       MemRefs.push_back(MMO);
     }
+  };
+
+  for (Value *V : SI.GCLives)
+    processAlloca(Builder.getValue(V));
+
+  for (Value *V : SI.GCArgs) {
+    SDValue PtrSD = Builder.getValue(V);
+    processAlloca(PtrSD);
   }
+
+  for (SDValue SDV : AllocaPtrs) {
+    if (isa<FrameIndexSDNode>(SDV)) {
+      processAlloca(SDV);
+    } else {
+      // If the alloca is not an FI, it is a relocated value, record it.
+      Allocas.push_back(lowerToSpillSlot(MemRefs, SDV, Builder));
+    }
+  }
+
   pushStackMapConstant(Ops, Builder, Allocas.size());
   Ops.append(Allocas.begin(), Allocas.end());
 
@@ -702,6 +847,45 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
     Ops.push_back(
         Builder.DAG.getTargetConstant(GCPtrIndexMap[Derived], L, MVT::i64));
   }
+
+  // Finally, we record the fields and stack ptrs.
+  if (Builder.DAG.getMachineFunction().getFunction().hasCangjieGC()) {
+    lowerStructFieldsValue(Fields, Ops, Builder, AllocaPtrsIndexMap);
+    LowerStackInfo Info(SI, Ops, Builder, MemRefs);
+    Info.lowerStackValue(LoweredStackPtrs);
+  }
+
+  // Copy to out vector. LoweredGCPtrs will be empty after this point.
+  GCPtrs = LoweredGCPtrs.takeVector();
+}
+
+void SelectionDAGBuilder::handleRelocationForVReg(
+    SDValue SD, SDValue Relocated, const Instruction *Relocate,
+    StatepointLoweringInfo &SI, DenseMap<SDValue, Register> &VirtRegs) {
+  // Handle local relocate. Note that different relocates might
+  // map to the same SDValue.
+  if (SI.StatepointInstr->getParent() == Relocate->getParent()) {
+    SDValue Res = StatepointLowering.getLocation(SD);
+    if (Res)
+      assert(Res == Relocated);
+    else
+      StatepointLowering.setLocation(SD, Relocated);
+    return;
+  }
+
+  // Handle multiple gc.relocates of the same input efficiently.
+  if (VirtRegs.count(SD))
+    return;
+
+  auto *RetTy = Relocate->getType();
+  Register Reg = FuncInfo.CreateRegs(RetTy);
+  RegsForValue RFV(*DAG.getContext(), DAG.getTargetLoweringInfo(),
+                   DAG.getDataLayout(), Reg, RetTy, std::nullopt);
+  SDValue Chain = DAG.getRoot();
+  RFV.getCopyToRegs(Relocated, DAG, getCurSDLoc(), Chain, nullptr);
+  PendingExports.push_back(Chain);
+
+  VirtRegs[SD] = Reg;
 }
 
 SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
@@ -742,9 +926,11 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
   SI.CLI.setChain(getRoot());
 
   // Get call node, we will replace it later with statepoint
-  SDValue ReturnVal;
-  SDNode *CallNode;
-  std::tie(ReturnVal, CallNode) = lowerCallFromStatepointLoweringInfo(SI, *this);
+  StatepointCallLoweringResult CallLoweringResult =
+      lowerCallFromStatepointLoweringInfo(SI, *this);
+  SDValue ReturnVal = CallLoweringResult.ReturnValue;
+  SDNode *CallNode = CallLoweringResult.CallNode;
+  SDNode *CallSeqEnd = CallLoweringResult.CallSeqEnd;
 
   // Construct the actual GC_TRANSITION_START, STATEPOINT, and GC_TRANSITION_END
   // nodes with all the appropriate arguments and return values.
@@ -769,6 +955,10 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
   const bool IsGCTransition =
       (SI.StatepointFlags & (uint64_t)StatepointFlags::GCTransition) ==
       (uint64_t)StatepointFlags::GCTransition;
+  if (SI.IsTailCall &&
+      (IsGCTransition || !SI.CLI.RetTy->isVoidTy() || !SI.GCRelocates.empty() ||
+       !isStatepointTailCallSequenceSafe(CallSeqEnd)))
+    SI.IsTailCall = false;
   if (IsGCTransition) {
     SmallVector<SDValue, 8> TSOps;
 
@@ -812,7 +1002,7 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
   Ops.push_back(DAG.getTargetConstant(NumCallRegArgs, getCurSDLoc(), MVT::i32));
 
   // Add call target
-  SDValue CallTarget = SDValue(CallNode->getOperand(1).getNode(), 0);
+  SDValue CallTarget = CallNode->getOperand(1);
   Ops.push_back(CallTarget);
 
   // Add call arguments
@@ -860,8 +1050,9 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
   NodeTys.push_back(MVT::Glue);
 
   unsigned NumResults = NodeTys.size();
+  unsigned StatepointOpcode = TargetOpcode::STATEPOINT;
   MachineSDNode *StatepointMCNode =
-    DAG.getMachineNode(TargetOpcode::STATEPOINT, getCurSDLoc(), NodeTys, Ops);
+      DAG.getMachineNode(StatepointOpcode, getCurSDLoc(), NodeTys, Ops);
   DAG.setNodeMemRefs(StatepointMCNode, MemRefs);
 
   // For values lowered to tied-defs, create the virtual registers if used
@@ -889,8 +1080,7 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
     }
 
     // Handle multiple gc.relocates of the same input efficiently.
-    auto [VRegIt, Inserted] = VirtRegs.try_emplace(SD);
-    if (!Inserted)
+    if (VirtRegs.count(SD))
       continue;
 
     auto *RetTy = Relocate->getType();
@@ -901,14 +1091,14 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
     RFV.getCopyToRegs(Relocated, DAG, getCurSDLoc(), Chain, nullptr);
     PendingExports.push_back(Chain);
 
-    VRegIt->second = Reg;
+    VirtRegs[SD] = Reg;
   }
 
   // Record for later use how each relocation was lowered.  This is needed to
   // allow later gc.relocates to mirror the lowering chosen.
   const Instruction *StatepointInstr = SI.StatepointInstr;
   auto &RelocationMap = FuncInfo.StatepointRelocationMaps[StatepointInstr];
-  for (const GCRelocateInst *Relocate : SI.GCRelocates) {
+  auto RelocationRecord = [&](const GCRelocateInst *Relocate) {
     const Value *V = Relocate->getDerivedPtr();
     SDValue SDV = getValue(V);
     SDValue Loc = StatepointLowering.getLocation(SDV);
@@ -939,9 +1129,11 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
         ExportFromCurrentBlock(V);
     }
     RelocationMap[Relocate] = Record;
-  }
+  };
 
-  
+  for (const GCRelocateInst *Relocate : SI.GCRelocates) {
+    RelocationRecord(Relocate);
+  }
 
   SDNode *SinkNode = StatepointMCNode;
 
@@ -979,8 +1171,13 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
   unsigned NumSinkValues = SinkNode->getNumValues();
   SDValue StatepointValues[2] = {SDValue(SinkNode, NumSinkValues - 2),
                                  SDValue(SinkNode, NumSinkValues - 1)};
-  DAG.ReplaceAllUsesWith(CallNode, StatepointValues);
-  // Remove original call node
+  if (SI.IsTailCall) {
+    DAG.ReplaceAllUsesWith(CallSeqEnd, StatepointValues);
+    DAG.DeleteNode(CallSeqEnd);
+  } else {
+    DAG.ReplaceAllUsesWith(CallNode, StatepointValues);
+  }
+  // Remove original call node.
   DAG.DeleteNode(CallNode);
 
   // Since we always emit CopyToRegs (even for local relocates), we must
@@ -1028,7 +1225,7 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
 
   SDValue ActualCallee;
   SDValue Callee = getValue(I.getActualCalledOperand());
-
+  bool VarArg = false;
   if (I.getNumPatchBytes() > 0) {
     // If we've been asked to emit a nop sequence instead of a call instruction
     // for this statepoint then don't lower the call target, but use a constant
@@ -1038,6 +1235,7 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
     ActualCallee = DAG.getUNDEF(Callee.getValueType());
   } else {
     ActualCallee = Callee;
+    VarArg = I.getFunctionType()->isVarArg();
   }
 
   const auto GCResultLocality = getGCResultLocality(I);
@@ -1050,6 +1248,7 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
                            I.getNumCallArgs(), ActualCallee,
                            I.getActualReturnType(), retAttrs,
                            /*IsPatchPoint=*/false);
+  SI.CLI.setVarArg(VarArg);
 
   // There may be duplication in the gc.relocate list; such as two copies of
   // each relocation on normal and exceptional path for an invoke.  We only
@@ -1069,6 +1268,14 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
     SI.GCRelocates.push_back(Relocate);
 
     SDValue DerivedSD = getValue(Relocate->getDerivedPtr());
+    SDValue BaseSD = getValue(Relocate->getBasePtr());
+    if (I.getParent()->getParent()->hasCangjieGC()) {
+      if (ConstantSDNode *Base = dyn_cast<ConstantSDNode>(BaseSD)) {
+        if (Base->getZExtValue() == 0)
+          continue;
+      }
+    }
+
     if (Seen.insert(DerivedSD).second) {
       SI.Bases.push_back(Relocate->getBasePtr());
       SI.Ptrs.push_back(Relocate->getDerivedPtr());
@@ -1091,6 +1298,9 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
   }
 
   SI.GCLives = ArrayRef<const Use>(I.gc_live_begin(), I.gc_live_end());
+  SI.GCArgs = SI.GCLives;
+  SI.StructArgs = ArrayRef<const Use>(I.struct_args_begin(),
+                                      I.struct_args_end());
   SI.StatepointInstr = &I;
   SI.ID = I.getID();
 
@@ -1101,11 +1311,27 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
   SI.StatepointFlags = I.getFlags();
   SI.NumPatchBytes = I.getNumPatchBytes();
   SI.EHPadBB = EHPadBB;
+  SI.ActualCalledFunction = I.getActualCalledFunction();
+  const Triple &TT = DAG.getTarget().getTargetTriple();
+  SI.IsTailCall = I.isTailCall() && I.getNumPatchBytes() == 0 &&
+                  (TT.isAArch64() || TT.isX86()) &&
+                  !needToDisableTailCall(I, DAG.getTargetLoweringInfo(),
+                                         I.isMustTailCall()) &&
+                  isInTailCallPosition(I, DAG.getTarget()) &&
+                  (SI.ActualCalledFunction == nullptr ||
+                   !SI.ActualCalledFunction->isCangjieNativeStub(*I.getFunction()));
 
   SDValue ReturnValue = LowerAsSTATEPOINT(SI);
+  if (DAG.getMachineFunction().getFunction().hasCangjieGC())
+    DAG.getMachineFunction().getFrameInfo().setHasStackMap();
+  if (SI.IsTailCall) {
+    HasTailCall = true;
+    return;
+  }
 
   // Export the result value if needed
-  if (!GCResultLocality.first && !GCResultLocality.second) {
+  if ((!GCResultLocality.first && !GCResultLocality.second) ||
+      I.getActualReturnType()->isEmptyTy()) {
     // The return value is not needed, just generate a poison value.
     // Note: This covers the void return case.
     setValue(&I, DAG.getIntPtrConstant(-1, getCurSDLoc()));
@@ -1210,7 +1436,28 @@ void SelectionDAGBuilder::visitGCResult(const GCResultInst &CI) {
   setValue(&CI, CopyFromReg);
 }
 
-void SelectionDAGBuilder::visitGCRelocate(const GCRelocateInst &Relocate) {
+// set value with chain if GCRelocate is used by GEP which generates derived ptr
+static bool trySetValueWithChainIfNeeded(SelectionDAGBuilder *SDB,
+                                         const GCRelocateInst &Relocate,
+                                         const Value *DerivedPtr) {
+  for (const User *U : Relocate.users()) {
+    if (isa<GetElementPtrInst>(U)) {
+      SDValue Chain = SDB->getRoot();
+      const auto *OriRelocate = dyn_cast<GCRelocateInst>(DerivedPtr);
+      // get origional relocate
+      while (OriRelocate != nullptr &&
+             OriRelocate->getParent() == Relocate.getParent()) {
+        DerivedPtr = OriRelocate->getDerivedPtr();
+        OriRelocate = dyn_cast<GCRelocateInst>(DerivedPtr);
+      }
+      SDB->setValue(&Relocate, SDB->getValue(DerivedPtr, Chain));
+      return true;
+    }
+  }
+  return false;
+}
+
+void SelectionDAGBuilder::visitRelocate(const GCProjectionInst &Relocate) {
   const Value *Statepoint = Relocate.getStatepoint();
 #ifndef NDEBUG
   // Consistency check
@@ -1222,11 +1469,16 @@ void SelectionDAGBuilder::visitGCRelocate(const GCRelocateInst &Relocate) {
   if (isa<UndefValue>(Statepoint))
     return;
 
-  if (cast<GCStatepointInst>(Statepoint)->getParent() == Relocate.getParent())
-    StatepointLowering.relocCallVisited(Relocate);
+  if (auto *GCReloc = dyn_cast<GCRelocateInst>(&Relocate)) {
+    if (cast<GCStatepointInst>(Statepoint)->getParent() == Relocate.getParent())
+      StatepointLowering.relocCallVisited(*GCReloc);
+  }
 #endif
 
-  const Value *DerivedPtr = Relocate.getDerivedPtr();
+  auto *GCReloc = dyn_cast<GCRelocateInst>(&Relocate);
+  if (!GCReloc)
+    report_fatal_error("Invalid relocate type");
+  const Value *DerivedPtr = GCReloc->getDerivedPtr();
   auto &RelocationMap =
       FuncInfo.StatepointRelocationMaps[cast<GCStatepointInst>(Statepoint)];
   auto SlotIt = RelocationMap.find(&Relocate);
@@ -1282,7 +1534,10 @@ void SelectionDAGBuilder::visitGCRelocate(const GCRelocateInst &Relocate) {
                                                            Relocate.getType());
 
     SDValue SpillLoad =
-        DAG.getLoad(LoadVT, getCurSDLoc(), Chain, SpillSlot, LoadMMO);
+        DAG.getLoad(LoadVT,
+                    DAG.getMachineFunction().getFunction().hasCangjieGC()
+                        ? SDLoc() : getCurSDLoc(), Chain,
+                    SpillSlot, LoadMMO);
     PendingLoads.push_back(SpillLoad.getValue(1));
 
     assert(SpillLoad.getNode());
@@ -1296,7 +1551,7 @@ void SelectionDAGBuilder::visitGCRelocate(const GCRelocateInst &Relocate) {
   if (SD.isUndef() && SD.getValueType().getSizeInBits() <= 64) {
     // Lowering relocate(undef) as arbitrary constant. Current constant value
     // is chosen such that it's unlikely to be a valid pointer.
-    setValue(&Relocate, DAG.getConstant(0xFEFEFEFE, SDLoc(SD), MVT::i64));
+    setValue(&Relocate, DAG.getUNDEF(SD.getValueType()));
     return;
   }
 

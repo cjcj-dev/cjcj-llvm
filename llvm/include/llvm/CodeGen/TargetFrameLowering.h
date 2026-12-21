@@ -333,6 +333,12 @@ public:
   /// getFrameIndexReference - This method should return the base register
   /// and offset used to reference a frame index location. The offset is
   /// returned directly, and the base register is returned via FrameReg.
+  virtual StackOffset getFrameIndexRefForCJ(const MachineFunction &MF, int FI,
+                                            Register &FrameReg) const;
+  virtual MachineBasicBlock::iterator
+  preCJStackCheck(MachineFunction &, MachineBasicBlock::iterator InsertPos,
+                  int32_t, bool = true) const { return InsertPos; }
+
   virtual StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                              Register &FrameReg) const;
 

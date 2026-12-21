@@ -13,22 +13,23 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/IR/CallingConv.h"
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/Debug.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <map>
 #include <vector>
 
 namespace llvm {
 
 class AsmPrinter;
+class GCStrategy;
 class MCSymbol;
 class MCExpr;
 class MCStreamer;
 class raw_ostream;
 class TargetRegisterInfo;
-
+struct CompressedInfo;
 /// MI-level stackmap operands.
 ///
 /// MI stackmap operations take the form:
@@ -42,7 +43,7 @@ private:
   const MachineInstr* MI;
 
 public:
-  LLVM_ABI explicit StackMapOpers(const MachineInstr *MI);
+  explicit StackMapOpers(const MachineInstr *MI);
 
   /// Return the ID for the given stackmap
   uint64_t getID() const { return MI->getOperand(IDPos).getImm(); }
@@ -93,7 +94,7 @@ private:
   }
 
 public:
-  LLVM_ABI explicit PatchPointOpers(const MachineInstr *MI);
+  explicit PatchPointOpers(const MachineInstr *MI);
 
   bool isAnyReg() const { return (getCallingConv() == CallingConv::AnyReg); }
   bool hasDef() const { return HasDef; }
@@ -138,7 +139,7 @@ public:
   }
 
   /// Get the next scratch register operand index.
-  LLVM_ABI unsigned getNextScratchIdx(unsigned StartIdx = 0) const;
+  unsigned getNextScratchIdx(unsigned StartIdx = 0) const;
 };
 
 /// MI-level Statepoint operands
@@ -151,9 +152,13 @@ public:
 ///   <StackMaps::ConstantOp>, <num deopt args>, [deopt args...],
 ///   <StackMaps::ConstantOp>, <num gc pointer args>, [gc pointer args...],
 ///   <StackMaps::ConstantOp>, <num gc allocas>, [gc allocas args...],
-///   <StackMaps::ConstantOp>, <num  entries in gc map>, [base/derived pairs]
+///   <StackMaps::ConstantOp>, <num entries in gc map>, [base/derived pairs]
 ///   base/derived pairs in gc map are logical indices into <gc pointer args>
 ///   section.
+///   <StackMaps::ConstantOp>, <num entries in gc fields>, [base/offset pairs]
+///   base/offset pairs in gc fields are logical indices into <gc allocas>
+///   section.
+///   <StackMaps::ConstantOp>, <num stack ptrs>, [stack ptr...].
 ///   All gc pointers assigned to VRegs produce new value (in form of MI Def
 ///   operand) and are tied to it.
 class StatepointOpers {
@@ -171,6 +176,8 @@ class StatepointOpers {
   enum { CCOffset = 1, FlagsOffset = 3, NumDeoptOperandsOffset = 5 };
 
 public:
+  static bool isFoldableReg(const MachineInstr *, Register) { return false; }
+
   explicit StatepointOpers(const MachineInstr *MI) : MI(MI) {
     NumDefs = MI->getNumDefs();
   }
@@ -183,6 +190,13 @@ public:
 
   /// Get index of Num Call Arguments operand.
   unsigned getNCallArgsPos() const { return NumDefs + NCallArgsPos; }
+
+  /// Get starting index of Call Arguments operand.
+  unsigned getCallArgsPos() const {
+    assert(MI->getOperand(NumDefs + NCallArgsPos).getImm() > 0 &&
+           "The Num of CallArgs is 0!");
+    return NumDefs + MetaEnd;
+  }
 
   /// Get starting index of non call related arguments
   /// (calling convention, statepoint flags, vm state and gc state).
@@ -222,35 +236,56 @@ public:
   /// Return the statepoint flags.
   uint64_t getFlags() const { return MI->getOperand(getFlagsIdx()).getImm(); }
 
+  unsigned getNumCallArgs() const {
+    return MI->getOperand(getNCallArgsPos()).getImm();
+  }
+
   uint64_t getNumDeoptArgs() const {
     return MI->getOperand(getNumDeoptArgsIdx()).getImm();
   }
 
+  const Function *getCalledFunction();
+
+  /// Get index of number of stack pointers.
+  unsigned getNumStackPtrsIdx();
+
+  /// Get index of number of struct arg map entries.
+  unsigned getNumStructArgEntriesIdx();
+
   /// Get index of number of gc map entries.
-  LLVM_ABI unsigned getNumGcMapEntriesIdx();
+  unsigned getNumGcMapEntriesIdx();
 
   /// Get index of number of gc allocas.
-  LLVM_ABI unsigned getNumAllocaIdx();
+  unsigned getNumAllocaIdx();
 
   /// Get index of number of GC pointers.
-  LLVM_ABI unsigned getNumGCPtrIdx();
+  unsigned getNumGCPtrIdx();
 
   /// Get index of first GC pointer operand of -1 if there are none.
-  LLVM_ABI int getFirstGCPtrIdx();
+  int getFirstGCPtrIdx();
+
+  /// Get index of first Struct pointer operand of -1 if there are none.
+  int getFirstAllocaIdx();
+
+  /// Get index of first Stack pointer operand of -1 if there are none.
+  int getFirstStackPtrIdx();
+
+  /// Get index of first Stack Arg operand of -1 if there are none.
+  int getFirstStackArgIdx();
 
   /// Get vector of base/derived pairs from statepoint.
   /// Elements are indices into GC Pointer operand list (logical).
   /// Returns number of elements in GCMap.
-  LLVM_ABI unsigned
+  unsigned
   getGCPointerMap(SmallVectorImpl<std::pair<unsigned, unsigned>> &GCMap);
 
-  /// Return true if Reg is used only in operands which can be folded to
-  /// stack usage.
-  LLVM_ABI bool isFoldableReg(Register Reg) const;
+  /// Get vector of struct ptr/offset pairs from statepoint.
+  /// Elements are indices Struct Pointer operand list (logical).
+  /// Returns number of elements in StructArgMap.
+  unsigned
+  getStructArgMap(SmallVectorImpl<std::pair<unsigned, signed>> &StructArgMap);
 
-  /// Return true if Reg is used only in operands of MI which can be folded to
-  /// stack usage and MI is a statepoint instruction.
-  LLVM_ABI static bool isFoldableReg(const MachineInstr *MI, Register Reg);
+  bool isCJStackCheck();
 
 private:
   const MachineInstr *MI;
@@ -260,7 +295,7 @@ private:
 class StackMaps {
 public:
   struct Location {
-    enum LocationType : uint16_t {
+    enum LocationType {
       Unprocessed,
       Register,
       Direct,
@@ -269,22 +304,35 @@ public:
       ConstantIndex
     };
     LocationType Type = Unprocessed;
-    uint16_t Size = 0;
-    uint16_t Reg = 0;
-    int32_t Offset = 0;
+    unsigned Size = 0;
+    unsigned Reg = 0;
+    int64_t Offset = 0;
+    // base/derive ptr will be traversing by the following order:
+    // small register -> large register -> large SlotOffset -> small SlotOffset
+    bool operator<(const Location &X) const {
+      return (Type < X.Type) || (Type == X.Type && Size < X.Size) ||
+             (Type == X.Type && Size == X.Size && Reg < X.Reg) ||
+             (Type == X.Type && Size == X.Size && Reg == X.Reg &&
+              Offset > X.Offset);
+    }
+    bool operator==(const Location &X) const {
+      return Type == X.Type && Size == X.Size && Reg == X.Reg &&
+             Offset == X.Offset;
+    }
 
     Location() = default;
-    Location(LocationType Type, uint16_t Size, uint16_t Reg, int32_t Offset)
+    Location(LocationType Type, unsigned Size, unsigned Reg, int64_t Offset)
         : Type(Type), Size(Size), Reg(Reg), Offset(Offset) {}
   };
 
   struct LiveOutReg {
-    uint16_t Reg = 0;
-    uint16_t DwarfRegNum = 0;
-    uint16_t Size = 0;
+    unsigned short Reg = 0;
+    unsigned short DwarfRegNum = 0;
+    unsigned short Size = 0;
 
     LiveOutReg() = default;
-    LiveOutReg(uint16_t Reg, uint16_t DwarfRegNum, uint16_t Size)
+    LiveOutReg(unsigned short Reg, unsigned short DwarfRegNum,
+               unsigned short Size)
         : Reg(Reg), DwarfRegNum(DwarfRegNum), Size(Size) {}
   };
 
@@ -293,12 +341,11 @@ public:
   // OpParser.
   using OpType = enum { DirectMemRefOp, IndirectMemRefOp, ConstantOp };
 
-  LLVM_ABI StackMaps(AsmPrinter &AP);
+  StackMaps(AsmPrinter &AP);
 
   /// Get index of next meta operand.
   /// Similar to parseOperand, but does not actually parses operand meaning.
-  LLVM_ABI static unsigned getNextMetaArgIdx(const MachineInstr *MI,
-                                             unsigned CurIdx);
+  static unsigned getNextMetaArgIdx(const MachineInstr *MI, unsigned CurIdx);
 
   void reset() {
     CSInfos.clear();
@@ -312,10 +359,12 @@ public:
 
   struct FunctionInfo {
     uint64_t StackSize = 0;
-    uint64_t RecordCount = 1;
+    uint64_t RecordCount = 0;
+    std::map<unsigned, int> CSReg2Stack; // <reg, stackOffset>
 
     FunctionInfo() = default;
-    explicit FunctionInfo(uint64_t StackSize) : StackSize(StackSize) {}
+    FunctionInfo(uint64_t StackSize, std::map<unsigned, int> &Info)
+        : StackSize(StackSize), CSReg2Stack(Info) {}
   };
 
   struct CallsiteInfo {
@@ -323,38 +372,71 @@ public:
     uint64_t ID = 0;
     LocationVec Locations;
     LiveOutVec LiveOuts;
+    LocationVec FOLocations;
+    LocationVec StackLocations;
+    uint32_t LineNumber = 0;
+    bool RecordAllRefInReg = false;
+    // vector which stores {base, derived, base, derived...}
+    LocationVec RefPairs;
 
     CallsiteInfo() = default;
     CallsiteInfo(const MCExpr *CSOffsetExpr, uint64_t ID,
-                 LocationVec &&Locations, LiveOutVec &&LiveOuts)
+                 LocationVec &&Locations, LiveOutVec &&LiveOuts,
+                 LocationVec &&FOLocs, uint32_t LineNum = 0)
         : CSOffsetExpr(CSOffsetExpr), ID(ID), Locations(std::move(Locations)),
-          LiveOuts(std::move(LiveOuts)) {}
+          LiveOuts(std::move(LiveOuts)), FOLocations(std::move(FOLocs)),
+          LineNumber(LineNum) {}
   };
 
   using FnInfoMap = MapVector<const MCSymbol *, FunctionInfo>;
   using CallsiteInfoList = std::vector<CallsiteInfo>;
-
+  inline void setX86_64() { IsX86_64 = true; }
+  inline bool isX86_64() const { return IsX86_64; }
+  inline void setAArch64() { IsAArch64 = true; }
+  inline bool isAArch64() const { return IsAArch64; }
+  inline void setARM() { IsARM = true; }
+  inline bool isARM() const { return IsARM; }
   /// Generate a stackmap record for a stackmap instruction.
   ///
   /// MI must be a raw STACKMAP, not a PATCHPOINT.
-  LLVM_ABI void recordStackMap(const MCSymbol &L, const MachineInstr &MI);
+  void recordStackMap(const MCSymbol &L,
+                      const MachineInstr &MI);
 
   /// Generate a stackmap record for a patchpoint instruction.
-  LLVM_ABI void recordPatchPoint(const MCSymbol &L, const MachineInstr &MI);
+  void recordPatchPoint(const MCSymbol &L,
+                        const MachineInstr &MI);
 
   /// Generate a stackmap record for a statepoint instruction.
-  LLVM_ABI void recordStatepoint(const MCSymbol &L, const MachineInstr &MI);
+  void recordStatepoint(const MCSymbol &L, const MachineInstr &MI,
+                        bool RecordAllRefInReg = false);
+
+  /// Generate a stackmap record for a cangjie statepoint instruction.
+  void recordCJStackMap(const MachineInstr &MI, bool RecordAllRefInReg = false);
+
+  // A return poll has already removed the frame. Record only the actual ABI
+  // result registers; the runtime walks the caller using its original PC.
+  void recordCJReturnMap(const MCSymbol &PC);
 
   /// If there is any stack map data, create a stack map section and serialize
   /// the map info into it. This clears the stack map data structures
   /// afterwards.
-  LLVM_ABI void serializeToStackMapSection();
+  void serializeToStackMapSection();
+
+  void updateOrInsertFnInfo(const MCSymbol *FnSym, CallsiteInfo &CallInfo);
 
   /// Get call site info.
   CallsiteInfoList &getCSInfos() { return CSInfos; }
 
   /// Get function info.
   FnInfoMap &getFnInfos() { return FnInfos; }
+
+  void emitCangjieStackMaps(MCStreamer &OS);
+
+  struct StackMapOpersInfo {
+    uint64_t ID;
+    MachineInstr::const_mop_iterator MOI;
+    MachineInstr::const_mop_iterator MOE;
+  };
 
 private:
   static const char *WSMP;
@@ -363,18 +445,60 @@ private:
   CallsiteInfoList CSInfos;
   ConstantPool ConstPool;
   FnInfoMap FnInfos;
+  bool IsX86_64 = false;
+  bool IsAArch64 = false;
+  bool IsARM = false;
+
+  FunctionInfo &getOrInsertFnInfo(const MCSymbol *FnSym);
+  void insertCallsiteInfo(const MCSymbol *FnSym, CallsiteInfo &CallInfo);
+
+  void processArrayType(ArrayType *ST, int64_t RefOffset,
+                        LocationVec &Locations, unsigned Reg,
+                        const GCStrategy *GS) const;
+
+  void processAllocaStructType(StructType *ST, int64_t RefOffset,
+                               LocationVec &Locations, unsigned Reg,
+                               const GCStrategy *GS) const;
 
   MachineInstr::const_mop_iterator
-  parseOperand(MachineInstr::const_mop_iterator MOI,
-               MachineInstr::const_mop_iterator MOE, LocationVec &Locs,
-               LiveOutVec &LiveOuts);
+  parseOperand(MachineInstr::const_mop_iterator MOI, CallsiteInfo &CSInfo,
+               bool IsResult);
+
+  MachineInstr::const_mop_iterator
+  parseImmOperand(MachineInstr::const_mop_iterator MOI, CallsiteInfo &CSInfo,
+                  bool IsResult) const;
+
+  MachineInstr::const_mop_iterator
+  parseRegOperand(MachineInstr::const_mop_iterator MOI, CallsiteInfo &CSInfo,
+                  LocationVec &Locations, bool IsResult) const;
+
+  MachineInstr::const_mop_iterator
+  parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,
+                         LocationVec &FOLocations, unsigned Offset) const;
+
+  MachineInstr::const_mop_iterator
+  parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
+                     LocationVec &Locations) const;
+
+  MachineInstr::const_mop_iterator
+  parseStackPtrOperand(MachineInstr::const_mop_iterator MOI,
+                       LocationVec &Locations) const;
+
+  MachineInstr::const_mop_iterator
+  parseCangjieStackOpers(MachineInstr::const_mop_iterator MOI,
+                         CallsiteInfo &CSInfo) const;
+
+  void
+  parseCangjieStatepointOpers(const MachineInstr &MI, StatepointOpers &SO,
+                              CallsiteInfo &CSInfo, unsigned NumAllocas,
+                              SmallVectorImpl<unsigned> &GCPtrIndices) const;
 
   /// Specialized parser of statepoint operands.
   /// They do not directly correspond to StackMap record entries.
   void parseStatepointOpers(const MachineInstr &MI,
                             MachineInstr::const_mop_iterator MOI,
                             MachineInstr::const_mop_iterator MOE,
-                            LocationVec &Locations, LiveOutVec &LiveOuts);
+                            CallsiteInfo &CSInfo);
 
   /// Create a live-out register record for the given register @p Reg.
   LiveOutReg createLiveOutReg(unsigned Reg,
@@ -390,12 +514,12 @@ private:
   /// STACKMAP, and PATCHPOINT the label is expected to immediately *preceed*
   /// lowering of the MI to MCInsts.  For STATEPOINT, it expected to
   /// immediately *follow*.  It's not clear this difference was intentional,
-  /// but it exists today.  
-  void recordStackMapOpers(const MCSymbol &L,
-                           const MachineInstr &MI, uint64_t ID,
-                           MachineInstr::const_mop_iterator MOI,
-                           MachineInstr::const_mop_iterator MOE,
-                           bool recordResult = false);
+  /// but it exists today.
+  void recordStackMapOpers(const MCSymbol &L, const MachineInstr &MI,
+                           StackMapOpersInfo OpersInfo,
+                           bool RecordResult = false, bool RecordAllRef = true);
+
+  void emitCangjieCompressedStackMaps(MCStreamer &OS);
 
   /// Emit the stackmap header.
   void emitStackmapHeader(MCStreamer &OS);
@@ -409,8 +533,14 @@ private:
   /// Emit the callsite info for each stackmap/patchpoint intrinsic call.
   void emitCallsiteEntries(MCStreamer &OS);
 
-  LLVM_ABI void print(raw_ostream &OS);
+  void print(raw_ostream &OS);
   void debug() { print(dbgs()); }
+
+  void prepareCompressedData(CompressedInfo &Data, const FunctionInfo &FnInfo,
+                             unsigned CSIdx, unsigned CSIdxEnd) const;
+
+  void emitCangjieCompressedData(MCStreamer &OS,
+                                 const CompressedInfo &Data) const;
 };
 
 } // end namespace llvm

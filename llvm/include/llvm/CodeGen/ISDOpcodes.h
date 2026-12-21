@@ -954,6 +954,8 @@ enum NodeType {
   /// zero extends.
   FP_TO_SINT_SAT,
   FP_TO_UINT_SAT,
+  GET_FP_STATE,
+  RESET_FP_STATE,
 
   /// X = FP_ROUND(Y, TRUNC) - Rounding 'Y' from a larger floating point type
   /// down to the precision of the destination VT.  TRUNC is a flag, which is

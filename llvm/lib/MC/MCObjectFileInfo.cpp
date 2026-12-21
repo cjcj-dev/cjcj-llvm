@@ -343,6 +343,27 @@ void MCObjectFileInfo::initMachOMCObjectFileInfo(const Triple &T) {
 #include "llvm/BinaryFormat/Swift.def"
   }
 
+  CJTypeTemplateSection = Ctx->getMachOSection("__CJ_METADATA", "__cjtemplate", 0, SectionKind::getReadOnly());
+  CJStaticGenericTISection = Ctx->getMachOSection("__DATA_CONST", "__cjstatic_gi", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJTypeInfoSection = Ctx->getMachOSection("__CJ_METADATA", "__cjtypeinfo", 0, SectionKind::getReadOnly());
+  CJTypeFieldsSection = Ctx->getMachOSection("__DATA_CONST", "__cj_fields", 0, SectionKind::getReadOnly());
+  CJTypeExtSection = Ctx->getMachOSection("__DATA_CONST", "__cjtype_ext", 0, SectionKind::getReadOnly());
+  CJMtableSection = Ctx->getMachOSection("__CJ_METADATA", "__cjmtable", 0, SectionKind::getReadOnly());
+  CJInnerTypeExtensionsSection = Ctx->getMachOSection("__DATA_CONST", "__cjinnerty_eds", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJOuterTypeExtensionsSection = Ctx->getMachOSection("__DATA_CONST", "__cjouterty_eds", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJReflectPkgInfoSection = Ctx->getMachOSection("__DATA_CONST", "__cjref_pkginfo", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJReflectGVSection = Ctx->getMachOSection("__CJ_METADATA", "__cjref_gv", 0, SectionKind::getReadOnly());
+  CJReflectGenericTISection = Ctx->getMachOSection("__DATA_CONST", "__cjref_gi", 0, SectionKind::getReadOnly());
+  CJMethodInfoSection = Ctx->getMachOSection("__DATA_CONST", "__cjmethodinfo", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJStackMapSection = Ctx->getMachOSection("__DATA_CONST", "__cjstackmap", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJGCTibSection = Ctx->getMachOSection("__DATA_CONST", "__cjgctib", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJGCRootSection = Ctx->getMachOSection("__DATA_CONST", "__cjgcroots", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJGCFlagsSection = Ctx->getMachOSection("__DATA_CONST", "__cjgcflags", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJSDKVersionSection = Ctx->getMachOSection("__DATA_CONST", "__cjsdkversion", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJStringPoolDictSection = Ctx->getMachOSection("__DATA_CONST", "__cjstrpooldict", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJStringPoolSection = Ctx->getMachOSection("__DATA_CONST", "__cjstrpool", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+  CJGlobalInitFuncSection = Ctx->getMachOSection("__DATA_CONST", "__cjglobalFunc", MachO::S_ATTR_NO_DEAD_STRIP, SectionKind::getReadOnly());
+
   TLSExtraDataSection = TLSTLVSection;
 }
 
@@ -576,6 +597,27 @@ void MCObjectFileInfo::initELFMCObjectFileInfo(const Triple &T, bool Large) {
   PseudoProbeSection = Ctx->getELFSection(".pseudo_probe", DebugSecType, 0);
   PseudoProbeDescSection =
       Ctx->getELFSection(".pseudo_probe_desc", DebugSecType, 0);
+
+  CJTypeTemplateSection = Ctx->getELFSection("cjmeta_typetemplate", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJStaticGenericTISection = Ctx->getELFSection("cjmeta_static_generic_ti", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
+  CJTypeInfoSection = Ctx->getELFSection("cjmeta_typeinfo", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
+  CJTypeFieldsSection = Ctx->getELFSection("cjmeta_type_fields", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJTypeExtSection = Ctx->getELFSection("cjmeta_type_ext", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
+  CJMtableSection = Ctx->getELFSection("cjmeta_mtable", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJInnerTypeExtensionsSection = Ctx->getELFSection("cjmeta_innerty_eds", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJOuterTypeExtensionsSection = Ctx->getELFSection("cjmeta_outerty_eds", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
+  CJReflectPkgInfoSection = Ctx->getELFSection("cjmeta_reflect_pkginfo", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
+  CJReflectGVSection = Ctx->getELFSection("cjmeta_reflect_gv", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJReflectGenericTISection = Ctx->getELFSection("cjmeta_reflect_generic_ti", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE);
+  CJMethodInfoSection = Ctx->getELFSection("cjmeta_methodinfo", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  CJStackMapSection = Ctx->getELFSection("cjmeta_stackmap", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  CJGCTibSection = Ctx->getELFSection("cjmeta_gctib", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  CJGCRootSection = Ctx->getELFSection("cjmeta_gcroots", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
+  CJGCFlagsSection = Ctx->getELFSection("cjmeta_gcflags", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN);
+  CJSDKVersionSection = Ctx->getELFSection("cjmeta_sdk_version", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
+  CJStringPoolDictSection = Ctx->getELFSection("cjmeta_stringpooldict", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  CJStringPoolSection = Ctx->getELFSection("cjmeta_stringpool", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  CJGlobalInitFuncSection = Ctx->getELFSection("cjmeta_globalinitfunc", ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN);
 
   LLVMStatsSection = Ctx->getELFSection(".llvm_stats", ELF::SHT_PROGBITS, 0);
 }
@@ -1043,7 +1085,27 @@ void MCObjectFileInfo::initWasmMCObjectFileInfo(const Triple &T) {
   LSDASection = Ctx->getWasmSection(".rodata.gcc_except_table",
                                     SectionKind::getReadOnlyWithRel());
 
-  // TODO: Define more sections.
+  CJTypeTemplateSection = Ctx->getWasmSection(".cjmeta_typetemplate", SectionKind::getData());
+  CJStaticGenericTISection = Ctx->getWasmSection(".cjmeta_static_generic_ti", SectionKind::getCJStaticGenericTI());
+  CJTypeInfoSection = Ctx->getWasmSection(".cjmeta_typeinfo", SectionKind::getCJTypeInfo());
+  CJTypeFieldsSection = Ctx->getWasmSection(".cjmeta_type_fields", SectionKind::getData());
+  CJTypeExtSection = Ctx->getWasmSection(".cjmeta_type_ext", SectionKind::getCJTypeExt());
+  CJMtableSection = Ctx->getWasmSection(".cjmeta_mtable", SectionKind::getCJMTable());
+  CJInnerTypeExtensionsSection = Ctx->getWasmSection(".cjmeta_innerty_eds", SectionKind::getData());
+  CJOuterTypeExtensionsSection = Ctx->getWasmSection(".cjmeta_outerty_eds", SectionKind::getCJOuterTypeExtensions());
+  CJReflectPkgInfoSection = Ctx->getWasmSection(".cjmeta_reflect_pkginfo", SectionKind::getCJReflectPkgInfo());
+  CJReflectGVSection = Ctx->getWasmSection(".cjmeta_reflect_gv", SectionKind::getData());
+  CJReflectGenericTISection = Ctx->getWasmSection(".cjmeta_reflect_generic_ti", SectionKind::getData());
+  CJMethodInfoSection = Ctx->getWasmSection(".cjmeta_methodinfo", SectionKind::getReadOnly());
+  CJStackMapSection = Ctx->getWasmSection(".cjmeta_stackmap", SectionKind::getReadOnly());
+  CJGCTibSection = Ctx->getWasmSection(".cjmeta_gctib", SectionKind::getCJGCTib());
+  CJGCRootSection = Ctx->getWasmSection(".cjmeta_gcroots", SectionKind::getData());
+  CJGCFlagsSection = Ctx->getWasmSection(".cjmeta_gcflags", SectionKind::getReadOnly());
+  CJSDKVersionSection = Ctx->getWasmSection(".cjmeta_sdk_version", SectionKind::getData());
+  CJStringPoolDictSection = Ctx->getWasmSection(".cjmeta_stringpooldict", SectionKind::getReadOnly());
+  CJStringPoolSection = Ctx->getWasmSection(".cjmeta_stringpool", SectionKind::getReadOnly());
+  CJGlobalInitFuncSection = Ctx->getWasmSection(".cjmeta_globalinitfunc", SectionKind::getData());
+
 }
 
 void MCObjectFileInfo::initXCOFFMCObjectFileInfo(const Triple &T) {

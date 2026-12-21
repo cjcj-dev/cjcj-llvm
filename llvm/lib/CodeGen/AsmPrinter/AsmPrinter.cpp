@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/CodeGen/CangjieTLABLayout.h"
+#include "llvm/CodeGen/CJMetadata.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "CodeViewDebug.h"
 #include "DwarfDebug.h"
@@ -89,6 +91,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PseudoProbe.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 #include "llvm/IR/ValueHandle.h"
@@ -142,6 +145,17 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "asm-printer"
+
+namespace llvm {
+extern cl::opt<unsigned> CangjieStackCheckSize;
+extern cl::opt<bool> EnableStackGrow;
+extern cl::opt<bool> EnableSafepointOutline;
+}
+
+static cl::opt<bool> EnableCJNewObjFast("enable-cangjie-new-obj-fastpath",
+                                        cl::init(true), cl::ReallyHidden);
+static cl::opt<bool> ReflectOffset("reflect-offset", cl::init(true),
+                                   cl::NotHidden);
 
 // This is a replication of fields of object::PGOAnalysisMap::Features. It
 // should match the order of the fields so that
@@ -883,7 +897,8 @@ void AsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
   // If this is a BSS local symbol and we are emitting in the BSS
   // section use .lcomm/.comm directive.
   if (GVKind.isBSSLocal() &&
-      getObjFileLowering().getBSSSection() == TheSection) {
+      getObjFileLowering().getBSSSection() == TheSection &&
+      !GV->isCJMeta()) {
     if (Size == 0)
       Size = 1; // .comm Foo, 0 is undefined, avoid it.
 
@@ -2050,7 +2065,9 @@ void AsmPrinter::emitDanglingPrefetchTargets() {
 /// EmitFunctionBody - This method emits the body and trailer for a
 /// function.
 void AsmPrinter::emitFunctionBody() {
+  int NumInstsInFunction = 0;
   emitFunctionHeader();
+  NumInstsInFunction++;
 
   // Emit target-specific gunk before the function body.
   emitFunctionBodyStart();
@@ -2075,7 +2092,9 @@ void AsmPrinter::emitFunctionBody() {
 
   // Print out code for the function.
   bool HasAnyRealCode = false;
-  int NumInstsInFunction = 0;
+  bool CangjieSrc = MF->getFunction().hasCangjieGC();
+  if (CangjieSrc)
+    MF->setEpilogueLabel(nullptr);
   bool IsEHa = MMI->getModule()->getModuleFlag("eh-asynch");
 
   const MCSubtargetInfo *STI = nullptr;
@@ -2137,6 +2156,17 @@ void AsmPrinter::emitFunctionBody() {
 
       for (auto &Handler : Handlers)
         Handler->beginInstruction(&MI);
+
+      if ((MI.getFlag(MachineInstr::FrameDestroy) ||
+           MI.getExtFlag(MachineInstr::EpilogueIns)) && CangjieSrc &&
+          !MF->isEpilogueLabelEmitted()) {
+        MCSymbol *Epilogue = createTempSymbol("_epilogue");
+        MF->setEpilogueLabel(Epilogue);
+        OutStreamer->emitLabel(Epilogue);
+        MF->setEpilogueLabelEmitted();
+        if (MF->getNeedCangjieReloadSP())
+          reloadSPForEpilogue(*MF);
+      }
 
       if (isVerbose())
         emitComments(MI, STI, OutStreamer->getCommentOS());
@@ -2397,6 +2427,35 @@ void AsmPrinter::emitFunctionBody() {
         R << KV.first << ": " << ore::NV(Name, KV.second) << "\n";
       }
       ORE->emit(R);
+    }
+  }
+
+  if (CangjieSrc) {
+    // emit stackgrow or stack_overflow_error
+    for (auto SC: StackCheckMap) {
+      for (auto &Handler : Handlers)
+        Handler->beginInstruction(SC.first);
+      if (EnableStackGrow) {
+        NumInstsInFunction += emitStackGrow(*SC.first);
+      } else {
+        NumInstsInFunction += emitSOFECall(*SC.first);
+      }
+      for (auto &Handler : Handlers)
+        Handler->endInstruction();
+    }
+    StackCheckMap.clear();
+    if (!EnableSafepointOutline) {
+      // emit safepoint
+      for (unsigned SafeIndex = 0; SafeIndex < SafepointStackMap.size();
+           ++SafeIndex) {
+        for (auto &Handler : Handlers)
+          Handler->beginInstruction(
+              std::get<0>(SafepointStackMap[SafeIndex]));
+        NumInstsInFunction += emitCJSafepointInlineCall(SafeIndex);
+        for (auto &Handler : Handlers)
+          Handler->endInstruction();
+      }
+      SafepointStackMap.clear();
     }
   }
 
@@ -2910,8 +2969,17 @@ bool AsmPrinter::doFinalization(Module &M) {
   computeGlobalGOTEquivs(M);
 
   // Emit global variables.
-  for (const auto &G : M.globals())
-    emitGlobalVariable(&G);
+  // wasm32 has no CJMetadataInfo emitter (no stackmap / method-info / GC-root
+  // / reflection tables; the wasm runtime does not consume them), so Cangjie
+  // metadata globals (TypeInfo, TypeTemplate, names, offsets, fields, ...) are
+  // emitted as ordinary data symbols there instead of being dropped.
+  const bool EmitCJMetaAsData = TM.getTargetTriple().isWasm();
+  for (const auto &G : M.globals()) {
+    if (G.isCJGlobalValue() || G.isCJSDKVersion() || !G.isCJMeta() ||
+        EmitCJMetaAsData) {
+      emitGlobalVariable(&G);
+    }
+  }
 
   // Emit remaining GOT equivalent globals.
   emitGlobalGOTEquivs();
@@ -4034,7 +4102,9 @@ static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *C,
                                    AsmPrinter &AP,
                                    const Constant *BaseCV = nullptr,
                                    uint64_t Offset = 0,
-                                   AsmPrinter::AliasMapTy *AliasList = nullptr);
+                                   AsmPrinter::AliasMapTy *AliasList =
+                                       nullptr,
+                                   bool IsReflectGV = false);
 
 static void emitGlobalConstantFP(const ConstantFP *CFP, AsmPrinter &AP);
 static void emitGlobalConstantFP(APFloat APF, Type *ET, AsmPrinter &AP);
@@ -4147,7 +4217,8 @@ static void emitGlobalConstantDataSequential(
 static void emitGlobalConstantArray(const DataLayout &DL,
                                     const ConstantArray *CA, AsmPrinter &AP,
                                     const Constant *BaseCV, uint64_t Offset,
-                                    AsmPrinter::AliasMapTy *AliasList) {
+                                    AsmPrinter::AliasMapTy *AliasList,
+                                    bool IsReflectGV = false) {
   // See if we can aggregate some values.  Make sure it can be
   // represented as a series of bytes of the constant value.
   int Value = isRepeatedByteSequence(CA, DL);
@@ -4158,7 +4229,7 @@ static void emitGlobalConstantArray(const DataLayout &DL,
   } else {
     for (unsigned I = 0, E = CA->getNumOperands(); I != E; ++I) {
       emitGlobalConstantImpl(DL, CA->getOperand(I), AP, BaseCV, Offset,
-                             AliasList);
+                             AliasList, IsReflectGV);
       Offset += DL.getTypeAllocSize(CA->getOperand(I)->getType());
     }
   }
@@ -4168,7 +4239,8 @@ static void emitGlobalConstantLargeInt(const ConstantInt *CI, AsmPrinter &AP);
 
 static void emitGlobalConstantVector(const DataLayout &DL, const Constant *CV,
                                      AsmPrinter &AP,
-                                     AsmPrinter::AliasMapTy *AliasList) {
+                                     AsmPrinter::AliasMapTy *AliasList,
+                                     bool IsReflectGV = false) {
   uint64_t AllocSize = DL.getTypeAllocSize(CV->getType());
 
   if (CV->isNullValue())
@@ -4211,7 +4283,8 @@ static void emitGlobalConstantVector(const DataLayout &DL, const Constant *CV,
 static void emitGlobalConstantStruct(const DataLayout &DL,
                                      const ConstantStruct *CS, AsmPrinter &AP,
                                      const Constant *BaseCV, uint64_t Offset,
-                                     AsmPrinter::AliasMapTy *AliasList) {
+                                     AsmPrinter::AliasMapTy *AliasList,
+                                     bool IsReflectGV = false) {
   // Print the fields in successive locations. Pad to align if needed!
   uint64_t Size = DL.getTypeAllocSize(CS->getType());
   const StructLayout *Layout = DL.getStructLayout(CS->getType());
@@ -4221,7 +4294,7 @@ static void emitGlobalConstantStruct(const DataLayout &DL,
 
     // Print the actual field value.
     emitGlobalConstantImpl(DL, Field, AP, BaseCV, Offset + SizeSoFar,
-                           AliasList);
+                           AliasList, IsReflectGV);
 
     // Check if padding is needed and insert one or more 0s.
     uint64_t FieldSize = DL.getTypeAllocSize(Field->getType());
@@ -4443,10 +4516,39 @@ static void handleIndirectSymViaGOTPCRel(AsmPrinter &AP, const MCExpr **ME,
     AP.GlobalGOTEquivs[GOTEquivSym] = std::make_pair(GV, NumUses);
 }
 
+static const MCExpr *transRef2OffsetForReflectGV(const MCExpr *ME,
+                                                 AsmPrinter &AP) {
+  const Module *M = AP.MMI->getModule();
+  auto Convert = [&](const MCSymbolRefExpr *SRE) -> const MCExpr * {
+    StringRef Name = SRE->getSymbol().getName();
+    if (AP.TM.getTargetTriple().isOSBinFormatMachO())
+      Name = Name.substr(1);
+    const GlobalVariable *GV = M->getNamedGlobal(Name);
+    if (!GV || !GV->isCJReflectGV())
+      return ME;
+    MCSymbol *Ref = AP.OutContext.getOrCreateSymbol(
+        Twine(".LRef.") + SRE->getSymbol().getName());
+    MCSymbol *PC = AP.OutContext.createTempSymbol();
+    AP.OutStreamer->emitLabel(PC);
+    return MCBinaryExpr::createSub(MCSymbolRefExpr::create(Ref, AP.OutContext),
+                                   MCSymbolRefExpr::create(PC, AP.OutContext),
+                                   AP.OutContext);
+  };
+  if (auto *SRE = dyn_cast<MCSymbolRefExpr>(ME))
+    return Convert(SRE);
+  if (auto *BE = dyn_cast<MCBinaryExpr>(ME)) {
+    if (BE->getOpcode() == MCBinaryExpr::Add)
+      return MCBinaryExpr::createAdd(Convert(cast<MCSymbolRefExpr>(BE->getLHS())),
+                                     BE->getRHS(), AP.OutContext);
+  }
+  return ME;
+}
+
 static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *CV,
                                    AsmPrinter &AP, const Constant *BaseCV,
                                    uint64_t Offset,
-                                   AsmPrinter::AliasMapTy *AliasList) {
+                                   AsmPrinter::AliasMapTy *AliasList,
+                                   bool IsReflectGV) {
   assert((!AliasList || AP.TM.getTargetTriple().isOSBinFormatXCOFF()) &&
          "AliasList only expected for XCOFF");
   emitGlobalAliasInline(AP, Offset, AliasList);
@@ -4484,7 +4586,7 @@ static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *CV,
 
   if (const ConstantInt *CI = dyn_cast<ConstantInt>(CV)) {
     if (isa<VectorType>(CV->getType()))
-      return emitGlobalConstantVector(DL, CV, AP, AliasList);
+      return emitGlobalConstantVector(DL, CV, AP, AliasList, IsReflectGV);
 
     const uint64_t StoreSize = DL.getTypeStoreSize(CV->getType());
     if (StoreSize <= 8) {
@@ -4526,7 +4628,7 @@ static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *CV,
 
   if (const ConstantFP *CFP = dyn_cast<ConstantFP>(CV)) {
     if (isa<VectorType>(CV->getType()))
-      return emitGlobalConstantVector(DL, CV, AP, AliasList);
+      return emitGlobalConstantVector(DL, CV, AP, AliasList, IsReflectGV);
     else
       return emitGlobalConstantFP(CFP, AP);
   }
@@ -4542,16 +4644,19 @@ static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *CV,
     return emitGlobalConstantDataSequential(DL, CDS, AP, AliasList);
 
   if (const ConstantArray *CVA = dyn_cast<ConstantArray>(CV))
-    return emitGlobalConstantArray(DL, CVA, AP, BaseCV, Offset, AliasList);
+    return emitGlobalConstantArray(DL, CVA, AP, BaseCV, Offset, AliasList,
+                                   IsReflectGV);
 
   if (const ConstantStruct *CVS = dyn_cast<ConstantStruct>(CV))
-    return emitGlobalConstantStruct(DL, CVS, AP, BaseCV, Offset, AliasList);
+    return emitGlobalConstantStruct(DL, CVS, AP, BaseCV, Offset, AliasList,
+                                    IsReflectGV);
 
   if (const ConstantExpr *CE = dyn_cast<ConstantExpr>(CV)) {
     // Look through bitcasts, which might not be able to be MCExpr'ized (e.g. of
     // vectors).
     if (CE->getOpcode() == Instruction::BitCast)
-      return emitGlobalConstantImpl(DL, CE->getOperand(0), AP);
+      return emitGlobalConstantImpl(DL, CE->getOperand(0), AP, nullptr, 0,
+                                    nullptr, IsReflectGV);
 
     if (Size > 8) {
       // If the constant expression's size is greater than 64-bits, then we have
@@ -4564,7 +4669,7 @@ static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *CV,
   }
 
   if (isa<ConstantVector>(CV))
-    return emitGlobalConstantVector(DL, CV, AP, AliasList);
+    return emitGlobalConstantVector(DL, CV, AP, AliasList, IsReflectGV);
 
   // Otherwise, it must be a ConstantExpr.  Lower it to an MCExpr, then emit it
   // thread the streamer with EmitValue.
@@ -4581,10 +4686,10 @@ static void emitGlobalConstantImpl(const DataLayout &DL, const Constant *CV,
 
 /// EmitGlobalConstant - Print a general LLVM constant to the .s file.
 void AsmPrinter::emitGlobalConstant(const DataLayout &DL, const Constant *CV,
-                                    AliasMapTy *AliasList) {
+                                    AliasMapTy *AliasList, bool IsReflectGV) {
   uint64_t Size = DL.getTypeAllocSize(CV->getType());
   if (Size)
-    emitGlobalConstantImpl(DL, CV, *this, nullptr, 0, AliasList);
+    emitGlobalConstantImpl(DL, CV, *this, nullptr, 0, AliasList, IsReflectGV);
   else if (MAI.hasSubsectionsViaSymbols()) {
     // If the global has zero size, emit a single byte so that two labels don't
     // look like they are at the same location.
@@ -5347,3 +5452,13 @@ void setupMachineFunctionAsmPrinter(MachineFunctionAnalysisManager &MFAM,
 AnalysisKey AsmPrinterAnalysis::Key;
 
 } // namespace llvm
+
+bool llvm::AsmPrinter::tryEmitCangjieSpecificCall(const MachineInstr *) { return false; }
+bool llvm::AsmPrinter::tryEmitCangjieSpecificCallByMOSym(const MachineInstr *, const MachineOperand &, unsigned) { return false; }
+void llvm::AsmPrinter::emitCJMetadataInfo(CJMetadataInfo &, Module &) {}
+int64_t llvm::AsmPrinter::getAllocBufferOffsetInCJTLS() const { return 0; }
+int64_t llvm::AsmPrinter::getMutatorOffsetInCJTLS() const { return 0; }
+int64_t llvm::AsmPrinter::getProtectAddrOffsetInCJTLS() const { return 0; }
+int64_t llvm::AsmPrinter::getSafepointCheckAddrOffsetInCJTLS() const { return 0; }
+int64_t llvm::AsmPrinter::getCJThreadOffsetInCJTLS() const { return 0; }
+bool llvm::AsmPrinter::needsCJReturnPoll() const { return false; }

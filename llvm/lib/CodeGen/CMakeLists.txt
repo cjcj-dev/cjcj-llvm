@@ -41,12 +41,15 @@ add_llvm_component_library(LLVMCodeGen
   CFGuardLongjmp.cpp
   CFIFixup.cpp
   CFIInstrInserter.cpp
+  CJMetadata.cpp
   CodeGen.cpp
   CodeGenCommonISel.cpp
   CodeGenPrepare.cpp
   CommandFlags.cpp
   ComplexDeinterleavingPass.cpp
   CriticalAntiDepBreaker.cpp
+  CJBarrierLowering.cpp
+  CJStackPointerInserter.cpp
   DeadMachineInstructionElim.cpp
   DetectDeadLanes.cpp
   DFAPacketizer.cpp

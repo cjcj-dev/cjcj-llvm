@@ -154,6 +154,8 @@ private:
     /// register allocator.
     bool isStatepointSpillSlot = false;
 
+    bool isNonGCRoot = false;
+
     /// If true, this stack slot is used for spilling a callee saved register
     /// in the calling convention of the containing function.
     bool isCalleeSaved = false;
@@ -427,6 +429,18 @@ public:
 
   /// Return the number of fixed objects.
   unsigned getNumFixedObjects() const { return NumFixedObjects; }
+  uint64_t FPOffset = 0;
+  uint64_t getWin64FramePointerOffset() const { return FPOffset; }
+  void setWin64FramePointerOffset(uint64_t Offset) { FPOffset = Offset; }
+  bool isNonGCRootStackObjectIndex(int ObjectIdx) const {
+    assert(unsigned(ObjectIdx + NumFixedObjects) < Objects.size());
+    return Objects[ObjectIdx + NumFixedObjects].isNonGCRoot;
+  }
+  void markAsNonGCRootStackObjectIndex(int ObjectIdx) {
+    assert(unsigned(ObjectIdx + NumFixedObjects) < Objects.size());
+    Objects[ObjectIdx + NumFixedObjects].isNonGCRoot = true;
+  }
+
 
   /// Return the number of objects.
   unsigned getNumObjects() const { return Objects.size(); }

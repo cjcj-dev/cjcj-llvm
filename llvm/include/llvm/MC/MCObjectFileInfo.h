@@ -241,6 +241,28 @@ protected:
   MCSection *ADASection = nullptr;
   MCSection *IDRLSection = nullptr;
 
+  /// Cangjie File(CFile) specific sections.
+  MCSection *CJTypeTemplateSection = nullptr;
+  MCSection *CJStaticGenericTISection = nullptr;
+  MCSection *CJTypeInfoSection = nullptr;
+  MCSection *CJTypeFieldsSection = nullptr;
+  MCSection *CJTypeExtSection = nullptr;
+  MCSection *CJMtableSection = nullptr;
+  MCSection *CJInnerTypeExtensionsSection = nullptr;
+  MCSection *CJOuterTypeExtensionsSection = nullptr;
+  MCSection *CJReflectPkgInfoSection = nullptr;
+  MCSection *CJReflectGVSection = nullptr;
+  MCSection *CJReflectGenericTISection = nullptr;
+  MCSection *CJMethodInfoSection = nullptr;
+  MCSection *CJStackMapSection = nullptr;
+  MCSection *CJGCTibSection = nullptr;
+  MCSection *CJGCRootSection = nullptr;
+  MCSection *CJGCFlagsSection = nullptr;
+  MCSection *CJSDKVersionSection = nullptr;
+  MCSection *CJStringPoolDictSection = nullptr;
+  MCSection *CJStringPoolSection = nullptr;
+  MCSection *CJGlobalInitFuncSection = nullptr;
+
   // XCOFF specific sections
   MCSection *TOCBaseSection = nullptr;
   MCSection *ReadOnly8Section = nullptr;
@@ -360,6 +382,26 @@ public:
   MCSection *getTLSBSSSection() const { return TLSBSSSection; }
 
   MCSection *getStackMapSection() const { return StackMapSection; }
+  MCSection *getCJSDKVersionSection() const { return CJSDKVersionSection; }
+  MCSection *getCJMethodInfoSection() const { return CJMethodInfoSection; }
+  MCSection *getCJGlobalInitFuncSection() const { return CJGlobalInitFuncSection; }
+  MCSection *getCJStringPoolDictSection() const { return CJStringPoolDictSection; }
+  MCSection *getCJStringPoolSection() const { return CJStringPoolSection; }
+  MCSection *getCJStackMapSection() const { return CJStackMapSection; }
+  MCSection *getCJGCTibSection() const { return CJGCTibSection; }
+  MCSection *getCJGCRootSection() const { return CJGCRootSection; }
+  MCSection *getTypeInfoSection() const { return CJTypeInfoSection; }
+  MCSection *getCJTypeTemplateSection() const { return CJTypeTemplateSection; }
+  MCSection *getCJTypeFieldsSection() const { return CJTypeFieldsSection; }
+  MCSection *getTypeExtSection() const { return CJTypeExtSection; }
+  MCSection *getCJMtableSection() const { return CJMtableSection; }
+  MCSection *getCJStaticGenericTISection() const { return CJStaticGenericTISection; }
+  MCSection *getCJGCFlagsSection() const { return CJGCFlagsSection; }
+  MCSection *getCJReflectPkgInfoSection() const { return CJReflectPkgInfoSection; }
+  MCSection *getCJReflectGVSection() const { return CJReflectGVSection; }
+  MCSection *getCJReflectGenericTISection() const { return CJReflectGenericTISection; }
+  MCSection *getCJInnerTypeExtensionsSection() const { return CJInnerTypeExtensionsSection; }
+  MCSection *getCJOuterTypeExtensionsSection() const { return CJOuterTypeExtensionsSection; }
   MCSection *getFaultMapSection() const { return FaultMapSection; }
   MCSection *getRemarksSection() const { return RemarksSection; }
 

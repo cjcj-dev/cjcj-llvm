@@ -3449,6 +3449,8 @@ public:
   ///
   /// Targets that care about soft float support should return false when soft
   /// float code is being generated (i.e. use-soft-float).
+  virtual bool isCangjieGetFPStateInstr(unsigned) const { return false; }
+
   virtual bool isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
                                           EVT) const {
     return false;

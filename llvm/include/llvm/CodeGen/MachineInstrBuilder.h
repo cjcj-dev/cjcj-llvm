@@ -334,6 +334,11 @@ public:
     return *this;
   }
 
+  const MachineInstrBuilder &setMIExtFlag(MachineInstr::MIExtFlag Flag) const {
+    MI->setExtFlag(Flag);
+    return *this;
+  }
+
   const MachineInstrBuilder &addMetadata(const MDNode *MD) const {
     MI->addOperand(*MF, MachineOperand::CreateMetadata(MD));
     assert((MI->isDebugValueLike() ? static_cast<bool>(MI->getDebugVariable())

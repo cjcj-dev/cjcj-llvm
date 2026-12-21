@@ -381,6 +381,7 @@ public:
   void resolveOrClearDbgInfo();
 
   SDValue getValue(const Value *V);
+  SDValue getValue(const Value *V, SDValue Chain);
 
   SDValue getNonRegisterValue(const Value *V);
   SDValue getValueImpl(const Value *V);
@@ -419,6 +420,8 @@ public:
   bool isExportableFromCurrentBlock(const Value *V, const BasicBlock *FromBB);
   void CopyToExportRegsIfNeeded(const Value *V);
   void ExportFromCurrentBlock(const Value *V);
+  bool needToDisableTailCall(const CallBase &CB, const TargetLowering &TLI,
+                             bool IsMustTailCall) const;
   void LowerCallTo(const CallBase &CB, SDValue Callee, bool IsTailCall,
                    bool IsMustTailCall, const BasicBlock *EHPadBB = nullptr,
                    const TargetLowering::PtrAuthInfo *PAI = nullptr);
@@ -463,6 +466,9 @@ public:
 
     /// The full list of gc-live arguments to the gc.statepoint being lowered.
     ArrayRef<const Use> GCLives;
+    ArrayRef<const Use> GCArgs;
+
+    ArrayRef<const Use> StructArgs;
 
     /// The gc.statepoint instruction.
     const Instruction *StatepointInstr = nullptr;
@@ -490,6 +496,9 @@ public:
     /// The exception handling unwind destination, in case this represents an
     /// invoke of gc.statepoint.
     const BasicBlock *EHPadBB = nullptr;
+
+    bool IsTailCall = false;
+    Function *ActualCalledFunction = nullptr;
 
     explicit StatepointLoweringInfo(SelectionDAG &DAG) : CLI(DAG) {}
   };
@@ -683,8 +692,12 @@ private:
   void visitPatchpoint(const CallBase &CB, const BasicBlock *EHPadBB = nullptr);
 
   // These two are implemented in StatepointLowering.cpp
-  void visitGCRelocate(const GCRelocateInst &Relocate);
+  void visitRelocate(const GCProjectionInst &Relocate);
   void visitGCResult(const GCResultInst &I);
+  void handleRelocationForVReg(SDValue SD, SDValue Relocated,
+                               const Instruction *Relocate,
+                               StatepointLoweringInfo &SI,
+                               DenseMap<SDValue, Register> &VirtRegs);
 
   void visitVectorReduce(const CallInst &I, unsigned Intrinsic);
   void visitVectorReverse(const CallInst &I);

@@ -414,6 +414,11 @@ class LLVM_ABI MachineFunction {
   bool HasEHFunclets = false;
   bool HasFakeUses = false;
   bool IsOutlined = false;
+  SmallVector<unsigned, 4> CJReturnRootRegs;
+  MCSymbol *EpilogueLabel = nullptr;
+  bool EpilogueLabelEmitted = false;
+  bool NeedCangjieReloadSP = false;
+  uint32_t CJFuncMetaFlags = 0;
 
   /// BBID to assign to the next basic block of this function.
   unsigned NextBBID = 0;
@@ -757,6 +762,18 @@ public:
 
   /// getFunctionNumber - Return a unique ID for the current function.
   unsigned getFunctionNumber() const { return FunctionNumber; }
+  uint32_t getCJFuncMetaFlags() const { return CJFuncMetaFlags; }
+  void setCJFuncMetaFlags(uint32_t Flags) { CJFuncMetaFlags = Flags; }
+  void addCJReturnRootReg(unsigned Reg) {
+    if (!llvm::is_contained(CJReturnRootRegs, Reg)) CJReturnRootRegs.push_back(Reg);
+  }
+  ArrayRef<unsigned> getCJReturnRootRegs() const { return CJReturnRootRegs; }
+  bool isEpilogueLabelEmitted() const { return EpilogueLabelEmitted; }
+  void setEpilogueLabelEmitted() { EpilogueLabelEmitted = true; }
+  MCSymbol *getEpilogueLabel() const { return EpilogueLabel; }
+  void setEpilogueLabel(MCSymbol *Label) { EpilogueLabel = Label; }
+  bool getNeedCangjieReloadSP() const { return NeedCangjieReloadSP; }
+  void setNeedCangjieReloadSP(bool Value) { NeedCangjieReloadSP = Value; }
 
   /// Returns true if this function has basic block sections enabled.
   bool hasBBSections() const {

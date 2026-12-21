@@ -31,6 +31,8 @@
 #include "llvm/Support/ErrorHandling.h"
 #include <cstdint>
 #include <memory>
+#include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -40,6 +42,7 @@ class AddrLabelMap;
 class AsmPrinterHandler;
 class BasicBlock;
 class BlockAddress;
+class CJMetadataInfo;
 class Constant;
 class ConstantArray;
 class ConstantPtrAuth;
@@ -232,6 +235,12 @@ private:
 protected:
   MCSymbol *CurrentFnBegin = nullptr;
 
+  std::map<const MachineInstr *, std::pair<MCSymbol *, MCSymbol *>> StackCheckMap;
+  SmallVector<std::tuple<const MachineInstr *, MCSymbol *, MCSymbol *>>
+      SafepointStackMap;
+  SmallVector<std::pair<MCSymbol *, MCSymbol *>, 4> CJReturnPolls;
+  bool needsCJReturnPoll() const;
+
   /// For dso_local functions, the current $local alias for the function.
   MCSymbol *CurrentFnBeginLocal = nullptr;
 
@@ -279,6 +288,24 @@ private:
 protected:
   AsmPrinter(TargetMachine &TM, std::unique_ptr<MCStreamer> Streamer,
              char &ID = AsmPrinter::ID);
+
+  void emitCangjieStackCheck(const MachineInstr &MI);
+  virtual bool tryEmitCangjieSpecificCall(const MachineInstr *MI);
+  virtual bool tryEmitCangjieSpecificCallByMOSym(const MachineInstr *MI,
+                                                 const MachineOperand &MOSym,
+                                                 unsigned Opcode);
+  virtual void emitMccNewObjectFastPath(const MachineInstr *, const MachineOperand &, unsigned) {}
+  virtual void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) {}
+  virtual void emitCJThrowException(const MachineInstr *, const MachineOperand &, unsigned) {}
+  const Function *tryGetCangjieStubCallNativeFunc(const MachineInstr *, const Function *) const;
+  virtual void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *, const MachineOperand &, unsigned) {}
+  virtual void emitGetCJThreadId() {}
+  virtual void emitCJSafepointOutlineStub() {}
+  int64_t getAllocBufferOffsetInCJTLS() const;
+  int64_t getMutatorOffsetInCJTLS() const;
+  int64_t getProtectAddrOffsetInCJTLS() const;
+  int64_t getSafepointCheckAddrOffsetInCJTLS() const;
+  int64_t getCJThreadOffsetInCJTLS() const;
 
   /// Create the DwarfDebug handler. Targets can override this to provide
   /// custom debug information handling.
@@ -583,7 +610,7 @@ public:
   /// label of that alias needs to be emitted before the corresponding element.
   using AliasMapTy = DenseMap<uint64_t, SmallVector<const GlobalAlias *, 1>>;
   void emitGlobalConstant(const DataLayout &DL, const Constant *CV,
-                          AliasMapTy *AliasList = nullptr);
+                          AliasMapTy *AliasList = nullptr, bool IsReflectGV = false);
 
   /// Unnamed constant global variables solely contaning a pointer to
   /// another globals variable act like a global variable "proxy", or GOT
@@ -619,6 +646,8 @@ public:
 
   /// Targets can override this to emit stuff before the first basic block in
   /// the function.
+  void emitCJMetadataInfo(CJMetadataInfo &CMI, Module &M);
+
   virtual void emitFunctionBodyStart() {}
 
   /// Targets can override this to emit stuff after the last basic block in the
@@ -633,6 +662,23 @@ public:
 
   /// Targets can override this to emit stuff at the end of a basic block.
   virtual void emitBasicBlockEnd(const MachineBasicBlock &MBB);
+
+  virtual void emitCJStackCheck(const MachineInstr &) {}
+
+  virtual int emitSOFECall(const MachineInstr &) { return 0; }
+
+  virtual int emitStackGrow(const MachineInstr &) { return 0; }
+
+
+  virtual int emitCJSafepointInlineCall(unsigned) { return 0; }
+
+  virtual void emitMetadataAddress() {}
+
+  /// Reload the SP to the correct position when entering epilogue.
+  /// This is because SP might change in function execution under certain
+  /// circumstances and our exception handling reqires that SP should be
+  /// at the same place as it leaves the prologue.
+  virtual void reloadSPForEpilogue(MachineFunction &) {}
 
   /// Targets should implement this to emit instructions.
   virtual void emitInstruction(const MachineInstr *) {

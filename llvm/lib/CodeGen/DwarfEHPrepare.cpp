@@ -109,9 +109,19 @@ Value *DwarfEHPrepare::GetExceptionObject(ResumeInst *RI) {
     }
   }
 
-  if (!ExnObj)
-    ExnObj = ExtractValueInst::Create(RI->getOperand(0), 0, "exn.obj",
-                                      RI->getIterator());
+  if (!ExnObj) {
+    Value *ResumeValue = RI->getOperand(0);
+    if (ResumeValue->getType()->isAggregateType())
+      ExnObj = ExtractValueInst::Create(ResumeValue, 0, "exn.obj",
+                                        RI->getIterator());
+    else
+      ExnObj = ResumeValue;
+  }
+  if (auto *PT = dyn_cast<PointerType>(ExnObj->getType());
+      PT && PT->getAddressSpace() != 0)
+    ExnObj = CastInst::CreatePointerCast(
+        ExnObj, PointerType::getUnqual(RI->getContext()), "exn.obj.cast",
+        RI->getIterator());
 
   RI->eraseFromParent();
 
@@ -189,8 +199,23 @@ bool DwarfEHPrepare::InsertUnwindResumeCalls() {
 
   // Check the personality, don't do anything if it's scope-based.
   EHPersonality Pers = classifyEHPersonality(F.getPersonalityFn());
+  // Cangjie uses token-typed landing pads and lowers their unwind edges in
+  // the managed runtime pipeline. DwarfEHPrepare only understands the native
+  // aggregate landing-pad ABI.
+  const bool CangjieSrc = F.hasFnAttribute("cangjie");
   if (isScopedEHPersonality(Pers))
     return false;
+
+  if (CangjieSrc) {
+    LLVMContext &Ctx = F.getContext();
+    for (ResumeInst *RI : Resumes) {
+      BasicBlock *BB = RI->getParent();
+      RI->eraseFromParent();
+      new UnreachableInst(Ctx, BB);
+      ++NumResumesLowered;
+    }
+    return true;
+  }
 
   LLVMContext &Ctx = F.getContext();
 
@@ -244,8 +269,17 @@ bool DwarfEHPrepare::InsertUnwindResumeCalls() {
     BasicBlock *UnwindBB = RI->getParent();
     Value *ExnObj = GetExceptionObject(RI);
     llvm::SmallVector<Value *, 1> RewindFunctionArgs;
-    if (DoesRewindFunctionNeedExceptionObject)
+    if (DoesRewindFunctionNeedExceptionObject) {
+      Type *Expected = RewindFunction.getFunctionType()->getParamType(0);
+      if (ExnObj->getType() != Expected) {
+        auto *From = dyn_cast<PointerType>(ExnObj->getType());
+        auto *To = dyn_cast<PointerType>(Expected);
+        if (From && To)
+          ExnObj = CastInst::CreatePointerCast(ExnObj, Expected,
+                                               "exn.obj.cast", UnwindBB);
+      }
       RewindFunctionArgs.push_back(ExnObj);
+    }
 
     // Call the rewind function.
     CallInst *CI =

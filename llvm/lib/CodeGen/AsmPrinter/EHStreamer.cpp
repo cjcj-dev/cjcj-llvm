@@ -162,7 +162,7 @@ bool EHStreamer::callToNoUnwindFunction(const MachineInstr *MI) {
   for (const MachineOperand &MO : MI->operands()) {
     if (!MO.isGlobal()) continue;
 
-    const Function *F = dyn_cast<Function>(MO.getGlobal());
+    const Function *F = dyn_cast_or_null<Function>(MO.getGlobal());
     if (!F) continue;
 
     if (SawFunc) {
@@ -245,6 +245,7 @@ void EHStreamer::computeCallSiteTable(
   bool PreviousIsInvoke = false;
 
   bool IsSJLJ = Asm->MAI.getExceptionHandlingType() == ExceptionHandling::SjLj;
+  bool CangjieSrc = Asm->MF && Asm->MF->getFunction().hasCangjieGC();
 
   // Visit all instructions in order of address.
   for (const auto &MBB : *Asm->MF) {
@@ -323,7 +324,7 @@ void EHStreamer::computeCallSiteTable(
         }
 
         // Otherwise, create a new call-site.
-        if (!IsSJLJ)
+        if (!IsSJLJ && (Site.LPad != 0 || !CangjieSrc))
           CallSites.push_back(Site);
         else {
           // SjLj EH must maintain the call sites in the order assigned
@@ -344,9 +345,11 @@ void EHStreamer::computeCallSiteTable(
       // function may throw, create a call-site entry with no landing pad for
       // the region following the try-range.
       if (SawPotentiallyThrowing && !IsSJLJ) {
-        CallSiteEntry Site = {LastLabel, CallSiteRanges.back().FragmentEndLabel,
-                              nullptr, 0};
-        CallSites.push_back(Site);
+        if (!CangjieSrc) {
+          CallSiteEntry Site = {LastLabel, CallSiteRanges.back().FragmentEndLabel,
+                                nullptr, 0};
+          CallSites.push_back(Site);
+        }
         SawPotentiallyThrowing = false;
       }
       CallSiteRanges.back().CallSiteEndIdx = CallSites.size();
@@ -423,9 +426,33 @@ MCSymbol *EHStreamer::emitExceptionTable() {
                Asm->getObjFileLowering().getCallSiteEncoding();
   bool HaveTTData = !TypeInfos.empty() || !FilterIds.empty();
 
+  bool CangjieSrc = MF->getFunction().hasCangjieGC();
+
   // Type infos.
   MCSection *LSDASection = Asm->getObjFileLowering().getSectionForLSDA(
       MF->getFunction(), *Asm->CurrentFnSym, Asm->TM);
+
+  if (CangjieSrc && CallSites.empty()) {
+    // Omit CJ_except_table so CJMetadata emits a zero EHTable offset in
+    // cjmeta_methodinfo instead of the legacy 0x55555555 sentinel header.
+    bool HasUsedExceptionSym = false;
+    for (const CallSiteRange &CSRange : CallSiteRanges) {
+      if (CSRange.ExceptionLabel && CSRange.ExceptionLabel->isDefined()) {
+        HasUsedExceptionSym = true;
+        break;
+      }
+    }
+    if (!HasUsedExceptionSym)
+      return nullptr;
+    if (LSDASection)
+      Asm->OutStreamer->switchSection(LSDASection);
+    Asm->emitAlignment(Align(4));
+    for (const CallSiteRange &CSRange : CallSiteRanges) {
+      if (CSRange.ExceptionLabel && CSRange.ExceptionLabel->isDefined())
+        Asm->OutStreamer->emitLabel(CSRange.ExceptionLabel);
+    }
+    return nullptr;
+  }
   unsigned TTypeEncoding;
 
   if (!HaveTTData) {
@@ -471,10 +498,10 @@ MCSymbol *EHStreamer::emitExceptionTable() {
   Asm->emitAlignment(Align(4));
 
   // Emit the LSDA.
-  MCSymbol *GCCETSym =
-    Asm->OutContext.getOrCreateSymbol(Twine("GCC_except_table")+
-                                      Twine(Asm->getFunctionNumber()));
-  Asm->OutStreamer->emitLabel(GCCETSym);
+  MCSymbol *ETSym = Asm->OutContext.getOrCreateSymbol(
+      Twine(CangjieSrc ? "CJ_except_table" : "GCC_except_table") +
+      Twine(Asm->getFunctionNumber()));
+  Asm->OutStreamer->emitLabel(ETSym);
   MCSymbol *CstEndLabel = Asm->createTempSymbol(
       CallSiteRanges.size() > 1 ? "action_table_base" : "cst_end");
 
@@ -802,7 +829,7 @@ MCSymbol *EHStreamer::emitExceptionTable() {
   }
 
   Asm->emitAlignment(Align(4));
-  return GCCETSym;
+  return ETSym;
 }
 
 void EHStreamer::emitTypeInfos(unsigned TTypeEncoding, MCSymbol *TTBaseLabel) {

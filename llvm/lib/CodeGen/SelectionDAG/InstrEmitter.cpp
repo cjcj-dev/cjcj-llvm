@@ -194,7 +194,7 @@ void InstrEmitter::CreateVirtualRegisters(SDNode *Node,
   bool HasVRegVariadicDefs = !MF->getTarget().usesPhysRegsForValues() &&
                              II.isVariadic() && II.variadicOpsAreDefs();
   unsigned NumVRegs = HasVRegVariadicDefs ? NumResults : II.getNumDefs();
-  if (Node->getMachineOpcode() == TargetOpcode::STATEPOINT)
+  if (isStatepointOpcode(Node->getMachineOpcode()))
     NumVRegs = NumResults;
   for (unsigned i = 0; i < NumVRegs; ++i) {
     // If the specific node value is only used by a CopyToReg and the dest reg
@@ -1044,7 +1044,7 @@ EmitMachineNode(SDNode *Node, bool IsClone, bool IsCloned,
       NumDefs = NumResults;
     }
     ScratchRegs = TLI->getScratchRegisters((CallingConv::ID) CC);
-  } else if (Opc == TargetOpcode::STATEPOINT) {
+  } else if (isStatepointOpcode(Opc)) {
     NumDefs = NumResults;
   }
 
@@ -1060,7 +1060,8 @@ EmitMachineNode(SDNode *Node, bool IsClone, bool IsCloned,
   if (II.isVariadic())
     assert(NumMIOperands >= II.getNumOperands() &&
            "Too few operands for a variadic node!");
-  else
+  else if (!(MF->getFunction().hasCangjieGC() &&
+             TLI->isCangjieGetFPStateInstr(Opc)))
     assert(NumMIOperands >= II.getNumOperands() &&
            NumMIOperands <=
                II.getNumOperands() + II.implicit_defs().size() + NumImpUses &&
@@ -1168,6 +1169,10 @@ EmitMachineNode(SDNode *Node, bool IsClone, bool IsCloned,
   // Collect all the used physreg defs, and make sure that any unused physreg
   // defs are marked as dead.
   SmallVector<Register, 8> UsedRegs;
+  if (isStatepointOpcode(Opc) &&
+      MF->getFunction().hasCangjieGC() &&
+      MF->getTarget().getTargetTriple().isAArch64())
+    UsedRegs.push_back(TLI->getRegisterByName("LR", LLT(), *MF));
 
   // Additional results must be physical register defs.
   if (HasPhysRegOuts) {
@@ -1219,7 +1224,7 @@ EmitMachineNode(SDNode *Node, bool IsClone, bool IsCloned,
 
   // STATEPOINT is too 'dynamic' to have meaningful machine description.
   // We have to manually tie operands.
-  if (Opc == TargetOpcode::STATEPOINT && NumDefs > 0) {
+  if (isStatepointOpcode(Opc) && NumDefs > 0) {
     assert(!HasPhysRegOuts && "STATEPOINT mishandled");
     MachineInstr *MI = MIB;
     unsigned Def = 0;

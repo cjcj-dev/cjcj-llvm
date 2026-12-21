@@ -24,14 +24,24 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Triple.h"
 
 using namespace llvm;
+
+namespace llvm {
+extern cl::opt<bool> EnableSafepointOutline;
+cl::opt<unsigned> CJSafepointPollMaxRegistersForGCPointers(
+    "cj-safepoint-poll-max-registers-for-gc-values", cl::Hidden, cl::init(64),
+    cl::desc("Max number of registers holding GC pointers across a Cangjie inline safepoint poll"));
+}
 
 #define DEBUG_TYPE "fixup-statepoint-caller-saved"
 STATISTIC(NumSpilledRegisters, "Number of spilled register");
@@ -341,9 +351,8 @@ public:
     // Invoke statepoint must be last one in block.
     bool Last = std::none_of(++MI.getIterator(), MBB->end().getInstrIterator(),
                              [](MachineInstr &I) {
-                               return I.getOpcode() == TargetOpcode::STATEPOINT;
+                                return isStatepointOpcode(I.getOpcode());
                              });
-
     if (!Last)
       return;
 
@@ -591,16 +600,32 @@ public:
 };
 } // namespace
 
+static bool keepsSafepointPollGCPointersInRegisters(const MachineInstr &MI,
+                                                    const MachineFunction &MF) {
+  if (!MF.getFunction().hasCangjieGC() || EnableSafepointOutline ||
+      CJSafepointPollMaxRegistersForGCPointers == 0)
+    return false;
+  if (StatepointOpers(&MI).getID() != Cangjie::CJStatepointID::Safepoint)
+    return false;
+  const Triple &TT = MF.getTarget().getTargetTriple();
+  return TT.getArch() == Triple::x86_64 && TT.isOSLinux();
+}
+
 bool FixupStatepointCallerSavedImpl::run(MachineFunction &MF) {
   const Function &F = MF.getFunction();
   if (!F.hasGC())
     return false;
 
   SmallVector<MachineInstr *, 16> Statepoints;
-  for (MachineBasicBlock &BB : MF)
-    for (MachineInstr &I : BB)
-      if (I.getOpcode() == TargetOpcode::STATEPOINT)
-        Statepoints.push_back(&I);
+  for (MachineBasicBlock &BB : MF) {
+    for (MachineInstr &I : BB) {
+      if (isStatepointOpcode(I.getOpcode())) {
+        StatepointOpers SO(&I);
+        if (!SO.isCJStackCheck())
+          Statepoints.push_back(&I);
+      }
+    }
+  }
 
   if (Statepoints.empty())
     return false;
@@ -608,13 +633,20 @@ bool FixupStatepointCallerSavedImpl::run(MachineFunction &MF) {
   bool Changed = false;
   StatepointProcessor SPP(MF);
   unsigned NumStatepoints = 0;
+  // Match the per-function spill policy in StatepointLowering.
+  const bool SpillRoots = F.hasCangjieGC() &&
+                          (MF.getTarget().getOptLevel() == CodeGenOptLevel::None ||
+                           F.hasOptNone());
   bool AllowGCPtrInCSR = PassGCPtrInCSR;
   for (MachineInstr *I : Statepoints) {
     ++NumStatepoints;
     if (MaxStatepointsWithRegs.getNumOccurrences() &&
         NumStatepoints >= MaxStatepointsWithRegs)
       AllowGCPtrInCSR = false;
-    Changed |= SPP.process(*I, AllowGCPtrInCSR);
+    const bool AllowRegisters =
+        !SpillRoots &&
+        (AllowGCPtrInCSR || keepsSafepointPollGCPointersInRegisters(*I, MF));
+    Changed |= SPP.process(*I, AllowRegisters);
   }
   return Changed;
 }
