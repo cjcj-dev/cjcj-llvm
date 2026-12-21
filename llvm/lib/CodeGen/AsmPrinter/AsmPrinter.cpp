@@ -5496,9 +5496,19 @@ void llvm::AsmPrinter::emitCJMetadataInfo(CJMetadataInfo &CMI, Module &M) {
   if (llvm::any_of(M, [](const Function &F) { return F.hasCangjieGC(); }))
     CMI.emitCJMetadata(M);
 }
-int64_t llvm::AsmPrinter::getAllocBufferOffsetInCJTLS() const { return 0; }
-int64_t llvm::AsmPrinter::getMutatorOffsetInCJTLS() const { return 0; }
-int64_t llvm::AsmPrinter::getProtectAddrOffsetInCJTLS() const { return 0; }
-int64_t llvm::AsmPrinter::getSafepointCheckAddrOffsetInCJTLS() const { return 0; }
-int64_t llvm::AsmPrinter::getCJThreadOffsetInCJTLS() const { return 0; }
-bool llvm::AsmPrinter::needsCJReturnPoll() const { return false; }
+// Offsets into the Cangjie thread-local block addressed by %r15 (x86_64) /
+// x28 (AArch64). They must match the runtime's CJ TLS layout.
+int64_t llvm::AsmPrinter::getAllocBufferOffsetInCJTLS() const {
+  return CangjieTLABLayout::BufferOffset;
+}
+int64_t llvm::AsmPrinter::getMutatorOffsetInCJTLS() const { return 8; }
+int64_t llvm::AsmPrinter::getCJThreadOffsetInCJTLS() const { return 16; }
+// Stack limit checked by the prologue stack check.
+int64_t llvm::AsmPrinter::getProtectAddrOffsetInCJTLS() const { return 40; }
+// Stack watermark checked by the return poll.
+int64_t llvm::AsmPrinter::getSafepointCheckAddrOffsetInCJTLS() const {
+  return 48;
+}
+bool llvm::AsmPrinter::needsCJReturnPoll() const {
+  return llvm::needsCJReturnPoll(MF->getFunction(), TM.getTargetTriple());
+}
