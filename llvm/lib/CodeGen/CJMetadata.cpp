@@ -93,7 +93,10 @@ cl::opt<bool> EnableBarrierOnly("enable-cangjie-barrier-only", cl::init(false), 
 cl::opt<bool> EnableSafepointOnly("enable-cangjie-safepoint-only", cl::init(false), cl::Hidden);
 cl::opt<bool> EnableStackGrow("enable-cangjie-stack-grow", cl::init(false), cl::Hidden);
 cl::opt<bool> CangjieJIT("cangjie-jit", cl::init(false), cl::Hidden);
-cl::opt<bool> EnableSafepointOutline("enable-cangjie-safepoint-outline", cl::init(false), cl::Hidden);
+// Spelled as in the LLVM 15 Cangjie fork; cjc passes --cj-safepoint-outline=false
+// to llc at -O2.
+cl::opt<bool> EnableSafepointOutline("cj-safepoint-outline", cl::init(false),
+                                     cl::Hidden);
 cl::opt<unsigned> CangjieStackCheckSize("cangjie-stack-check-size", cl::init(4096), cl::Hidden);
 
 // StrPoolDictSplitSize is defined through elapsed time test on dict loading
