@@ -1661,6 +1661,9 @@ void SelectionDAGISel::SelectAllBasicBlocks(const Function &Fn) {
     LLVM_DEBUG(dbgs() << "Enabling fast-isel\n");
     FastIS = TLI->createFastISel(*FuncInfo, LibInfo, LibcallLowering);
   }
+  // Fast-isel skips dead gc.relocates, so the pending-relocate consistency
+  // checks only hold for pure SelectionDAG lowering.
+  SDB->StatepointLowering.setIsFastISel(FastIS != nullptr);
 
   ReversePostOrderTraversal<const Function*> RPOT(&Fn);
 

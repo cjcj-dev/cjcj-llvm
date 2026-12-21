@@ -2880,8 +2880,10 @@ void Verifier::verifyStatepoint(const CallBase &Call) {
     Check(NumCallArgs >= NumParams,
           "gc.statepoint mismatch in number of vararg call args", Call);
 
-    // TODO: Remove this limitation
-    Check(TargetFuncType->getReturnType()->isVoidTy(),
+    // TODO: Remove this limitation. Cangjie lowers non-void C vararg calls
+    // (e.g. fcntl, prctl) through statepoints.
+    Check(TargetFuncType->getReturnType()->isVoidTy() ||
+              Call.getFunction()->hasCangjieGC(),
           "gc.statepoint doesn't support wrapping non-void "
           "vararg functions yet",
           Call);
