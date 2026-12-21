@@ -3498,7 +3498,7 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
                          LLVMContext::OB_gc_live, LLVMContext::OB_funclet,
                          LLVMContext::OB_cfguardtarget, LLVMContext::OB_ptrauth,
                          LLVMContext::OB_clang_arc_attachedcall,
-                         LLVMContext::OB_kcfi,
+                         LLVMContext::OB_kcfi, LLVMContext::OB_struct_live,
                          getCJGCStateBundleID(I.getContext())});
 
   const Value *Callee(I.getCalledOperand());
