@@ -132,6 +132,12 @@ static cl::opt<std::string> ThinLinkBitcodeFile(
     cl::desc(
         "A file in which to write minimized bitcode for the thin link only"));
 
+// Cangjie: cjc hands opt frontend IR that only becomes verifier-clean after
+// its own lowering pipeline, so it requests verification of the output only.
+static cl::opt<bool> OnlyVerifyOut("only-verify-out", cl::init(false),
+                                   cl::Hidden,
+                                   cl::desc("Verify only the IR of output."));
+
 static cl::opt<bool> NoVerify("disable-verify",
                               cl::desc("Do not run the verifier"), cl::Hidden);
 
@@ -619,7 +625,7 @@ optMain(int argc, char **argv,
   // Immediately run the verifier to catch any problems before starting up the
   // pass pipelines.  Otherwise we can crash on broken code during
   // doInitialization().
-  if (!NoVerify && verifyModule(*M, &errs())) {
+  if (!NoVerify && !OnlyVerifyOut && verifyModule(*M, &errs())) {
     errs() << argv[0] << ": " << InputFilename
            << ": error: input module is broken!\n";
     return 1;
