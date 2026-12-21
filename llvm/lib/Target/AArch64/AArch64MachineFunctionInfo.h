@@ -379,6 +379,14 @@ public:
         MaxOffset = std::max<int64_t>(Offset + ObjSize, MaxOffset);
       }
 
+      // Cangjie Mach-O {method_desc, startPC} slot is part of the CS area.
+      if (CJMachOPCContextFrameIdx != std::numeric_limits<int>::max()) {
+        int64_t Offset = MFI.getObjectOffset(CJMachOPCContextFrameIdx);
+        int64_t ObjSize = MFI.getObjectSize(CJMachOPCContextFrameIdx);
+        MinOffset = std::min<int64_t>(Offset, MinOffset);
+        MaxOffset = std::max<int64_t>(Offset + ObjSize, MaxOffset);
+      }
+
       if (StackHazardCSRSlotIndex != std::numeric_limits<int>::max()) {
         int64_t Offset = MFI.getObjectOffset(StackHazardCSRSlotIndex);
         int64_t ObjSize = MFI.getObjectSize(StackHazardCSRSlotIndex);

@@ -264,6 +264,12 @@
 
 using namespace llvm;
 
+// Cangjie start-PC slot below the frame record (non-Windows AArch64).
+static bool hasCJPCSlot(const MachineFunction &MF) {
+  return MF.getFunction().hasCangjieGC() &&
+         !MF.getSubtarget<AArch64Subtarget>().isTargetWindows();
+}
+
 static bool isCJMachO(const MachineFunction &MF) {
   return MF.getFunction().hasCangjieGC() &&
          MF.getTarget().getTargetTriple().isOSBinFormatMachO();
@@ -1908,7 +1914,7 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
 
     // Cangjie Mach-O keeps {method_desc, startPC} (16 bytes) directly below
     // the frame record, ahead of the remaining callee-saved registers.
-    if (NeedsFrameRecord && isCJMachO(MF) && !IsWindows &&
+    if (NeedsFrameRecord && hasCJPCSlot(MF) && !IsWindows &&
         RPI.Reg2 == AArch64::FP)
       ByteOffset -= 16;
 
@@ -1939,7 +1945,7 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
          (IsWindows && RPI.Reg2 == AArch64::LR)))
       Offset += 8;
 
-    if (NeedsFrameRecord && isCJMachO(MF) && !IsWindows &&
+    if (NeedsFrameRecord && hasCJPCSlot(MF) && !IsWindows &&
         RPI.Reg2 == AArch64::FP)
       Offset += 16;
     RPI.Offset = Offset / Scale;
@@ -2794,8 +2800,8 @@ void AArch64FrameLowering::determineCalleeSaves(MachineFunction &MF,
 
   // A Swift asynchronous context extends the frame record with a pointer
   // directly before FP.
-  if (hasFP(MF) && isCJMachO(MF))
-    // 16: {method_desc, startPC} for Cangjie Mach-O frames.
+  if (hasFP(MF) && hasCJPCSlot(MF))
+    // 16: {method_desc, startPC} on Mach-O; {pad, startPC} elsewhere.
     CSStackSize += 16;
 
   if (hasFP(MF) && AFI->hasSwiftAsyncContext())
@@ -2877,10 +2883,13 @@ bool AArch64FrameLowering::assignCalleeSavedSpillSlots(
     // 16 bytes {method_desc, startPC} on Mach-O). The prologue stores it.
     if (Reg == AArch64::FP && hasFP(MF) && MF.getFunction().hasCangjieGC()) {
       const bool IsCJMachO = isCJMachO(MF);
-      int CJIdx = MFI.CreateStackObject(IsCJMachO ? 16 : 8, Align(8), true);
+      (void)IsCJMachO;
+      // Always 16 bytes directly below the frame record so the slot is part
+      // of the callee-save area: startPC at [fp, #-8] (and method_desc at
+      // [fp, #-16] on Mach-O).
+      int CJIdx = MFI.CreateStackObject(16, Align(16), true);
       MFI.setIsCalleeSavedObjectIndex(CJIdx, true);
-      if (IsCJMachO)
-        AFI->setCJMachOPCContextFrameIdx(CJIdx);
+      AFI->setCJMachOPCContextFrameIdx(CJIdx);
     }
 
     // Grab 8 bytes below FP for the extended asynchronous frame info.
