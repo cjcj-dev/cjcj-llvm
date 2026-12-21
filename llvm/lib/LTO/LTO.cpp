@@ -67,6 +67,12 @@
 #include <set>
 
 using namespace llvm;
+
+// Cangjie objects always carry a ThinLTO summary; the driver asks for regular
+// LTO with -mllvm --cangjie-full-lto.
+static cl::opt<bool>
+    CangjieFullLTO("cangjie-full-lto", cl::init(false), cl::Hidden,
+                   cl::desc("Cangjie: use regular LTO for summary modules"));
 using namespace lto;
 using namespace object;
 
@@ -892,7 +898,8 @@ LTO::addModule(InputFile &Input, ArrayRef<SymbolResolution> InputRes,
   if (LTOInfo->UnifiedLTO && LTOMode == LTOK_Default)
     LTOMode = LTOK_UnifiedThin;
 
-  bool IsThinLTO = LTOInfo->IsThinLTO && (LTOMode != LTOK_UnifiedRegular);
+  bool IsThinLTO = LTOInfo->IsThinLTO && (LTOMode != LTOK_UnifiedRegular) &&
+                   !CangjieFullLTO;
   // If any of the modules inside of a input bitcode file was compiled with
   // ThinLTO, we assume that the whole input file also was compiled with
   // ThinLTO.

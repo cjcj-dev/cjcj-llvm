@@ -53,6 +53,7 @@
 #include "llvm/LTO/LTO.h"
 #include "llvm/Object/Archive.h"
 #include "llvm/Object/IRObjectFile.h"
+#include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Remarks/HotnessThresholdParser.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compression.h"
@@ -1867,6 +1868,18 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   }
 
   ctx.arg.passPlugins = args::getStrings(args, OPT_load_pass_plugins);
+
+  // Load pass plugins before parsing -mllvm, so that options registered by a
+  // plugin (e.g. the Cangjie LTO passes) can be set on the command line.
+  for (StringRef pluginFn : ctx.arg.passPlugins) {
+    Expected<PassPlugin> plugin = PassPlugin::Load(std::string(pluginFn));
+    if (!plugin) {
+      ErrAlways(ctx) << "failed to load pass plugin '" << pluginFn
+                     << "': " << toString(plugin.takeError());
+      continue;
+    }
+    ctx.arg.loadedPassPlugins.push_back(new PassPlugin(std::move(*plugin)));
+  }
 
   // Parse -mllvm options.
   for (const auto *arg : args.filtered(OPT_mllvm)) {

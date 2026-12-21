@@ -35,6 +35,10 @@
 #include <optional>
 #include <vector>
 
+namespace llvm {
+class PassPlugin;
+} // namespace llvm
+
 namespace lld::elf {
 
 class InputFile;
@@ -304,6 +308,8 @@ struct Config {
   llvm::SmallVector<llvm::StringRef, 0> auxiliaryList;
   llvm::SmallVector<llvm::StringRef, 0> filterList;
   llvm::SmallVector<llvm::StringRef, 0> passPlugins;
+  // Plugins loaded up front so that their cl::opts can be set with -mllvm.
+  llvm::SmallVector<llvm::PassPlugin *, 0> loadedPassPlugins;
   llvm::SmallVector<llvm::StringRef, 0> searchPaths;
   llvm::SmallVector<llvm::StringRef, 0> symbolOrderingFile;
   llvm::SmallVector<llvm::StringRef, 0> thinLTOModulesToCompile;

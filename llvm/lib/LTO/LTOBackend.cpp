@@ -256,6 +256,23 @@ createTargetMachine(const Config &Conf, const Target *TheTarget, Module &M) {
   return TM;
 }
 
+namespace {
+enum class CJPGOKind { NoPGO, InstrGen, InstrUse };
+} // namespace
+
+// Cangjie IR PGO for the LTO backend, set by the driver with -mllvm.
+static cl::opt<CJPGOKind> CJPGOKindFlag(
+    "cj-pgo-kind", cl::init(CJPGOKind::NoPGO), cl::Hidden,
+    cl::desc("Cangjie: IR PGO action for the LTO backend"),
+    cl::values(clEnumValN(CJPGOKind::NoPGO, "nopgo", "Do not use PGO"),
+               clEnumValN(CJPGOKind::InstrGen, "pgo-instr-gen-pipeline",
+                          "Instrument for IR PGO"),
+               clEnumValN(CJPGOKind::InstrUse, "pgo-instr-use-pipeline",
+                          "Use an IR PGO profile")));
+static cl::opt<std::string>
+    CJProfileFile("cj-profile-file", cl::init(""), cl::Hidden,
+                  cl::desc("Cangjie: IR PGO profile for the LTO backend"));
+
 static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
                            unsigned OptLevel, bool IsThinLTO,
                            ModuleSummaryIndex *ExportSummary,
@@ -278,6 +295,14 @@ static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
                    /*MemoryProfile=*/"", PGOOptions::IRUse, PGOOptions::CSIRUse,
                    PGOOptions::ColdFuncOpt::Default, Conf.AddFSDiscriminator);
     NoPGOWarnMismatch = !Conf.PGOWarnMismatch;
+  } else if (CJPGOKindFlag != CJPGOKind::NoPGO) {
+    const bool Gen = CJPGOKindFlag == CJPGOKind::InstrGen;
+    PGOOpt = PGOOptions(CJProfileFile, "", Gen ? "" : Conf.ProfileRemapping,
+                        /*MemoryProfile=*/"",
+                        Gen ? PGOOptions::IRInstr : PGOOptions::IRUse,
+                        PGOOptions::NoCSAction,
+                        PGOOptions::ColdFuncOpt::Default,
+                        Conf.AddFSDiscriminator);
   } else if (Conf.AddFSDiscriminator) {
     PGOOpt = PGOOptions("", "", "", /*MemoryProfile=*/"", PGOOptions::NoAction,
                         PGOOptions::NoCSAction,
