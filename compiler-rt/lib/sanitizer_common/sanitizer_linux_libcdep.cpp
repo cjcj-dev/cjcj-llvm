@@ -111,7 +111,7 @@ int internal_sigaction(int signum, const void *act, void *oldact) {
   return __sys_sigaction(signum, (const struct sigaction *)act,
                          (struct sigaction *)oldact);
 #  else
-#    if !SANITIZER_GO
+#    if !SANITIZER_GO && !SANITIZER_CJ
   if (&real_sigaction)
     return real_sigaction(signum, act, oldact);
 #    endif

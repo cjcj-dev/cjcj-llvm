@@ -1,5 +1,6 @@
 set(COMMON_TSAN_SOURCE
 	tsan_cangjie.cpp
+	../rtl/tsan_adaptive_delay.cpp
 	../rtl/tsan_external.cpp
 	../rtl/tsan_flags.cpp
 	../rtl/tsan_interface_atomic.cpp
@@ -34,6 +35,7 @@ set(COMMON_TSAN_SOURCE
 	../../sanitizer_common/sanitizer_stacktrace_libcdep.cpp
 	../../sanitizer_common/sanitizer_symbolizer.cpp
 	../../sanitizer_common/sanitizer_symbolizer_libcdep.cpp
+	../../sanitizer_common/sanitizer_symbolizer_markup.cpp
 	../../sanitizer_common/sanitizer_symbolizer_report.cpp
 	../../sanitizer_common/sanitizer_symbolizer_libbacktrace.cpp
 	../../sanitizer_common/sanitizer_termination.cpp

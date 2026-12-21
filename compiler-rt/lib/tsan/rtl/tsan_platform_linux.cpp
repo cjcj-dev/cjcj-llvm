@@ -252,7 +252,7 @@ void InitializeShadowMemoryPlatform() {
 
 #endif  // #if !SANITIZER_GO && !SANITIZER_CJ
 
-#  if !SANITIZER_GO
+#  if !SANITIZER_GO && !SANITIZER_CJ
 static void ReExecIfNeeded(bool ignore_heap) {
   // Go maps shadow memory lazily and works fine with limited address space.
   // Unlimited stack is not a problem as well, because the executable
@@ -439,7 +439,7 @@ void InitializePlatformEarly() {
 #    endif
 #  endif
 
-#  if !SANITIZER_GO
+#  if !SANITIZER_GO && !SANITIZER_CJ
   // Heap has not been allocated yet
   ReExecIfNeeded(false);
 #  endif

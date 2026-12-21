@@ -1010,6 +1010,10 @@ if (APPLE)
   darwin_add_builtin_libraries(${BUILTIN_SUPPORTED_OS})
 else ()
   set(BUILTIN_CFLAGS "")
+
+  if(OHOS)
+    list(APPEND BUILTIN_CFLAGS --target=${COMPILER_RT_DEFAULT_TARGET_TRIPLE})
+  endif()
   add_security_warnings(BUILTIN_CFLAGS 0)
 
   if (COMPILER_RT_HAS_FCF_PROTECTION_FLAG)
