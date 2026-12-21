@@ -25,6 +25,35 @@ if(LLVM_BUILD_LLVM_DYLIB)
   #  - it pollutes the global options space.
   list(REMOVE_ITEM LIB_NAMES "LLVMTableGen")
 
+  # [CJ] A MinGW libLLVM with every component exceeds the 65535-entry PE export
+  # table, so split the dependency-closed low layers into LLVM-Foundation and
+  # link the rest into LLVM against it. Other platforms keep one libLLVM.
+  option(LLVM_SPLIT_LLVM_DYLIB "Split the MinGW LLVM DLL into LLVM and LLVM-Foundation" OFF)
+  if(LLVM_SPLIT_LLVM_DYLIB AND NOT MINGW)
+    message(FATAL_ERROR "LLVM_SPLIT_LLVM_DYLIB is only supported for MinGW")
+  endif()
+  if(LLVM_SPLIT_LLVM_DYLIB)
+    # Must stay closed under component dependencies (see LLVMExports.cmake).
+    set(LLVM_FOUNDATION_LIBS
+      LLVMLinker LLVMIRReader LLVMAsmParser LLVMTransformUtils LLVMBitWriter
+      LLVMAnalysis LLVMFrontendHLSL LLVMProfileData LLVMSymbolize
+      LLVMDebugInfoDWARF LLVMDebugInfoDWARFLowLevel LLVMDebugInfoGSYM
+      LLVMDebugInfoPDB LLVMDebugInfoBTF LLVMDebugInfoMSF LLVMDebugInfoCodeView
+      LLVMObject LLVMTextAPI LLVMMCParser LLVMMC LLVMBitReader LLVMCore
+      LLVMRemarks LLVMBitstreamReader LLVMBinaryFormat LLVMTargetParser
+      LLVMSupport LLVMDemangle)
+    set(LLVM_SPLIT_DLL_VERSION ${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR}${LLVM_VERSION_SUFFIX})
+    if(LLVM_LINK_LLVM_DYLIB)
+      set(INSTALL_WITH_TOOLCHAIN INSTALL_WITH_TOOLCHAIN)
+    endif()
+    add_llvm_library(LLVM-Foundation SHARED DISABLE_LLVM_LINK_LLVM_DYLIB ${INSTALL_WITH_TOOLCHAIN} ${SOURCES})
+    set_target_properties(LLVM-Foundation PROPERTIES OUTPUT_NAME LLVM-Foundation-${LLVM_SPLIT_DLL_VERSION})
+    target_link_options(LLVM-Foundation PRIVATE LINKER:--export-all-symbols)
+    target_link_libraries(LLVM-Foundation PRIVATE
+      -Wl,--whole-archive ${LLVM_FOUNDATION_LIBS} -Wl,--no-whole-archive)
+    list(REMOVE_ITEM LIB_NAMES ${LLVM_FOUNDATION_LIBS})
+  endif()
+
   if(LLVM_DYLIB_EXPORTED_SYMBOL_FILE)
     set(LLVM_EXPORTED_SYMBOL_FILE ${LLVM_DYLIB_EXPORTED_SYMBOL_FILE})
     add_custom_target(libLLVMExports DEPENDS ${LLVM_EXPORTED_SYMBOL_FILE})
@@ -51,6 +80,16 @@ if(LLVM_BUILD_LLVM_DYLIB)
   endif()
 
   list(REMOVE_DUPLICATES LIB_NAMES)
+  if(LLVM_SPLIT_LLVM_DYLIB)
+    set_target_properties(LLVM PROPERTIES OUTPUT_NAME LLVM-${LLVM_SPLIT_DLL_VERSION})
+    add_dependencies(LLVM ${LIB_NAMES})
+    target_link_directories(LLVM PRIVATE ${LLVM_LIBRARY_DIR})
+    # Plain -l names keep CMake from pulling the Foundation archives back in as
+    # transitive dependencies, which would duplicate their globals in LLVM.dll.
+    list(TRANSFORM LIB_NAMES PREPEND "-l")
+    get_property(LLVM_SPLIT_SYSTEM_LIBS TARGET LLVMSupport PROPERTY LLVM_SYSTEM_LIBS)
+    target_link_libraries(LLVM PUBLIC LLVM-Foundation PRIVATE ${LLVM_SPLIT_SYSTEM_LIBS})
+  endif()
   if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin")
     set(LIB_NAMES -Wl,-all_load ${LIB_NAMES})
   else()
