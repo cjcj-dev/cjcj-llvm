@@ -1085,6 +1085,11 @@ void StackMaps::recordStatepoint(const MCSymbol &L, const MachineInstr &MI,
     OpersInfo.MOI = MI.operands_begin() + opers.getVarIdx();
     OpersInfo.MOE = MI.operands_end();
   } else {
+    // An ordinary call or div/idiv is recorded only for the Cangjie metadata,
+    // which describes gc "cangjie" functions. A C-ABI wrapper calling
+    // CJ_MCC_N2CStub has no gc, and the standard stack map must not list it.
+    if (!AP.MF->getFunction().hasCangjieGC())
+      return;
     // for div/idiv, don't need to traverse operands, only to record label
     OpersInfo.ID = 0;
     OpersInfo.MOI = MI.operands_end();
