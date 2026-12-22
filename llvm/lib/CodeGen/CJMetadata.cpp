@@ -75,6 +75,11 @@ bool needsCJReturnPoll(const Function &F, const Triple &TT) {
            isRootlessCJLeaf(F));
 }
 
+cl::opt<bool> CJLegacyFuncMap(
+    "cj-legacy-funcmap", cl::Hidden, cl::init(false),
+    cl::desc("Emit legacy 16-byte V2 cjfuncmap instead of compact 8-byte "
+             "zero-relocation V3 cjfuncmap3"));
+
 static cl::opt<bool> NoStackTraceInfo("no-stacktrace-info", cl::init(false),
                                       cl::NotHidden,
                                       cl::desc("disable cj stack trace info"));
@@ -568,6 +573,16 @@ AsmPrinter::getCJMachOMethodDescriptor(const MCSymbol &FuncName) const {
   return OutContext.getOrCreateSymbol("___cj_method_desc." + FuncName.getName());
 }
 
+MCSymbol *createCJMachOLocalAtom(MCStreamer &OS) {
+  MCContext &Ctx = OS.getContext();
+  // When reassembling arm64 text, MCMachOStreamer generates ltmpN labels
+  // at section starts. Keep our explicit labels out of that namespace.
+  if (!CJLegacyFuncMap && OS.hasRawTextSupport() &&
+      Ctx.getTargetTriple().isAArch64())
+    return Ctx.createLinkerPrivateSymbol("cj_atom");
+  return Ctx.createLinkerPrivateTempSymbol();
+}
+
 // Match the linkage of both metadata atoms to the function. __cjmethodinfo
 // has no_dead_strip, so coalescing just the map would retain duplicate
 // descriptors even in a dead-stripped image.
@@ -599,47 +614,65 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
   }
   const bool NamedAtoms = IsMachO && F && !F->hasLocalLinkage();
 
-  // Every managed function contributes a relocated {startPC, descriptor}
-  // record.  The runtime consumes this table on all native object formats.
-  // Keep the record width equal to the target pointer width so the table is
-  // also valid for 32-bit Cangjie targets.
   MCSection *FunctionMapSection = nullptr;
-  if (TT.isOSBinFormatMachO()) {
+  if (IsMachO) {
     FunctionMapSection = Context.getMachOSection(
-        "__CJ_METADATA", "__cjfuncmap", MachO::S_ATTR_LIVE_SUPPORT,
-        SectionKind::getReadOnly());
+        CJLegacyFuncMap ? "__CJ_METADATA" : "__DATA_CONST",
+        CJLegacyFuncMap ? "__cjfuncmap" : "__cjfuncmap3",
+        MachO::S_ATTR_LIVE_SUPPORT, SectionKind::getReadOnly());
   } else if (TT.isOSBinFormatELF()) {
+    unsigned Flags = ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN;
+    if (CJLegacyFuncMap)
+      Flags |= ELF::SHF_WRITE;
+    else if (!ComdatGroup.empty())
+      Flags |= ELF::SHF_GROUP;
     FunctionMapSection = Context.getELFSection(
-        "cjmeta_funcmap", ELF::SHT_PROGBITS,
-         ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN, 0,
-         ComdatGroup, !ComdatGroup.empty(), NextUniqueSecID++, nullptr);
+        CJLegacyFuncMap ? "cjmeta_funcmap" : "cjmeta_funcmap3",
+        ELF::SHT_PROGBITS, Flags, 0, ComdatGroup, !ComdatGroup.empty(),
+        NextUniqueSecID++, nullptr);
   } else if (TT.isOSBinFormatCOFF()) {
-    if (!ComdatGroup.empty()) {
+    StringRef Section = CJLegacyFuncMap ? ".cjfuncmap$m" : ".cjfuncmap3$m";
+    unsigned Flags =
+        COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+    if (CJLegacyFuncMap)
+      Flags |= COFF::IMAGE_SCN_MEM_WRITE;
+    else if (!ComdatGroup.empty())
+      // Associative selection alone does not mark the section as COMDAT.
+      Flags |= COFF::IMAGE_SCN_LNK_COMDAT;
+    if (ComdatGroup.empty())
+      FunctionMapSection = Context.getCOFFSection(Section, Flags);
+    else
       FunctionMapSection = Context.getCOFFSection(
-        ".cjfuncmap$m",
-         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-             COFF::IMAGE_SCN_MEM_WRITE, FuncName->getName(),
-          COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE);
-    } else {
-      FunctionMapSection = Context.getCOFFSection(
-          ".cjfuncmap$m",
-          COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-              COFF::IMAGE_SCN_MEM_WRITE);
-    }
+          Section, Flags, Name, COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE);
   }
-  if (FunctionMapSection != nullptr && FuncBegin != nullptr) {
+  if (FunctionMapSection && FuncBegin) {
     OS.pushSection();
     OS.switchSection(FunctionMapSection);
-    OS.emitValueToAlignment(Align(FuncPtrSize));
+    OS.emitValueToAlignment(Align(CJLegacyFuncMap ? FuncPtrSize : 8));
+    MCSymbol *EntrySym = nullptr;
     if (NamedAtoms) {
-      MCSymbol *Label = Context.getOrCreateSymbol("___cj_funcmap." + Name);
-      setMachOMethodLinkage(OS, Label, *F);
-      OS.emitLabel(Label);
+      EntrySym = Context.getOrCreateSymbol("___cj_funcmap." + Name);
+      setMachOMethodLinkage(OS, EntrySym, *F);
     } else if (IsMachO) {
-      OS.emitLabel(Context.createLinkerPrivateTempSymbol());
+      EntrySym = createCJMachOLocalAtom(OS);
+    } else if (!CJLegacyFuncMap) {
+      EntrySym = Context.createTempSymbol();
     }
-    OS.emitSymbolValue(FuncBegin, FuncPtrSize);
-    OS.emitSymbolValue(DescSymbol, FuncPtrSize);
+    if (EntrySym)
+      OS.emitLabel(EntrySym);
+
+    if (CJLegacyFuncMap) {
+      OS.emitSymbolValue(FuncBegin, FuncPtrSize);
+      OS.emitSymbolValue(DescSymbol, FuncPtrSize);
+    } else {
+      // Both signed offsets use the entry start, including the field at +4.
+      // The linker resolves these differences without a load-time relocation.
+      const MCExpr *Entry = MCSymbolRefExpr::create(EntrySym, Context);
+      const MCExpr *Start = MCSymbolRefExpr::create(FuncBegin, Context);
+      const MCExpr *Desc = MCSymbolRefExpr::create(DescSymbol, Context);
+      OS.emitValue(MCBinaryExpr::createSub(Start, Entry, Context), 4);
+      OS.emitValue(MCBinaryExpr::createSub(Desc, Entry, Context), 4);
+    }
     OS.popSection();
   }
 

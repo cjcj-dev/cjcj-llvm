@@ -8,12 +8,19 @@
 ; RUN: llvm-objdump -h %t.dylib | FileCheck %s --check-prefix=LINK
 ; RUN: llvm-nm -m %t.dylib | FileCheck %s --check-prefix=SYMS
 
+; RUN: llc -mtriple=x86_64-apple-macosx11 -cj-legacy-funcmap %s -o - | FileCheck %s --check-prefix=V2
+; RUN: sed 's/linkonce_odr/private/;s/@shared/@"\\01Lhidden"/' %s | llc -mtriple=x86_64-apple-macosx11 -o - | FileCheck %s --check-prefix=PRIVATE
+; RUN: sed 's/linkonce_odr/private/;s/@shared/@"\\01Lhidden"/' %s | llc -mtriple=x86_64-apple-macosx11 -filetype=obj -o %t.private.o
+; RUN: llc -mtriple=x86_64-apple-ios14-simulator %s -filetype=obj -o %t.ios.o
+
 ; The map and its descriptor follow the function's linkage across packages.
-; WEAK:      .private_extern ___cj_funcmap._shared
+; WEAK:      .section __DATA_CONST,__cjfuncmap3,regular,live_support
+; WEAK-NEXT: .p2align 3
+; WEAK-NEXT: .private_extern ___cj_funcmap._shared
 ; WEAK-NEXT: .weak_definition ___cj_funcmap._shared
 ; WEAK-NEXT: ___cj_funcmap._shared:
-; WEAK-NEXT: .quad Lfunc_begin0
-; WEAK-NEXT: .quad ___cj_method_desc._shared
+; WEAK-NEXT: .long Lfunc_begin0-___cj_funcmap._shared
+; WEAK-NEXT: .long ___cj_method_desc._shared-___cj_funcmap._shared
 ; WEAK:      .private_extern ___cj_method_desc._shared
 ; WEAK-NEXT: .weak_definition ___cj_method_desc._shared
 ; WEAK-NEXT: ___cj_method_desc._shared:
@@ -21,17 +28,31 @@
 ; STRONG-NEXT: ___cj_funcmap._shared:
 ; STRONG:      .private_extern ___cj_method_desc._shared
 ; STRONG-NEXT: ___cj_method_desc._shared:
-; LOCAL: __CJ_METADATA,__cjfuncmap
+; LOCAL: __DATA_CONST,__cjfuncmap3
 ; LOCAL-NOT: .private_extern
-; LOCAL: {{ltmp[0-9]+}}:
-; LOCAL-NEXT: .quad Lfunc_begin0
-; LOCAL-NEXT: .quad ___cj_method_desc._shared
+; LOCAL: [[BASE:ltmp[0-9]+]]:
+; LOCAL-NEXT: .long Lfunc_begin0-[[BASE]]
+; LOCAL-NEXT: .long ___cj_method_desc._shared-[[BASE]]
 ; LOCAL-NOT: .private_extern
 
-; One 40-byte method descriptor and one 16-byte pair, without dead stripping.
+; PRIVATE:      Lhidden:
+; PRIVATE-NEXT: [[START:ltmp[0-9]+]]:
+; PRIVATE:      .section __DATA_CONST,__cjfuncmap3
+; PRIVATE:      [[ENTRY:ltmp[0-9]+]]:
+; PRIVATE-NEXT: .long [[START]]-[[ENTRY]]
+; PRIVATE-NEXT: .long ___cj_method_desc.Lhidden-[[ENTRY]]
+
+; V2:      .section __CJ_METADATA,__cjfuncmap,regular,live_support
+; V2:      .private_extern ___cj_funcmap._shared
+; V2-NEXT: .weak_definition ___cj_funcmap._shared
+; V2-NEXT: ___cj_funcmap._shared:
+; V2-NEXT: .quad Lfunc_begin0
+; V2-NEXT: .quad ___cj_method_desc._shared
+
+; One 40-byte method descriptor and one 8-byte pair, without dead stripping.
 ; LINK: __cjmethodinfo 00000028
-; LINK: __cjfuncmap 00000010
-; SYMS-DAG: (__CJ_METADATA,__cjfuncmap) non-external (was a private external) ___cj_funcmap._shared
+; LINK: __cjfuncmap3 00000008
+; SYMS-DAG: (__DATA_CONST,__cjfuncmap3) non-external (was a private external) ___cj_funcmap._shared
 ; SYMS-DAG: (__DATA_CONST,__cjmethodinfo) non-external (was a private external) ___cj_method_desc._shared
 ; SYMS-DAG: (__TEXT,__text) weak external _shared
 

@@ -37,6 +37,9 @@ class Module;
 /// Use the same eligibility decision for return instructions and funcdesc.
 bool needsCJReturnPoll(const Function &F, const Triple &TT);
 
+/// Create a linker-visible local atom for a Mach-O function map difference.
+MCSymbol *createCJMachOLocalAtom(MCStreamer &OS);
+
 enum CJFuncDescFlags : uint32_t {
   CJFuncFlagReturnPoll = 1u << 0,
   CJFuncFlagPreciseStackPtrMap = 1u << 1,

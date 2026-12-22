@@ -148,6 +148,7 @@ using namespace llvm;
 
 namespace llvm {
 extern cl::opt<unsigned> CangjieStackCheckSize;
+extern cl::opt<bool> CJLegacyFuncMap;
 extern cl::opt<bool> EnableStackGrow;
 extern cl::opt<bool> EnableSafepointOutline;
 }
@@ -3295,7 +3296,13 @@ void AsmPrinter::SetupMachineFunction(MachineFunction &MF) {
       MF.getTarget().Options.EmitStackSizeSection ||
       MF.getTarget().Options.EmitCallGraphSection ||
       MF.getTarget().Options.BBAddrMap) {
-    CurrentFnBegin = createTempSymbol("func_begin");
+    // A Mach-O subtractor relocation needs a linker-visible atom on each
+    // side. A private Cangjie function's L-prefixed label provides none.
+    if (TM.getTargetTriple().isOSBinFormatMachO() && F.hasCangjieGC() &&
+        CurrentFnSym->isTemporary() && !CJLegacyFuncMap)
+      CurrentFnBegin = createCJMachOLocalAtom(*OutStreamer);
+    else
+      CurrentFnBegin = createTempSymbol("func_begin");
     if (NeedsLocalForSize)
       CurrentFnSymForSize = CurrentFnBegin;
   }
