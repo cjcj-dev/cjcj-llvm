@@ -67,6 +67,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Use.h"
 #include "llvm/IR/User.h"
@@ -308,6 +309,18 @@ static const int MinScheduleRegionSize = 16;
 
 /// Maximum allowed number of operands in the PHI nodes.
 static const unsigned MaxPHINumOperands = 128;
+
+/// Return true if a masked access for \p I would call an intrinsic with a
+/// vector of Cangjie GC references. The GC lowering splits such vectors into
+/// scalars, but does not support calls. \p IsGather is set if the call also
+/// takes a vector of addresses.
+static bool isUnsupportedCangjieMaskedAccess(const Instruction *I,
+                                             bool IsGather) {
+  return I->getFunction()->hasCangjieGC() &&
+         (containsGCPtrType(getLoadStoreType(I)) ||
+          (IsGather &&
+           isGCPointerType(getLoadStorePointerOperand(I)->getType())));
+}
 
 /// Predicate for the element types that the SLP vectorizer supports.
 ///
@@ -2613,6 +2626,7 @@ public:
         if (!Dist || *Dist == 0) {
           if (getUnderlyingObject(LI1->getPointerOperand()) ==
                   getUnderlyingObject(LI2->getPointerOperand()) &&
+              !isUnsupportedCangjieMaskedAccess(LI1, /*IsGather=*/true) &&
               R.TTI->isLegalMaskedGather(
                   getWidenedType(LI1->getType(), NumLanes), LI1->getAlign()))
             return LookAheadHeuristics::ScoreMaskedGatherCandidate;
@@ -7251,8 +7265,9 @@ static bool isMaskedLoadCompress(
       Ptr0, LoadVecTy, CommonAlignment, DL,
       cast<LoadInst>(Order.empty() ? VL.back() : VL[Order.back()]), &AC, &DT,
       &TLI);
-  if (IsMasked && !TTI.isLegalMaskedLoad(LoadVecTy, CommonAlignment,
-                                         LI->getPointerAddressSpace()))
+  if (IsMasked && (isUnsupportedCangjieMaskedAccess(LI, /*IsGather=*/false) ||
+                   !TTI.isLegalMaskedLoad(LoadVecTy, CommonAlignment,
+                                          LI->getPointerAddressSpace())))
     return false;
   // TODO: perform the analysis of each scalar load for better
   // safe-load-unconditionally analysis.
@@ -7366,6 +7381,9 @@ static bool isMaskedStoreCompress(
   const size_t Sz = VL.size();
   // Only simple scalar element types are supported.
   if (Sz < 2 || (!ScalarTy->isIntOrPtrTy() && !ScalarTy->isFloatingPointTy()))
+    return false;
+  if (isUnsupportedCangjieMaskedAccess(cast<StoreInst>(VL.front()),
+                                       /*IsGather=*/false))
     return false;
   Value *Ptr0 = Order.empty() ? PointerOps.front() : PointerOps[Order.front()];
   Value *PtrN = Order.empty() ? PointerOps.back() : PointerOps[Order.back()];
@@ -7803,6 +7821,8 @@ BoUpSLP::LoadsState BoUpSLP::canVectorizeLoads(
   auto IsMaskedGatherLegal = [&] {
     if (!MaskedGatherLegal)
       MaskedGatherLegal =
+          !isUnsupportedCangjieMaskedAccess(cast<LoadInst>(VL0),
+                                            /*IsGather=*/true) &&
           TTI->isLegalMaskedGather(VecTy, CommonAlignment) &&
           !TTI->forceScalarizeMaskedGather(VecTy, CommonAlignment);
     return *MaskedGatherLegal;
@@ -10077,7 +10097,9 @@ void BoUpSLP::tryToVectorizeGatheredLoads(
     Align Alignment = computeCommonAlignment<LoadInst>(Values);
     auto *Ty = cast<VectorType>(
         getWidenedType(Loads.front()->getType(), Loads.size()));
-    return TTI->isLegalMaskedGather(Ty, Alignment) &&
+    return !isUnsupportedCangjieMaskedAccess(Loads.front(),
+                                             /*IsGather=*/true) &&
+           TTI->isLegalMaskedGather(Ty, Alignment) &&
            !TTI->forceScalarizeMaskedGather(Ty, Alignment);
   };
 

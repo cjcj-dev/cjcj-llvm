@@ -17,6 +17,7 @@
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
@@ -134,12 +135,33 @@ void LoopVectorizationUtils::reportVectorization(OptimizationRemarkEmitter *ORE,
   });
 }
 
+/// Return true if \p I needs a vector of Cangjie GC references when it is
+/// widened. The GC tracks references one by one, so a late pass splits such
+/// vectors into scalars. It handles fixed-width loads, stores and shuffles, but
+/// neither calls nor scalable vectors. Addresses of loads and stores stay
+/// scalar and do not count.
+static bool needsCangjieReferenceVector(const Instruction &I) {
+  if (isa<GetElementPtrInst>(I))
+    return false;
+  if (containsGCPtrType(I.getType()))
+    return true;
+  if (isa<LoadInst>(I))
+    return false;
+  if (const auto *SI = dyn_cast<StoreInst>(&I))
+    return containsGCPtrType(SI->getValueOperand()->getType());
+  return any_of(I.operands(),
+                [](const Use &Op) { return containsGCPtrType(Op->getType()); });
+}
+
 bool VFSelectionContext::isLegalMaskedLoadOrStore(Instruction *I,
                                                   ElementCount VF) const {
   assert(isa<LoadInst>(I) || isa<StoreInst>(I));
   auto *Ty = getLoadStoreType(I);
   const unsigned AS = getLoadStoreAddressSpace(I);
   const Align Alignment = getLoadStoreAlignment(I);
+
+  if (I->getFunction()->hasCangjieGC() && containsGCPtrType(Ty))
+    return false;
 
   return ForceTargetSupportsMaskedMemoryOps ||
          (isa<LoadInst>(I) ? TTI.isLegalMaskedLoad(Ty, Alignment, AS)
@@ -154,6 +176,11 @@ bool VFSelectionContext::isLegalGatherOrScatter(Value *V,
     return false;
   auto *Ty = getLoadStoreType(V);
   Align Align = getLoadStoreAlignment(V);
+  // Gathers and scatters also take a vector of addresses.
+  if (cast<Instruction>(V)->getFunction()->hasCangjieGC() &&
+      (containsGCPtrType(Ty) ||
+       isGCPointerType(getLoadStorePointerOperand(V)->getType())))
+    return false;
   if (VF.isVector())
     Ty = VectorType::get(Ty, VF);
   return ForceTargetSupportsGatherScatterOps ||
@@ -322,6 +349,15 @@ bool VFSelectionContext::isScalableVectorizationAllowed() {
   if (Hints->isScalableVectorizationDisabled()) {
     reportVectorizationInfo("Scalable vectorization is explicitly disabled",
                             "ScalableVectorizationDisabled", ORE, TheLoop);
+    return false;
+  }
+
+  if (F.hasCangjieGC() && any_of(TheLoop->blocks(), [](BasicBlock *BB) {
+        return any_of(*BB, needsCangjieReferenceVector);
+      })) {
+    reportVectorizationInfo(
+        "Scalable vectorization is not supported for Cangjie GC references",
+        "ScalableVFUnfeasible", ORE, TheLoop);
     return false;
   }
 

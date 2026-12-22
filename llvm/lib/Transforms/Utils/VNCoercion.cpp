@@ -3,6 +3,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 
 #define DEBUG_TYPE "vncoerce"
 
@@ -11,6 +12,16 @@ using namespace VNCoercion;
 
 static bool isFirstClassAggregateOrScalableType(Type *Ty) {
   return Ty->isStructTy() || Ty->isArrayTy() || Ty->isScalableTy();
+}
+
+/// Return true if values of type \p Ty must not be converted to or from
+/// integers. Besides non-integral pointers these are the references of the
+/// Cangjie GC, whose address space is integral in the data layout: the GC does
+/// not see a reference that is held in an integer across a safepoint.
+static bool isNonIntegralOrGCPointer(Type *Ty, const Function &F) {
+  Type *ScalarTy = Ty->getScalarType();
+  return F.getDataLayout().isNonIntegralPointerType(ScalarTy) ||
+         (F.hasCangjieGC() && isGCPointerType(ScalarTy));
 }
 
 /// Return true if coerceAvailableValueToLoadType will succeed.
@@ -53,8 +64,8 @@ bool VNCoercion::canCoerceMustAliasedValueToLoad(Value *StoredVal, Type *LoadTy,
   if (!TypeSize::isKnownGE(MinStoreSize, LoadSize))
     return false;
 
-  bool StoredNI = DL.isNonIntegralPointerType(StoredTy->getScalarType());
-  bool LoadNI = DL.isNonIntegralPointerType(LoadTy->getScalarType());
+  bool StoredNI = isNonIntegralOrGCPointer(StoredTy, *F);
+  bool LoadNI = isNonIntegralOrGCPointer(LoadTy, *F);
   // Don't coerce non-integral pointers to integers or vice versa.
   if (StoredNI != LoadNI) {
     // As a special case, allow coercion of memset used to initialize
@@ -293,7 +304,7 @@ int VNCoercion::analyzeLoadFromClobberingMemInst(Type *LoadTy, Value *LoadPtr,
   // If this is memset, we just need to see if the offset is valid in the size
   // of the memset..
   if (const auto *Memset = dyn_cast<MemSetInst>(MI)) {
-    if (DL.isNonIntegralPointerType(LoadTy->getScalarType())) {
+    if (isNonIntegralOrGCPointer(LoadTy, *MI->getFunction())) {
       auto *CI = dyn_cast<ConstantInt>(Memset->getValue());
       if (!CI || !CI->isZero())
         return -1;

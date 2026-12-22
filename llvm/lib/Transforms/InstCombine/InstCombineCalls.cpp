@@ -54,6 +54,7 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/ProfDataUtils.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/User.h"
@@ -118,6 +119,40 @@ static bool hasUndefSource(AnyMemTransferInst *MI) {
   return isa<AllocaInst>(Src) && Src->hasOneUse();
 }
 
+/// Return true if \p MI, which copies one pointer-sized value, may copy a
+/// reference of the Cangjie GC. An integer copy of a reference is invisible to
+/// the GC, so later passes could keep it across a safepoint, where it goes
+/// stale.
+static bool mayCopyCangjieReference(const AnyMemTransferInst &MI,
+                                    const DataLayout &DL) {
+  if (!MI.getFunction()->hasCangjieGC())
+    return false;
+  bool IsHeapAccess = false, IsNonReferenceSlot = false;
+  for (const Value *Ptr : {MI.getRawDest(), MI.getRawSource()}) {
+    const auto *AI = dyn_cast<AllocaInst>(getUnderlyingObject(Ptr));
+    if (!AI) {
+      IsHeapAccess |= isGCPointerType(Ptr->getType());
+      continue;
+    }
+    // The type of an alloca tells which of its slots hold references. Find the
+    // type of the accessed slot if possible.
+    Type *Ty = AI->getAllocatedType();
+    int64_t Offset;
+    if (GetPointerBaseWithConstantOffset(Ptr, Offset, DL) == AI &&
+        Offset >= 0) {
+      APInt Rest(64, Offset);
+      while (DL.getGEPIndexForOffset(Ty, Rest))
+        ;
+      if (!Rest.isZero())
+        Ty = AI->getAllocatedType();
+    }
+    if (containsGCPtrType(Ty))
+      return true;
+    IsNonReferenceSlot = true;
+  }
+  return IsHeapAccess && !IsNonReferenceSlot;
+}
+
 Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
   Align DstAlign = getKnownAlignment(MI->getRawDest(), DL, MI, &AC, &DT);
   MaybeAlign CopyDstAlign = MI->getDestAlign();
@@ -164,6 +199,9 @@ Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
 
   if (Size > 8 || (Size&(Size-1)))
     return nullptr;  // If not 1/2/4/8 bytes, exit.
+
+  if (Size == DL.getPointerSize(1) && mayCopyCangjieReference(*MI, DL))
+    return nullptr;
 
   // If it is an atomic and alignment is less than the size then we will
   // introduce the unaligned memory access which will be later transformed

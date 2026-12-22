@@ -29,6 +29,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Transforms/Utils/SizeOpts.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 
@@ -845,6 +846,18 @@ bool LoopVectorizationLegality::canVectorizeInstr(Instruction &I) {
     RecurrenceDescriptor RedDes;
     if (RecurrenceDescriptor::isReductionPHI(Phi, TheLoop, RedDes, DB, AC, DT,
                                              PSE.getSE())) {
+      // A find-last reduction extracts its result with a call on a vector of
+      // references, which the Cangjie GC lowering cannot split into scalars.
+      if (RecurrenceDescriptor::isFindLastRecurrenceKind(
+              RedDes.getRecurrenceKind()) &&
+          Phi->getFunction()->hasCangjieGC() &&
+          containsGCPtrType(Phi->getType())) {
+        reportVectorizationFailure(
+            "Found a find-last reduction of Cangjie GC references",
+            "find-last reduction of GC references is not vectorizable",
+            "UnsupportedGCReduction", ORE, TheLoop, Phi);
+        return false;
+      }
       Requirements->addExactFPMathInst(RedDes.getExactFPMathInst());
       Reductions[Phi] = std::move(RedDes);
       assert((!RedDes.hasUsesOutsideReductionChain() ||

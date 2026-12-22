@@ -25,6 +25,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/MemoryModelRelaxationAnnotations.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/CommandLine.h"
 
@@ -1299,6 +1300,7 @@ void InterleavedAccessInfo::collectConstStrideAccesses(
     const DenseMap<Value *, const SCEV *> &Strides,
     SmallVectorImpl<const SCEVPredicate *> *Predicates) {
   auto &DL = TheLoop->getHeader()->getDataLayout();
+  const bool IsCangjieGC = TheLoop->getHeader()->getParent()->hasCangjieGC();
 
   // Since it's desired that the load/store instructions be maintained in
   // "program order" for the interleaved access analysis, we have to visit the
@@ -1320,6 +1322,18 @@ void InterleavedAccessInfo::collectConstStrideAccesses(
       uint64_t Size = DL.getTypeAllocSize(ElementTy);
       if (Size * 8 != DL.getTypeSizeInBits(ElementTy))
         continue;
+
+      // Interleaving bitcasts the members of a group to a common type and
+      // accesses memory with one wide vector. For the Cangjie GC this would
+      // hide references in integers, which skips the store barrier, or apply
+      // the reference load barrier to plain integers. Record references as not
+      // strided: they never join a group, but still take part in the dependence
+      // checks of the other accesses.
+      if (IsCangjieGC && containsGCPtrType(ElementTy)) {
+        AccessStrideInfo[&I] = StrideDescriptor(
+            /*Stride=*/0, PSE.getSCEV(Ptr), Size, getLoadStoreAlignment(&I));
+        continue;
+      }
 
       // We don't check wrapping here because we don't know yet if Ptr will be
       // part of a full group or a group with gaps. Checking wrapping for all

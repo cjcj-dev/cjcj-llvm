@@ -50,6 +50,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 #include "llvm/IR/ValueHandle.h"
@@ -440,6 +441,15 @@ bool RuntimePointerChecking::tryToCreateDiffCheck(
 
   const PointerInfo *Src = &Pointers[CGI.Members[0]];
   const PointerInfo *Sink = &Pointers[CGJ.Members[0]];
+
+  // The Cangjie GC moves objects at safepoints. The integer addresses of a
+  // difference check are not relocated and can be hoisted separately, so that
+  // one of them is taken before a safepoint and the other one after it. Use the
+  // full overlap checks, which compare pointers that the GC keeps up to date.
+  if (DC.getInnermostLoop()->getHeader()->getParent()->hasCangjieGC() &&
+      (isGCPointerType(Src->PointerValue->getType()) ||
+       isGCPointerType(Sink->PointerValue->getType())))
+    return false;
 
   // If either pointer is read and written, multiple checks may be needed. Bail
   // out.
