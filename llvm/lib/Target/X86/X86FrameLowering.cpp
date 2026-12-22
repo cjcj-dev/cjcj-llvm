@@ -1786,6 +1786,13 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameSetup);
   }
 
+  // Cangjie frames keep the function start PC, and on Mach-O the method
+  // descriptor, in slots pushed right below the saved frame pointer.
+  bool CangjieFunc = Fn.hasCangjieGC();
+  unsigned CJSlotSize = 0;
+  if (HasFP && CangjieFunc && !IsWin64Prologue)
+    CJSlotSize = STI.isTargetMachO() ? SlotSize * 2 : SlotSize;
+
   // If this is x86-64 and the Red Zone is not disabled, if we are a leaf
   // function, and use up to 128 bytes of stack space, don't have a frame
   // pointer, calls, or dynamic alloca then we do not need to adjust the
@@ -1800,7 +1807,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     uint64_t MinSize =
         X86FI->getCalleeSavedFrameSize() - X86FI->getTCReturnAddrDelta();
     if (HasFP)
-      MinSize += SlotSize;
+      MinSize += SlotSize + CJSlotSize;
     X86FI->setUsesRedZone(MinSize > 0 || StackSize > 0);
     StackSize = std::max(MinSize, StackSize > 128 ? StackSize - 128 : 0);
     MFI.setStackSize(StackSize);
@@ -1830,7 +1837,6 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
   //        ELSE                        => DW_CFA_offset_extended
 
   uint64_t NumBytes = 0;
-  bool CangjieFunc = Fn.hasCangjieGC();
   uint64_t FrameSize = 0;
   int stackGrowth = -SlotSize;
 
@@ -1856,18 +1862,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     assert(MF.getRegInfo().isReserved(MachineFramePtr) && "FP reserved");
 
     // Calculate required stack adjustment.
-    FrameSize = StackSize - SlotSize;
-    unsigned CJAdjustSize = 0;
-    if (STI.isTargetMachO()) {
-      // 2: Need 2 slotsize in macos: StorePC and .Lmethod_desc.xxx
-      CJAdjustSize = SlotSize * 2;
-    } else if (STI.isTargetLinux()) {
-      // For StorePC in Linux
-      CJAdjustSize = SlotSize;
-    }
-    if (!IsWin64Prologue && CangjieFunc) {
-      FrameSize -= CJAdjustSize;
-    }
+    FrameSize = StackSize - SlotSize - CJSlotSize;
     NumBytes =
         FrameSize - (X86FI->getCalleeSavedFrameSize() + TailCallArgReserveSize);
 
@@ -2775,6 +2770,10 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
 
     if (X86FI->hasSwiftAsyncContext())
       LEAAmount -= 16;
+
+    // The callee saves sit below the Cangjie start-PC slot.
+    if (NeedCangjiePCSlot)
+      LEAAmount -= CJSlotSize;
 
     // There are only two legal forms of epilogue:
     // - add SEHAllocationSize, %rsp
