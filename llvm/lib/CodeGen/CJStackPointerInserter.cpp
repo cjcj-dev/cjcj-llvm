@@ -41,6 +41,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
+#include <algorithm>
 #include <limits>
 #include <queue>
 
@@ -1951,6 +1952,36 @@ bool CJStackPointerInserter::rewriteStatepoint(MachineFunction &MF,
   return true;
 }
 
+// SelectionDAG may split the IR entry block while expanding a select and
+// schedule the stack check in a successor. Restore it to the entry before
+// attaching incoming argument locations, so frame lowering finds the check
+// and annotates it with the stack size.
+static void placeStackCheck(MachineFunction &MF, MachineInstr &MI,
+                            const FuncArgPointers &ArgPtrs) {
+  MachineBasicBlock &Entry = MF.front();
+  Entry.splice(Entry.begin(), MI.getParent(), MI.getIterator());
+
+  // Even unused pointer arguments are read by the entry stack map.
+  for (MCPhysReg Reg : ArgPtrs.Regs)
+    Entry.addLiveIn(Reg);
+  Entry.sortUniqueLiveIns();
+
+  // Unlike a normal call, the stack-growth stub preserves incoming arguments.
+  // Their copies now follow the check, so keep the live-ins across its mask.
+  const auto *TRI = MF.getSubtarget().getRegisterInfo();
+  for (MachineOperand &MO : MI.operands()) {
+    if (!MO.isRegMask())
+      continue;
+    uint32_t *Mask = MF.allocateRegMask();
+    unsigned Words = MachineOperand::getRegMaskSize(TRI->getNumRegs());
+    std::copy_n(MO.getRegMask(), Words, Mask);
+    for (const auto &LI : Entry.liveins())
+      for (MCPhysReg Reg : TRI->subregs_inclusive(LI.PhysReg))
+        Mask[Reg / 32] |= 1u << (Reg % 32);
+    MO.setRegMask(Mask);
+  }
+}
+
 bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   if (!MF.getFunction().hasCangjieGC())
@@ -2012,6 +2043,10 @@ bool CJStackPointerInserter::runOnMachineFunction(MachineFunction &MF) {
   bool HasLivePointers = false;
   for (auto *MI : Statepoints) {
     StatepointOpers SO(MI);
+    if (SO.isCJStackCheck()) {
+      placeStackCheck(MF, *MI, AllArgPtrs);
+      Changed = true;
+    }
     if (rewriteStatepoint(MF, *MI, LiveData[MI], AllArgPtrs)) {
       RemoveMI.push_back(MI);
       // A stack check can have entries solely for GC base arguments.
