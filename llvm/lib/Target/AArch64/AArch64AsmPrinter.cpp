@@ -3039,63 +3039,6 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
                                      .addReg(MI->getOperand(0).getReg())
                                      .addReg(MI->getOperand(1).getImm()));
     return;
-  case AArch64::ADR: {
-    // Cangjie prologue (storeCJFunctionAddress): materialize the function
-    // begin label so the fixup is section-local on every object format.
-    if (!MI->getFlag(MachineInstr::FrameSetup) ||
-        !MF->getFunction().hasCangjieGC())
-      break;
-    MCSymbol *Begin = getFunctionBegin() ? getFunctionBegin() : CurrentFnSym;
-    EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(AArch64::ADR)
-                       .addReg(MI->getOperand(0).getReg())
-                       .addExpr(MCSymbolRefExpr::create(Begin, OutContext)));
-    return;
-  }
-  case AArch64::ADRP: {
-    // Mach-O Cangjie prologue: x10 = .Lmethod_desc.<pkg>.<fn>.
-    if (!MI->getFlag(MachineInstr::FrameSetup) ||
-        !MF->getFunction().hasCangjieGC() ||
-        !TM.getTargetTriple().isOSBinFormatMachO())
-      break;
-    Metadata *MD =
-        MF->getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
-    if (!MD)
-      report_fatal_error("There is not cangjie package id in module!");
-    StringRef PackageID = cast<MDString>(MD)->getString();
-    MCSymbol *Desc = OutContext.getOrCreateSymbol(
-        ".Lmethod_desc." + PackageID + "." + CurrentFnSym->getName());
-    EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(AArch64::ADRP)
-                       .addReg(AArch64::X10)
-                       .addExpr(MCSymbolRefExpr::create(
-                           Desc, AArch64::S_MACHO_PAGE, OutContext)));
-    return;
-  }
-  case AArch64::ADDXri: {
-    // Mach-O Cangjie prologue: x10 += .Lmethod_desc.<pkg>.<fn>@PAGEOFF.
-    if (!MI->getFlag(MachineInstr::FrameSetup) ||
-        !MF->getFunction().hasCangjieGC() ||
-        !TM.getTargetTriple().isOSBinFormatMachO() ||
-        MI->getOperand(0).getReg() != AArch64::X10 ||
-        !MI->getOperand(2).isGlobal())
-      break;
-    Metadata *MD =
-        MF->getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
-    if (!MD)
-      report_fatal_error("There is not cangjie package id in module!");
-    StringRef PackageID = cast<MDString>(MD)->getString();
-    MCSymbol *Desc = OutContext.getOrCreateSymbol(
-        ".Lmethod_desc." + PackageID + "." + CurrentFnSym->getName());
-    EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(AArch64::ADDXri)
-                       .addReg(AArch64::X10)
-                       .addReg(AArch64::X10)
-                       .addExpr(MCSymbolRefExpr::create(
-                           Desc, AArch64::S_MACHO_PAGEOFF, OutContext))
-                       .addImm(AArch64_AM::getShiftValue(0)));
-    return;
-  }
   case AArch64::HINT: {
     // CurrentPatchableFunctionEntrySym can be CurrentFnBegin only for
     // -fpatchable-function-entry=N,0. The entry MBB is guaranteed to be

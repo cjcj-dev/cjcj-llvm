@@ -264,17 +264,6 @@
 
 using namespace llvm;
 
-// Cangjie start-PC slot below the frame record (non-Windows AArch64).
-static bool hasCJPCSlot(const MachineFunction &MF) {
-  return MF.getFunction().hasCangjieGC() &&
-         !MF.getSubtarget<AArch64Subtarget>().isTargetWindows();
-}
-
-static bool isCJMachO(const MachineFunction &MF) {
-  return MF.getFunction().hasCangjieGC() &&
-         MF.getTarget().getTargetTriple().isOSBinFormatMachO();
-}
-
 bool AArch64FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
   return !MF.getFunction().hasCangjieGC();
 }
@@ -1912,12 +1901,6 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
          (IsWindows && RPI.Reg2 == AArch64::LR)))
       ByteOffset += StackFillDir * 8;
 
-    // Cangjie Mach-O keeps {method_desc, startPC} (16 bytes) directly below
-    // the frame record, ahead of the remaining callee-saved registers.
-    if (NeedsFrameRecord && hasCJPCSlot(MF) && !IsWindows &&
-        RPI.Reg2 == AArch64::FP)
-      ByteOffset -= 16;
-
     // Round up size of non-pair to pair size if we need to pad the
     // callee-save area to ensure 16-byte alignment.
     if (NeedGapToAlignStack && !IsWindows && !RPI.isScalable() &&
@@ -1945,9 +1928,6 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
          (IsWindows && RPI.Reg2 == AArch64::LR)))
       Offset += 8;
 
-    if (NeedsFrameRecord && hasCJPCSlot(MF) && !IsWindows &&
-        RPI.Reg2 == AArch64::FP)
-      Offset += 16;
     RPI.Offset = Offset / Scale;
 
     assert((!RPI.isPaired() ||
@@ -2800,10 +2780,6 @@ void AArch64FrameLowering::determineCalleeSaves(MachineFunction &MF,
 
   // A Swift asynchronous context extends the frame record with a pointer
   // directly before FP.
-  if (hasFP(MF) && hasCJPCSlot(MF))
-    // 16: {method_desc, startPC} on Mach-O; {pad, startPC} elsewhere.
-    CSStackSize += 16;
-
   if (hasFP(MF) && AFI->hasSwiftAsyncContext())
     CSStackSize += 8;
 
@@ -2878,16 +2854,6 @@ bool AArch64FrameLowering::assignCalleeSavedSpillSlots(
     int FrameIdx = MFI.CreateStackObject(Size, Alignment, true);
     CS.setFrameIdx(FrameIdx);
     MFI.setIsCalleeSavedObjectIndex(FrameIdx, true);
-
-    // Keep the 16-byte Cangjie slot directly below FP, with startPC at FP-8
-    // and, on Mach-O, method_desc at FP-16. On ELF an odd number of saved
-    // GPRs leaves FP only 8-byte aligned, so stricter alignment adds a gap.
-    if (Reg == AArch64::FP && hasFP(MF) && MF.getFunction().hasCangjieGC()) {
-      const bool IsCJMachO = isCJMachO(MF);
-      int CJIdx = MFI.CreateStackObject(16, Align(IsCJMachO ? 16 : 8), true);
-      MFI.setIsCalleeSavedObjectIndex(CJIdx, true);
-      AFI->setCJMachOPCContextFrameIdx(CJIdx);
-    }
 
     // Grab 8 bytes below FP for the extended asynchronous frame info.
     if (hasFP(MF) && AFI->hasSwiftAsyncContext() && Reg == AArch64::FP) {

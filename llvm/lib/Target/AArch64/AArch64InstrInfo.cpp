@@ -263,21 +263,19 @@ unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     return 0;
 
   if (F.hasCangjieGC()) {
-    const auto *FI = MF->getInfo<AArch64FunctionInfo>();
-    bool InlineCJSlowPaths = FI->useInlineCJSlowPaths();
     if (MI.getOpcode() == AArch64::RET_ReallyLR) {
       unsigned DescriptorBytes =
           MF->getTarget().getTargetTriple().isOSBinFormatMachO() &&
                   getCJReturnPollDescriptorPackage(*MF)
               ? 8
               : 0;
-      return InlineCJSlowPaths ? (40 + DescriptorBytes) : 16;
+      return 40 + DescriptorBytes;
     }
     if (!EnableSafepointOutline &&
         (MI.getOpcode() == TargetOpcode::STATEPOINT ||
          MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL) &&
         StatepointOpers(&MI).getID() == Cangjie::CJStatepointID::Safepoint) {
-      return InlineCJSlowPaths ? 24 : 12;
+      return 24;
     }
     if (unsigned CJBytes = getCangjieSpecificCallInstSizeInBytes(MI))
       return CJBytes;

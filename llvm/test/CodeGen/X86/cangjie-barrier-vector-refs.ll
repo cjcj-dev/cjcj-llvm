@@ -27,7 +27,7 @@
 ; CHECK: insertelement <2 x ptr addrspace(1)> poison, ptr addrspace(1) %{{.*}}, i64 0
 ; CHECK: insertelement <2 x ptr addrspace(1)> %{{.*}}, ptr addrspace(1) %{{.*}}, i64 1
 ; CHECK: store <2 x ptr addrspace(1)> {{.*}}, ptr %dst
-define void @load_heap(ptr %dst, ptr addrspace(1) %obj) gc "cangjie" {
+define void @load_heap(ptr %dst, ptr addrspace(1) %obj) "frame-pointer"="all" gc "cangjie" {
   %field = getelementptr i8, ptr addrspace(1) %obj, i64 24
   %refs = load <2 x ptr addrspace(1)>, ptr addrspace(1) %field, align 8
   store <2 x ptr addrspace(1)> %refs, ptr %dst, align 8
@@ -39,7 +39,7 @@ define void @load_heap(ptr %dst, ptr addrspace(1) %obj) gc "cangjie" {
 ; CHECK-COUNT-8: !cj.colored.value
 ; CHECK-NOT: !cj.colored.value
 ; CHECK: ret void
-define void @load_heap_wide(ptr %dst, ptr addrspace(1) %obj) gc "cangjie" {
+define void @load_heap_wide(ptr %dst, ptr addrspace(1) %obj) "frame-pointer"="all" gc "cangjie" {
   %refs = load <8 x ptr addrspace(1)>, ptr addrspace(1) %obj, align 64
   store <8 x ptr addrspace(1)> %refs, ptr %dst, align 8
   ret void
@@ -54,7 +54,7 @@ define void @load_heap_wide(ptr %dst, ptr addrspace(1) %obj) gc "cangjie" {
 ; CHECK: getelementptr i8, ptr addrspace(1) %field, i64 8
 ; CHECK: call {{.*}}@CJ_MCC_{{.*}}(
 ; CHECK: ret void
-define void @store_heap(ptr addrspace(1) %obj, ptr %src) gc "cangjie" {
+define void @store_heap(ptr addrspace(1) %obj, ptr %src) "frame-pointer"="all" gc "cangjie" {
   %refs = load <2 x ptr addrspace(1)>, ptr %src, align 8
   %field = getelementptr i8, ptr addrspace(1) %obj, i64 24
   store <2 x ptr addrspace(1)> %refs, ptr addrspace(1) %field, align 8
@@ -77,7 +77,7 @@ define void @store_heap(ptr addrspace(1) %obj, ptr %src) gc "cangjie" {
 ; CHECK: insertelement <2 x ptr addrspace(1)> poison, ptr addrspace(1) [[REF0]], i64 0
 ; CHECK: insertelement <2 x ptr addrspace(1)> {{.*}}, ptr addrspace(1) [[REF1]], i64 1
 ; CHECK: ret void
-define void @masked_load(ptr %dst, ptr addrspace(1) %obj, <2 x i1> %mask, <2 x ptr addrspace(1)> %old) gc "cangjie" {
+define void @masked_load(ptr %dst, ptr addrspace(1) %obj, <2 x i1> %mask, <2 x ptr addrspace(1)> %old) "frame-pointer"="all" gc "cangjie" {
   %refs = call <2 x ptr addrspace(1)> @llvm.masked.load.v2p1.p1(ptr addrspace(1) align 8 %obj, <2 x i1> %mask, <2 x ptr addrspace(1)> %old)
   store <2 x ptr addrspace(1)> %refs, ptr %dst, align 8
   ret void
@@ -90,7 +90,7 @@ define void @masked_load(ptr %dst, ptr addrspace(1) %obj, <2 x i1> %mask, <2 x p
 ; CHECK-NOT: getelementptr i8, ptr addrspace(1) %obj, i64 {{8|16}}
 ; CHECK: getelementptr i8, ptr addrspace(1) %obj, i64 24
 ; CHECK: ret void
-define void @masked_store(ptr addrspace(1) %obj, <4 x ptr addrspace(1)> %refs) gc "cangjie" {
+define void @masked_store(ptr addrspace(1) %obj, <4 x ptr addrspace(1)> %refs) "frame-pointer"="all" gc "cangjie" {
   call void @llvm.masked.store.v4p1.p1(<4 x ptr addrspace(1)> %refs, ptr addrspace(1) align 8 %obj, <4 x i1> <i1 true, i1 false, i1 false, i1 true>)
   ret void
 }
@@ -104,7 +104,7 @@ define void @masked_store(ptr addrspace(1) %obj, <4 x ptr addrspace(1)> %refs) g
 ; CHECK-NEXT: [[HI:%.*]] = extractelement <2 x ptr addrspace(1)> [[COPY]], i64 1
 ; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[LO]],
 ; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[HI]],
-define void @copy_heap(ptr addrspace(1) %dst, ptr addrspace(1) %src) gc "cangjie" {
+define void @copy_heap(ptr addrspace(1) %dst, ptr addrspace(1) %src) "frame-pointer"="all" gc "cangjie" {
   %refs = load <2 x ptr addrspace(1)>, ptr addrspace(1) %src, align 8
   store <2 x ptr addrspace(1)> %refs, ptr addrspace(1) %dst, align 8
   ret void
@@ -117,7 +117,7 @@ define void @copy_heap(ptr addrspace(1) %dst, ptr addrspace(1) %src) gc "cangjie
 ; CHECK: [[HI:%.*]] = extractelement <2 x ptr addrspace(1)> [[MASKED]], i64 1
 ; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[LO]],
 ; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[HI]],
-define void @copy_masked(ptr addrspace(1) %dst, ptr addrspace(1) %src, <2 x i1> %mask) gc "cangjie" {
+define void @copy_masked(ptr addrspace(1) %dst, ptr addrspace(1) %src, <2 x i1> %mask) "frame-pointer"="all" gc "cangjie" {
   %refs = call <2 x ptr addrspace(1)> @llvm.masked.load.v2p1.p1(ptr addrspace(1) align 8 %src, <2 x i1> %mask, <2 x ptr addrspace(1)> poison)
   call void @llvm.masked.store.v2p1.p1(<2 x ptr addrspace(1)> %refs, ptr addrspace(1) align 8 %dst, <2 x i1> %mask)
   ret void
@@ -131,7 +131,7 @@ define void @copy_masked(ptr addrspace(1) %dst, ptr addrspace(1) %src, <2 x i1> 
 ; CHECK: load ptr addrspace(1), ptr addrspace(1) %other, align 8, !cj.colored.value
 ; CHECK-NOT: !cj.colored.value
 ; CHECK: insertelement <2 x ptr addrspace(1)> %{{.*}}, ptr addrspace(1) [[KEEP]], i64 1
-define void @load_passthru(ptr %dst, ptr addrspace(1) %src, ptr addrspace(1) %other) gc "cangjie" {
+define void @load_passthru(ptr %dst, ptr addrspace(1) %src, ptr addrspace(1) %other) "frame-pointer"="all" gc "cangjie" {
   %old = load <2 x ptr addrspace(1)>, ptr addrspace(1) %src, align 8
   %refs = call <2 x ptr addrspace(1)> @llvm.masked.load.v2p1.p1(ptr addrspace(1) align 8 %other, <2 x i1> <i1 true, i1 false>, <2 x ptr addrspace(1)> %old)
   store <2 x ptr addrspace(1)> %refs, ptr %dst, align 8
@@ -142,7 +142,7 @@ define void @load_passthru(ptr %dst, ptr addrspace(1) %src, ptr addrspace(1) %ot
 ; CHECK-NOT: load <2 x ptr addrspace(1)>
 ; CHECK-COUNT-2: insertelement <2 x ptr addrspace(1)>
 ; CHECK: ret void
-define void @load_static(ptr %dst) gc "cangjie" {
+define void @load_static(ptr %dst) "frame-pointer"="all" gc "cangjie" {
   %refs = load <2 x ptr addrspace(1)>, ptr addrspace(1) addrspacecast (ptr @static to ptr addrspace(1)), align 8
   store <2 x ptr addrspace(1)> %refs, ptr %dst, align 8
   ret void
@@ -151,7 +151,7 @@ define void @load_static(ptr %dst) gc "cangjie" {
 ; CHECK-LABEL: define void @copy_stack(
 ; CHECK: load <2 x ptr addrspace(1)>, ptr %src
 ; CHECK-NEXT: store <2 x ptr addrspace(1)> {{.*}}, ptr %dst
-define void @copy_stack(ptr %dst, ptr %src) gc "cangjie" {
+define void @copy_stack(ptr %dst, ptr %src) "frame-pointer"="all" gc "cangjie" {
   %refs = load <2 x ptr addrspace(1)>, ptr %src, align 8
   store <2 x ptr addrspace(1)> %refs, ptr %dst, align 8
   ret void
@@ -160,7 +160,7 @@ define void @copy_stack(ptr %dst, ptr %src) gc "cangjie" {
 ; CHECK-LABEL: define void @load_alloca(
 ; CHECK: load volatile <2 x ptr addrspace(1)>, ptr addrspace(1) %slot
 ; CHECK-NEXT: store <2 x ptr addrspace(1)> {{.*}}, ptr %dst
-define void @load_alloca(ptr %dst) gc "cangjie" {
+define void @load_alloca(ptr %dst) "frame-pointer"="all" gc "cangjie" {
   %frame = alloca [2 x ptr addrspace(1)], align 8
   %slot = addrspacecast ptr %frame to ptr addrspace(1)
   %refs = load volatile <2 x ptr addrspace(1)>, ptr addrspace(1) %slot, align 8

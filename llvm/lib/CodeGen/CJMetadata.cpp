@@ -563,23 +563,41 @@ void CJMetadataInfo::emitEHTableOffset(unsigned FuncNumber) {
   }
 }
 
+MCSymbol *
+AsmPrinter::getCJMachOMethodDescriptor(const MCSymbol &FuncName) const {
+  return OutContext.getOrCreateSymbol("___cj_method_desc." + FuncName.getName());
+}
+
+// Match the linkage of both metadata atoms to the function. __cjmethodinfo
+// has no_dead_strip, so coalescing just the map would retain duplicate
+// descriptors even in a dead-stripped image.
+static void setMachOMethodLinkage(MCStreamer &OS, MCSymbol *Label,
+                                  const Function &F) {
+  OS.emitSymbolAttribute(Label, MCSA_PrivateExtern);
+  if (F.isWeakForLinker())
+    OS.emitSymbolAttribute(Label, MCSA_WeakDefinition);
+}
+
 void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
                                const MCSymbol *FuncBegin,
                                const MCSymbol *FuncEnd, unsigned FuncNumber,
                                StringRef ComdatGroup) {
-  // Emit MethodInfo symbol
-  MCSymbol *DescSymbol = nullptr;
+  StringRef Name = FuncName->getName();
+  const Function *F = nullptr;
+  MCSymbol *DescSymbol;
   if (IsMachO) {
-    Metadata *MD = M->getModuleFlag("Cangjie_PACKAGE_ID");
-    if (MD == nullptr)
+    if (!M->getModuleFlag("Cangjie_PACKAGE_ID"))
       report_fatal_error("There is not cangjie package id in module!");
-    StringRef PACKAGEID = dyn_cast<MDString>(MD)->getString();
-    DescSymbol = Context.getOrCreateSymbol(".Lmethod_desc." + PACKAGEID + "." +
-                                           FuncName->getName());
+    if (Name.starts_with("_"))
+      F = M->getFunction(Name.drop_front());
+    if (!F) // Verbatim IR names bypass the Mach-O global prefix.
+      F = M->getFunction(("\1" + Name).str());
+    DescSymbol = AP.getCJMachOMethodDescriptor(*FuncName);
   } else {
-    DescSymbol =
-        Context.getOrCreateSymbol(".Lmethod_desc." + FuncName->getName());
+    F = M->getFunction(Name);
+    DescSymbol = Context.getOrCreateSymbol(".Lmethod_desc." + Name);
   }
+  const bool NamedAtoms = IsMachO && F && !F->hasLocalLinkage();
 
   // Every managed function contributes a relocated {startPC, descriptor}
   // record.  The runtime consumes this table on all native object formats.
@@ -613,13 +631,20 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
     OS.pushSection();
     OS.switchSection(FunctionMapSection);
     OS.emitValueToAlignment(Align(FuncPtrSize));
-    if (IsMachO)
+    if (NamedAtoms) {
+      MCSymbol *Label = Context.getOrCreateSymbol("___cj_funcmap." + Name);
+      setMachOMethodLinkage(OS, Label, *F);
+      OS.emitLabel(Label);
+    } else if (IsMachO) {
       OS.emitLabel(Context.createLinkerPrivateTempSymbol());
+    }
     OS.emitSymbolValue(FuncBegin, FuncPtrSize);
     OS.emitSymbolValue(DescSymbol, FuncPtrSize);
     OS.popSection();
   }
 
+  if (NamedAtoms)
+    setMachOMethodLinkage(OS, DescSymbol, *F);
   OS.emitLabel(DescSymbol);
   // Emit StackMap offset
   MCSymbol *SMSymbol =
@@ -658,8 +683,6 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
                              MCConstantExpr::create(ReturnPollOffset, Context),
                              Context),
       0, SMLoc());
-  const Function *F = M->getFunction(IsMachO ? FuncName->getName().substr(1)
-                                           : FuncName->getName());
   uint32_t Flags = FuncFlags.lookup(FuncName);
   if (F && needsCJReturnPoll(*F, TT))
     Flags |= CJFuncFlagReturnPoll;

@@ -132,7 +132,6 @@ bool X86FrameLowering::hasFPImpl(const MachineFunction &MF) const {
           MF.getInfo<X86MachineFunctionInfo>()->hasPreallocatedCall() ||
           MF.callsUnwindInit() || MF.hasEHFunclets() || MF.callsEHReturn() ||
           MFI.hasStackMap() || MFI.hasPatchPoint() ||
-          MF.getFunction().hasCangjieGC() ||
           (isWin64Prologue(MF) && MFI.hasCopyImplyingStackAdjustment()) ||
           CangjieJIT);
 }
@@ -264,8 +263,8 @@ void X86FrameLowering::emitSPUpdate(MachineBasicBlock &MBB,
   }
 
   MachineFunction &MF = *MBB.getParent();
-  bool CangjieFunc = MF.getFunction().hasCangjieGC();
-  MachineInstr::MIFlag Flag = (isSub || (CangjieFunc && !InEpilogue)) ? MachineInstr::FrameSetup : MachineInstr::FrameDestroy;
+  MachineInstr::MIFlag Flag =
+      isSub ? MachineInstr::FrameSetup : MachineInstr::FrameDestroy;
   const X86Subtarget &STI = MF.getSubtarget<X86Subtarget>();
   const X86TargetLowering &TLI = *STI.getTargetLowering();
   const bool EmitInlineStackProbe = TLI.hasInlineStackProbe(MF);
@@ -1621,15 +1620,6 @@ static bool isOpcodeRep(unsigned Opcode) {
   - for 32-bit code, substitute %e?? registers for %r??
 */
 
-const std::vector<MCPhysReg>
-X86FrameLowering::getArgRegs(const MachineFunction &MF) const {
-  if (isWin64Prologue(MF)) {
-    return { X86::RCX, X86::RDX, X86::R8, X86::R9 };
-  } else {
-    return { X86::RDI, X86::RSI, X86::RDX, X86::RCX, X86::R8, X86::R9 };
-  }
-}
-
 void X86FrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
   assert(&STI == &MF.getSubtarget<X86Subtarget>() &&
@@ -1786,12 +1776,10 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameSetup);
   }
 
-  // Cangjie frames keep the function start PC, and on Mach-O the method
-  // descriptor, in slots pushed right below the saved frame pointer.
-  bool CangjieFunc = Fn.hasCangjieGC();
-  unsigned CJSlotSize = 0;
-  if (HasFP && CangjieFunc && !IsWin64Prologue)
-    CJSlotSize = STI.isTargetMachO() ? SlotSize * 2 : SlotSize;
+  // The frame size accumulation may wrap when several huge objects share one
+  // frame; the shared check cross-validates with a checked object-size sum.
+  if (Fn.hasCangjieGC())
+    checkCangjieStackSize(MF, StackSize);
 
   // If this is x86-64 and the Red Zone is not disabled, if we are a leaf
   // function, and use up to 128 bytes of stack space, don't have a frame
@@ -1807,7 +1795,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     uint64_t MinSize =
         X86FI->getCalleeSavedFrameSize() - X86FI->getTCReturnAddrDelta();
     if (HasFP)
-      MinSize += SlotSize + CJSlotSize;
+      MinSize += SlotSize;
     X86FI->setUsesRedZone(MinSize > 0 || StackSize > 0);
     StackSize = std::max(MinSize, StackSize > 128 ? StackSize - 128 : 0);
     MFI.setStackSize(StackSize);
@@ -1862,7 +1850,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     assert(MF.getRegInfo().isReserved(MachineFramePtr) && "FP reserved");
 
     // Calculate required stack adjustment.
-    FrameSize = StackSize - SlotSize - CJSlotSize;
+    FrameSize = StackSize - SlotSize;
     NumBytes =
         FrameSize - (X86FI->getCalleeSavedFrameSize() + TailCallArgReserveSize);
 
@@ -1989,11 +1977,6 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
               .addImm(FramePtr)
               .addImm(0)
               .setMIFlag(MachineInstr::FrameSetup);
-        }
-        if (CangjieFunc) {
-          // Use PUSHPC64 to store method info to stack slot.
-          // see PUSHPC64 in X86InstrCompiler.td.
-          BuildMI(MBB, MBBI, DL, TII.get(X86::PUSHPC64)).addImm(0);
         }
       }
     }
@@ -2186,7 +2169,9 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
 
   // Prepare for SOFE
   if (!HasProcessSOFE) {
-    MBBI = preCJStackCheck(MF, MBBI, FrameSize);
+    // FrameSize excludes the frame pointer slot and is only set with a frame
+    // pointer; without one the callee saves and locals are the whole frame.
+    MBBI = preCJStackCheck(MF, MBBI, HasFP ? FrameSize : StackSize);
   }
 
   if (NumBytes)
@@ -2228,6 +2213,11 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     // this calculation on the incoming establisher, which holds the value of
     // RSP from the parent frame at the end of the prologue.
     SEHFrameOffset = calculateSetFPREG(ParentFrameNumBytes);
+
+    // Cangjie stack maps locate the saved frame pointer from FP; report how far
+    // above the established FP it lives. Funclets share the parent frame.
+    if (!IsFunclet && Fn.hasCangjieGC())
+      MFI.setWin64FramePointerOffset(FrameSize - SEHFrameOffset);
 
     // If this is not a funclet, emit the CFI describing our frame pointer.
     if (NeedsWinCFI && !IsFunclet) {
@@ -2568,9 +2558,6 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
   unsigned TailCallArgReserveSize = -X86FI->getTCReturnAddrDelta();
   bool HasFP = hasFP(MF);
   uint64_t NumBytes = 0;
-  bool CangjieFunc = MF.getFunction().hasCangjieGC();
-  bool NeedCangjiePCSlot = CangjieFunc && !IsWin64Prologue;
-  unsigned CJSlotSize = STI.isTargetMachO() ? SlotSize * 2 : SlotSize;
 
   bool NeedsDwarfCFI = (!MF.getTarget().getTargetTriple().isOSDarwin() &&
                         !MF.getTarget().getTargetTriple().isOSWindows() &&
@@ -2612,9 +2599,6 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
     // Calculate required stack adjustment.
     uint64_t FrameSize = StackSize - SlotSize;
     NumBytes = FrameSize - CSSize - TailCallArgReserveSize;
-    if (NeedCangjiePCSlot) {
-      NumBytes -= CJSlotSize;
-    }
     // Callee-saved registers were pushed on stack before the stack was
     // realigned.
     if (TRI->hasStackRealignment(MF) && !IsWin64Prologue)
@@ -2631,9 +2615,6 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
   // AfterPop is the position to insert .cfi_restore.
   MachineBasicBlock::iterator AfterPop = MBBI;
   if (HasFP) {
-    if (NeedCangjiePCSlot) {
-      emitSPUpdate(MBB, MBBI, DL, CJSlotSize, true);
-    }
     if (X86FI->hasSwiftAsyncContext()) {
       // Discard the context.
       int64_t Offset = mergeSPAdd(MBB, MBBI, 16, true);
@@ -2770,10 +2751,6 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
 
     if (X86FI->hasSwiftAsyncContext())
       LEAAmount -= 16;
-
-    // The callee saves sit below the Cangjie start-PC slot.
-    if (NeedCangjiePCSlot)
-      LEAAmount -= CJSlotSize;
 
     // There are only two legal forms of epilogue:
     // - add SEHAllocationSize, %rsp
@@ -3103,21 +3080,6 @@ bool X86FrameLowering::assignCalleeSavedSpillSlots(
 
   bool IsFPRemovedFromCSI = false;
   if (hasFP(MF)) {
-    // Cangjie managed frames keep the function start PC (and on Mach-O the
-    // .Lmethod_desc.<fn> reference) in a dedicated slot next to the saved
-    // frame pointer; the runtime unwinder reads it from the frame address.
-    // Reserve it so callee-saved spills and locals never overlap it.
-    bool IsWin64 = MF.getTarget().getMCAsmInfo().usesWindowsCFI();
-    if (MF.getFunction().hasCangjieGC() && !IsWin64) {
-      if (STI.isTargetMachO()) {
-        // 2: Need 2 slotsize in macos: StorePC and .Lmethod_desc.xxx
-        SpillSlotOffset -= SlotSize * 2;
-        MFI.CreateFixedSpillStackObject(SlotSize * 2, SpillSlotOffset);
-      } else {
-        SpillSlotOffset -= SlotSize;
-        MFI.CreateFixedSpillStackObject(SlotSize, SpillSlotOffset);
-      }
-    }
     // emitPrologue always spills frame register the first thing.
     SpillSlotOffset -= SlotSize;
     MFI.CreateFixedSpillStackObject(SlotSize, SpillSlotOffset);

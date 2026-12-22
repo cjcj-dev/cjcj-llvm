@@ -1,63 +1,33 @@
-; RUN: llc -O2 -mtriple=x86_64-unknown-linux-gnu < %s | FileCheck %s --check-prefix=ELF
-; RUN: llc -O2 -mtriple=x86_64-apple-macosx < %s | FileCheck %s --check-prefix=MACHO
-; RUN: llc -O2 -mtriple=x86_64-pc-windows-msvc < %s | FileCheck %s --check-prefix=WIN64
-; RUN: llc -O2 -mtriple=x86_64-w64-mingw32 < %s | FileCheck %s --check-prefix=WIN64
+; RUN: llc -O2 -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-unknown-freebsd -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-apple-macosx -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-w64-mingw32 -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-apple-macosx -stop-after=prolog-epilog %s -o - | FileCheck %s --check-prefix=MIR --implicit-check-not=PUSHPC64
+; MIR: stackSize: 24
+; MIR: frame-setup PUSH64r killed $r14
+; MIR: frame-setup PUSH64r killed $rbx
 
-; The prologue of a Cangjie function pushes the start PC (and on Mach-O also the
-; method descriptor) between the saved frame pointer and the callee saves. The
-; red zone cannot absorb these slots, and an epilogue that restores the stack
-; pointer from the frame pointer has to skip them. Win64 frames have no such
-; slot.
-
-; A leaf function whose locals fit in the red zone: the stack pointer must not
-; move between the callee-save pushes and pops.
-define void @leaf_two_csrs(ptr %out, i64 %a) nounwind gc "cangjie" {
-; ELF-LABEL: leaf_two_csrs:
-; ELF:         pushq %rbp
-; ELF-NEXT:    movq %rsp, %rbp
-; ELF-NEXT:    callq [[PC:.LStorePC[0-9]+]]
-; ELF-NEXT:  [[PC]]:
-; ELF-NEXT:    pushq %r14
-; ELF-NEXT:    pushq %rbx
-; ELF-NOT:     {{push|pop|%rsp}}
-; ELF:         movq %rsi, -40(%rbp)
-; ELF-NOT:     {{push|pop|%rsp}}
-; ELF:         popq %rbx
-; ELF-NEXT:    popq %r14
-; ELF-NEXT:    popq %rax
-; ELF-NEXT:    popq %rbp
-; ELF-NEXT:  .Lcj_return_pc{{[0-9]+}}:
-;
-; MACHO-LABEL: _leaf_two_csrs:
-; MACHO:         pushq %rbp
-; MACHO-NEXT:    movq %rsp, %rbp
-; MACHO-NEXT:    callq [[PC:LStorePC[0-9]+]]
-; MACHO-NEXT:  [[PC]]:
-; MACHO-NEXT:    leaq .Lmethod_desc.test._leaf_two_csrs(%rip), %r10
-; MACHO-NEXT:    pushq %r10
-; MACHO-NEXT:    pushq %r14
-; MACHO-NEXT:    pushq %rbx
-; MACHO-NOT:     {{push|pop|%rsp}}
-; MACHO:         movq %rsi, -48(%rbp)
-; MACHO-NOT:     {{push|pop|%rsp}}
-; MACHO:         popq %rbx
-; MACHO-NEXT:    popq %r14
-; MACHO-NEXT:    addq $16, %rsp
-; MACHO-NEXT:    popq %rbp
-; MACHO-NEXT:  Lcj_return_pc{{[0-9]+}}:
-;
-; WIN64-LABEL: leaf_two_csrs:
-; WIN64:         pushq %rbp
-; WIN64-NEXT:    pushq %r14
-; WIN64-NEXT:    pushq %rbx
-; WIN64-NEXT:    subq $16, %rsp
-; WIN64-NEXT:    leaq 16(%rsp), %rbp
-; WIN64-NOT:     {{push|pop|%rsp}}
-; WIN64:         addq $16, %rsp
-; WIN64-NEXT:    popq %rbx
-; WIN64-NEXT:    popq %r14
-; WIN64-NEXT:    popq %rbp
-; WIN64-NEXT:  .Lcj_return_pc{{[0-9]+}}:
+; Only the locals fit in the red zone. The minimum frame still includes the
+; frame pointer and both callee saves. Neither metadata word occupies a slot.
+define void @leaf_two_csrs(ptr %out, i64 %a) nounwind "frame-pointer"="all" gc "cangjie" {
+; CHECK:       .globl {{_?}}leaf_two_csrs
+; CHECK-NOT:   .long
+; CHECK-LABEL: leaf_two_csrs:
+; CHECK:       pushq %rbp
+; SYSV-NEXT:   movq %rsp, %rbp
+; CHECK-NEXT:  pushq %r14
+; CHECK-NEXT:  pushq %rbx
+; SYSV-NOT:    {{push|pop|%rsp}}
+; SYSV:        movq %rsi, -32(%rbp)
+; SYSV-NOT:    {{push|pop|%rsp}}
+; WIN-NEXT:    subq $16, %rsp
+; WIN-NEXT:    leaq 16(%rsp), %rbp
+; WIN:         addq $16, %rsp
+; CHECK:       popq %rbx
+; CHECK-NEXT:  popq %r14
+; CHECK-NEXT:  popq %rbp
+; CHECK:       retq
   %local = alloca [2 x i64], align 8
   call void asm sideeffect "", "~{rbx},~{r14}"()
   store volatile i64 %a, ptr %local, align 8
@@ -66,45 +36,20 @@ define void @leaf_two_csrs(ptr %out, i64 %a) nounwind gc "cangjie" {
   ret void
 }
 
-; The callee saves are below the start PC slot, so the epilogue has to reset the
-; stack pointer to -24(%rbp) on ELF and to -32(%rbp) on Mach-O.
-define void @dynamic_alloca(ptr %out, i64 %n) nounwind gc "cangjie" {
-; ELF-LABEL: dynamic_alloca:
-; ELF:         callq [[PC:.LStorePC[0-9]+]]
-; ELF-NEXT:  [[PC]]:
-; ELF-NEXT:    pushq %r14
-; ELF-NEXT:    pushq %rbx
-; ELF:         leaq -24(%rbp), %rsp
-; ELF-NEXT:  .L_epilogue{{[0-9]+}}:
-; ELF-NEXT:    popq %rbx
-; ELF-NEXT:    popq %r14
-; ELF-NEXT:    popq %rax
-; ELF-NEXT:    popq %rbp
-; ELF-NEXT:  .Lcj_return_pc{{[0-9]+}}:
-;
-; MACHO-LABEL: _dynamic_alloca:
-; MACHO:         pushq %r10
-; MACHO-NEXT:    pushq %r14
-; MACHO-NEXT:    pushq %rbx
-; MACHO:         leaq -32(%rbp), %rsp
-; MACHO-NEXT:  L_epilogue{{[0-9]+}}:
-; MACHO-NEXT:    popq %rbx
-; MACHO-NEXT:    popq %r14
-; MACHO-NEXT:    addq $16, %rsp
-; MACHO-NEXT:    popq %rbp
-; MACHO-NEXT:  Lcj_return_pc{{[0-9]+}}:
-;
-; WIN64-LABEL: dynamic_alloca:
-; WIN64:         pushq %rbp
-; WIN64-NEXT:    pushq %r14
-; WIN64-NEXT:    pushq %rbx
-; WIN64-NEXT:    movq %rsp, %rbp
-; WIN64:         movq %rbp, %rsp
-; WIN64-NEXT:  .L_epilogue{{[0-9]+}}:
-; WIN64-NEXT:    popq %rbx
-; WIN64-NEXT:    popq %r14
-; WIN64-NEXT:    popq %rbp
-; WIN64-NEXT:  .Lcj_return_pc{{[0-9]+}}:
+; Reset SP to the actual callee saves, with no gap below the frame record.
+define void @dynamic_alloca(ptr %out, i64 %n) nounwind "frame-pointer"="all" gc "cangjie" {
+; CHECK-LABEL: dynamic_alloca:
+; CHECK:       pushq %rbp
+; SYSV-NEXT:   movq %rsp, %rbp
+; CHECK-NEXT:  pushq %r14
+; CHECK-NEXT:  pushq %rbx
+; WIN-NEXT:    movq %rsp, %rbp
+; WIN:         movq %rbp, %rsp
+; SYSV:        leaq -16(%rbp), %rsp
+; CHECK-NEXT:  popq %rbx
+; CHECK-NEXT:  popq %r14
+; CHECK-NEXT:  popq %rbp
+; CHECK:       retq
   %local = alloca i8, i64 %n, align 16
   call void asm sideeffect "", "~{rbx},~{r14}"()
   store volatile i64 %n, ptr %local, align 8

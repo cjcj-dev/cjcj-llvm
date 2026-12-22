@@ -636,41 +636,6 @@ void AArch64PrologueEmitter::allocateStackSpace(
     AFI->setStackRealigned(true);
 }
 
-// Cangjie: store startPC (and on Mach-O the method descriptor page) below the
-// frame record so the runtime can identify the managed frame.
-static void storeCJFunctionAddress(MachineFunction &MF, MachineBasicBlock &MBB,
-                                   MachineBasicBlock::iterator MBBI,
-                                   const DebugLoc &DL,
-                                   const TargetInstrInfo *TII) {
-  BuildMI(MBB, MBBI, DL, TII->get(AArch64::ADR), AArch64::X9)
-      .addGlobalAddress(&MF.getFunction())
-      .setMIFlag(MachineInstr::FrameSetup);
-  if (MF.getTarget().getTargetTriple().isOSBinFormatMachO()) {
-    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ADRP), AArch64::X10)
-        .addGlobalAddress(&MF.getFunction())
-        .setMIFlag(MachineInstr::FrameSetup);
-    // Rewritten by the AsmPrinter to .Lmethod_desc.<pkg>.<fn>@PAGEOFF.
-    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ADDXri), AArch64::X10)
-        .addReg(AArch64::X10)
-        .addGlobalAddress(&MF.getFunction(), 0, AArch64II::MO_PAGEOFF)
-        .addImm(0)
-        .setMIFlag(MachineInstr::FrameSetup);
-    // {x10, x9} at [fp, #-16].
-    BuildMI(MBB, MBBI, DL, TII->get(AArch64::STPXi))
-        .addReg(AArch64::X10)
-        .addReg(AArch64::X9)
-        .addReg(AArch64::FP)
-        .addImm(-2)
-        .setMIFlag(MachineInstr::FrameSetup);
-    return;
-  }
-  BuildMI(MBB, MBBI, DL, TII->get(AArch64::STURXi))
-      .addReg(AArch64::X9)
-      .addReg(AArch64::FP)
-      .addImm(-8)
-      .setMIFlag(MachineInstr::FrameSetup);
-}
-
 void AArch64PrologueEmitter::emitPrologue() {
   const MachineBasicBlock::iterator PrologueBeginI = MBB.begin();
   const MachineBasicBlock::iterator EndI = MBB.end();
@@ -815,14 +780,11 @@ void AArch64PrologueEmitter::emitPrologue() {
   if (!IsFunclet && HasFP)
     emitFramePointerSetup(AfterGPRSavesI, DL, FixedObject);
 
-  // Prepare for Cangjie StackCheck when local stack allocation is folded into
-  // the callee-save/FP setup (NumBytes == 0).
-  int64_t CJFPOffset = AFI->getCalleeSaveBaseToFrameRecordOffset();
-  if (CombineSPBump)
-    CJFPOffset += AFI->getLocalStackSize();
+  // Release only the aligned locals around a Cangjie runtime call. Raising
+  // SP to the frame record would expose the saves below FP on Darwin.
   if (NumBytes == 0 && MF.getFunction().hasCangjieGC())
     AFL.preCJStackCheck(MF, AfterGPRSavesI,
-                        std::max<int64_t>(0, CJFPOffset - 16));
+                        CombineSPBump ? AFI->getLocalStackSize() : 0);
 
   // Now emit the moves for whatever callee saved regs we have (including FP,
   // LR if those are saved). Frame instructions for SVE register are emitted
@@ -838,6 +800,8 @@ void AArch64PrologueEmitter::emitPrologue() {
           ? MFI.getMaxAlign().value() - 16
           : 0;
 
+  // A Windows probe allocates the split locals itself and clears NumBytes.
+  const int64_t SplitLocalSize = NumBytes;
   if (AFL.windowsRequiresStackProbe(MF, NumBytes + RealignmentPadding))
     emitWindowsStackProbe(AfterGPRSavesI, DL, NumBytes, RealignmentPadding);
 
@@ -887,12 +851,8 @@ void AArch64PrologueEmitter::emitPrologue() {
                        EmitAsyncCFI && !HasFP, CFAOffset,
                        MFI.hasVarSizedObjects());
   }
-  if (NumBytes != 0 && MF.getFunction().hasCangjieGC()) {
-    int64_t CJAddSize = Subtarget.getTargetTriple().isOSBinFormatMachO()
-                            ? (NumBytes + CJFPOffset - 16)
-                            : (NumBytes - 16);
-    AFL.preCJStackCheck(MF, AfterSVESavesI, std::max<int64_t>(0, CJAddSize));
-  }
+  if (SplitLocalSize != 0 && MF.getFunction().hasCangjieGC())
+    AFL.preCJStackCheck(MF, AfterSVESavesI, SplitLocalSize);
 
   // If we need a base pointer, set it up here. It's whatever the value of the
   // stack pointer is at this point. Any variable size objects will be
@@ -1113,8 +1073,6 @@ void AArch64PrologueEmitter::emitFramePointerSetup(
     emitFrameOffset(MBB, MBBI, DL, AArch64::FP, AArch64::SP,
                     StackOffset::getFixed(FPOffset), TII,
                     MachineInstr::FrameSetup, false, NeedsWinCFI, &HasWinCFI);
-    if (MF.getFunction().hasCangjieGC())
-      storeCJFunctionAddress(MF, MBB, MBBI, DL, TII);
     if (NeedsWinCFI && HasWinCFI) {
       BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_PrologEnd))
           .setMIFlag(MachineInstr::FrameSetup);

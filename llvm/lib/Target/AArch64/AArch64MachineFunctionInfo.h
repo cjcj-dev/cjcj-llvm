@@ -49,7 +49,6 @@ enum class SignReturnAddress {
 /// AArch64FunctionInfo - This class is derived from MachineFunctionInfo and
 /// contains private AArch64-specific information for each MachineFunction.
 class AArch64FunctionInfo final : public MachineFunctionInfo {
-  bool InlineCJSlowPaths = true;
   /// Number of bytes of arguments this function has on the stack. If the callee
   /// is expected to restore the argument stack this should be a multiple of 16,
   /// all usable during a tail call.
@@ -209,10 +208,6 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   /// The stack slot where the Swift asynchronous context is stored.
   int SwiftAsyncContextFrameIdx = std::numeric_limits<int>::max();
 
-  /// Cangjie Mach-O: frame index of the 16-byte {method_desc, startPC} slot
-  /// directly below the frame record.
-  int CJMachOPCContextFrameIdx = std::numeric_limits<int>::max();
-
   bool IsMTETagged = false;
 
   /// The function has Scalable Vector or Scalable Predicate register argument
@@ -246,7 +241,6 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   Register EarlyAllocSMESaveBuffer = AArch64::NoRegister;
 
 public:
-  bool useInlineCJSlowPaths() const { return InlineCJSlowPaths; }
   AArch64FunctionInfo(const Function &F, const AArch64Subtarget *STI);
 
   MachineFunctionInfo *
@@ -375,14 +369,6 @@ public:
       if (SwiftAsyncContextFrameIdx != std::numeric_limits<int>::max()) {
         int64_t Offset = MFI.getObjectOffset(getSwiftAsyncContextFrameIdx());
         int64_t ObjSize = MFI.getObjectSize(getSwiftAsyncContextFrameIdx());
-        MinOffset = std::min<int64_t>(Offset, MinOffset);
-        MaxOffset = std::max<int64_t>(Offset + ObjSize, MaxOffset);
-      }
-
-      // Cangjie Mach-O {method_desc, startPC} slot is part of the CS area.
-      if (CJMachOPCContextFrameIdx != std::numeric_limits<int>::max()) {
-        int64_t Offset = MFI.getObjectOffset(CJMachOPCContextFrameIdx);
-        int64_t ObjSize = MFI.getObjectSize(CJMachOPCContextFrameIdx);
         MinOffset = std::min<int64_t>(Offset, MinOffset);
         MaxOffset = std::max<int64_t>(Offset + ObjSize, MaxOffset);
       }
@@ -608,9 +594,6 @@ public:
     SwiftAsyncContextFrameIdx = FI;
   }
   int getSwiftAsyncContextFrameIdx() const { return SwiftAsyncContextFrameIdx; }
-
-  void setCJMachOPCContextFrameIdx(int FI) { CJMachOPCContextFrameIdx = FI; }
-  int getCJMachOPCContextFrameIdx() const { return CJMachOPCContextFrameIdx; }
 
   bool needsDwarfUnwindInfo(const MachineFunction &MF) const;
   bool needsAsyncDwarfUnwindInfo(const MachineFunction &MF) const;

@@ -185,8 +185,6 @@ public:
   void emitCJReturnPollStubs();
   int emitCJSafepointInlineCall(unsigned Index) override;
   void emitMetadataAddress() override;
-  void tryDoAdaptionForFP16InCJ(const MachineInstr *MI, bool &IsTruncToFP16, bool IsWindows);
-  void reloadSPForEpilogue(MachineFunction &MF) override;
   void emitInstruction(const MachineInstr *MI) override;
 
   void emitInlineAsmEnd(const MCSubtargetInfo &StartInfo,

@@ -627,22 +627,13 @@ void AArch64AsmPrinter::emitCJReturnPoll() {
       MCInstBuilder(SUBSXrx64).addReg(XZR).addReg(SP).addReg(X16).addImm(
           AArch64_AM::getArithExtendImm(AArch64_AM::UXTX, 0)));
 
-  if (AArch64FI->useInlineCJSlowPaths()) {
-    auto *Resume = OutContext.createTempSymbol("cj_return_ok");
-    EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(Bcc)
-                       .addImm(AArch64CC::LS)
-                       .addExpr(MCSymbolRefExpr::create(Resume, OutContext)));
-    emitCJReturnPollSlowPath(PC);
-    OutStreamer->emitLabel(Resume);
-  } else {
-    auto *Slow = OutContext.createTempSymbol("cj_return_slow");
-    EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(Bcc)
-                       .addImm(AArch64CC::HI)
-                       .addExpr(MCSymbolRefExpr::create(Slow, OutContext)));
-    CJReturnPolls.emplace_back(PC, Slow);
-  }
+  auto *Resume = OutContext.createTempSymbol("cj_return_ok");
+  EmitToStreamer(*OutStreamer,
+                 MCInstBuilder(Bcc)
+                     .addImm(AArch64CC::LS)
+                     .addExpr(MCSymbolRefExpr::create(Resume, OutContext)));
+  emitCJReturnPollSlowPath(PC);
+  OutStreamer->emitLabel(Resume);
 }
 
 void AArch64AsmPrinter::emitCJPageAddress(unsigned Reg, MCSymbol *Symbol) {
@@ -697,17 +688,9 @@ void AArch64AsmPrinter::emitCJReturnPollSlowPath(MCSymbol *PC) {
   // Use one ADR for the nearby return site to match getInstSizeInBytes.
   EmitToStreamer(*OutStreamer, MCInstBuilder(ADR).addReg(X16).addExpr(
                                    MCSymbolRefExpr::create(PC, OutContext)));
-  // Mach-O coalescing may leave several __cjfuncmap pairs for one startPC.
-  // The runtime reads this atom's descriptor from x10 to disambiguate them.
-  if (IsMachO) {
-    if (const MDString *Package =
-            AArch64InstrInfo::getCJReturnPollDescriptorPackage(*MF)) {
-      auto *Desc =
-          OutContext.getOrCreateSymbol(".Lmethod_desc." + Package->getString() +
-                                       "." + CurrentFnSym->getName());
-      emitCJPageAddress(X10, Desc);
-    }
-  }
+  // The Mach-O return-poll ABI passes the descriptor in x10.
+  if (IsMachO && AArch64InstrInfo::getCJReturnPollDescriptorPackage(*MF))
+    emitCJPageAddress(X10, getCJMachOMethodDescriptor(*CurrentFnSym));
   EmitToStreamer(*OutStreamer, MCInstBuilder(BR).addReg(X9));
 }
 
@@ -729,24 +712,13 @@ void AArch64AsmPrinter::emitCJSafepointInlineCheck(const MachineInstr &MI) {
                    .addImm(AArch64_AM::encodeLogicalImmediate(1, 64));
   EmitToStreamer(*OutStreamer, Cmp);
 
-  if (AArch64FI->useInlineCJSlowPaths()) {
-    MCSymbol *EndLabel = Ctx.createTempSymbol();
-    MCInst Branch = MCInstBuilder(AArch64::Bcc)
-                        .addImm(AArch64CC::EQ)
-                        .addExpr(MCSymbolRefExpr::create(EndLabel, Ctx));
-    EmitToStreamer(*OutStreamer, Branch);
-    emitSafepoint(MI);
-    OutStreamer->emitLabel(EndLabel);
-  } else {
-    MCSymbol *JmpLabel = Ctx.createTempSymbol();
-    MCSymbol *EndLabel = Ctx.createTempSymbol();
-    MCInst Branch = MCInstBuilder(AArch64::Bcc)
-                        .addImm(AArch64CC::NE)
-                        .addExpr(MCSymbolRefExpr::create(JmpLabel, Ctx));
-    EmitToStreamer(*OutStreamer, Branch);
-    OutStreamer->emitLabel(EndLabel);
-    SafepointStackMap.push_back(std::make_tuple(&MI, JmpLabel, EndLabel));
-  }
+  MCSymbol *EndLabel = Ctx.createTempSymbol();
+  MCInst Branch = MCInstBuilder(AArch64::Bcc)
+                      .addImm(AArch64CC::EQ)
+                      .addExpr(MCSymbolRefExpr::create(EndLabel, Ctx));
+  EmitToStreamer(*OutStreamer, Branch);
+  emitSafepoint(MI);
+  OutStreamer->emitLabel(EndLabel);
 }
 
 //  adrp  x9, CJ_MCC_HandleSafepoint.CJStubGV

@@ -20,8 +20,8 @@
 ; MACHO-NEXT: cmp sp, x16
 ; MACHO-NEXT: b.ls [[OK:Lcj_return_ok[0-9]+]]
 ; MACHO: adr x16, [[PC]]
-; MACHO-NEXT: adrp x10, .Lmethod_desc.test._retpoll@PAGE
-; MACHO-NEXT: add x10, x10, .Lmethod_desc.test._retpoll@PAGEOFF
+; MACHO-NEXT: adrp x10, ___cj_method_desc._retpoll@PAGE
+; MACHO-NEXT: add x10, x10, ___cj_method_desc._retpoll@PAGEOFF
 ; MACHO-NEXT: br x9
 ; MACHO-NEXT: [[OK]]:
 ; MACHO-NEXT: ret

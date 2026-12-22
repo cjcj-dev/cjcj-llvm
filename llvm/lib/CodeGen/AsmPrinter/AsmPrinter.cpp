@@ -1137,22 +1137,6 @@ void AsmPrinter::emitFunctionHeader() {
   if (MAI.isAIX())
     emitFunctionDescriptor();
 
-  // Cangjie function entries carry a four-byte relative descriptor prefix.
-  // The runtime resolves a return PC by reading the method descriptor at
-  // function-entry minus four bytes.
-  if (F.hasCangjieGC() && !TM.getTargetTriple().isOSBinFormatMachO() &&
-      !TM.getTargetTriple().isWasm()) {
-    MCSymbol *Desc =
-        OutContext.getOrCreateSymbol(".Lmethod_desc." + CurrentFnSym->getName());
-    MCSymbol *PC = OutContext.createTempSymbol();
-    OutStreamer->emitLabel(PC);
-    OutStreamer->emitValue(
-        MCBinaryExpr::createSub(MCSymbolRefExpr::create(Desc, OutContext),
-                                MCSymbolRefExpr::create(PC, OutContext),
-                                OutContext),
-        4);
-  }
-
   // Emit the CurrentFnSym. This is a virtual function to allow targets to do
   // their wild and crazy things as required.
   emitFunctionEntryLabel();
@@ -2124,8 +2108,6 @@ void AsmPrinter::emitFunctionBody() {
   // Print out code for the function.
   bool HasAnyRealCode = false;
   bool CangjieSrc = MF->getFunction().hasCangjieGC();
-  if (CangjieSrc)
-    MF->setEpilogueLabel(nullptr);
   bool IsEHa = MMI->getModule()->getModuleFlag("eh-asynch");
 
   const MCSubtargetInfo *STI = nullptr;
@@ -2187,17 +2169,6 @@ void AsmPrinter::emitFunctionBody() {
 
       for (auto &Handler : Handlers)
         Handler->beginInstruction(&MI);
-
-      if ((MI.getFlag(MachineInstr::FrameDestroy) ||
-           MI.getExtFlag(MachineInstr::EpilogueIns)) && CangjieSrc &&
-          !MF->isEpilogueLabelEmitted()) {
-        MCSymbol *Epilogue = createTempSymbol("_epilogue");
-        MF->setEpilogueLabel(Epilogue);
-        OutStreamer->emitLabel(Epilogue);
-        MF->setEpilogueLabelEmitted();
-        if (MF->getNeedCangjieReloadSP())
-          reloadSPForEpilogue(*MF);
-      }
 
       if (isVerbose())
         emitComments(MI, STI, OutStreamer->getCommentOS());
@@ -5597,7 +5568,6 @@ void llvm::AsmPrinter::emitCJMetadataInfo(CJMetadataInfo &CMI, Module &M) {
 int64_t llvm::AsmPrinter::getAllocBufferOffsetInCJTLS() const {
   return CangjieTLABLayout::BufferOffset;
 }
-int64_t llvm::AsmPrinter::getMutatorOffsetInCJTLS() const { return 8; }
 int64_t llvm::AsmPrinter::getCJThreadOffsetInCJTLS() const { return 16; }
 // Stack limit checked by the prologue stack check.
 int64_t llvm::AsmPrinter::getProtectAddrOffsetInCJTLS() const { return 40; }

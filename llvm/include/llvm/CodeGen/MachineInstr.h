@@ -73,7 +73,6 @@ class MachineInstr
     : public ilist_node_with_parent<MachineInstr, MachineBasicBlock,
                                     ilist_sentinel_tracking<true>> {
 public:
-  enum MIExtFlag : uint8_t { NoExtFlags = 0, EpilogueIns = 1 };
 
   using mmo_iterator = ArrayRef<MachineMemOperand *>::iterator;
 
@@ -154,7 +153,6 @@ private:
 
   /// Various bits of additional information about the machine instruction.
   uint32_t Flags;
-  uint8_t ExtFlags = 0;
   unsigned CJStackSize = 0;
 
   /// Various bits of information used by the AsmPrinter to emit helpful
@@ -1387,8 +1385,6 @@ public:
   bool isDebugRef() const { return getOpcode() == TargetOpcode::DBG_INSTR_REF; }
   bool isDebugValueLike() const { return isDebugValue() || isDebugRef(); }
   bool isDebugPHI() const { return getOpcode() == TargetOpcode::DBG_PHI; }
-  bool getExtFlag(MIExtFlag Flag) const { return (ExtFlags & Flag) != 0; }
-  void setExtFlag(MIExtFlag Flag) { ExtFlags |= Flag; }
   unsigned peekCJStackSize() const { return CJStackSize; }
   void setCJStackSize(uint64_t Size) { CJStackSize = static_cast<unsigned>(Size); }
 

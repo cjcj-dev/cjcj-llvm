@@ -82,7 +82,6 @@ int X86AsmPrinter::emitSOFECall(const MachineInstr &MI) {
   MCSymbol *StackOverflowSym = SC.first;
   OutStreamer->emitLabel(StackOverflowSym);
 
-  // This DebugInstrNum interface is used to store the frame size temporarily
   unsigned AddSize = MI.peekCJStackSize();
   const Triple &TT = getSubtargetInfo().getTargetTriple();
   if (TT.isOSWindows()) {
@@ -96,9 +95,13 @@ int X86AsmPrinter::emitSOFECall(const MachineInstr &MI) {
       unsigned TailCallArgReserveSize = -X86FI->getTCReturnAddrDelta();
       AddSize = CalleeSaveSize + TailCallArgReserveSize;
     }
-  } else if (TT.isOSLinux()) {
-    // 8: address align(16); guard against underflow when frame size < 8.
-    AddSize = AddSize >= 8 ? AddSize - 8 : 0;
+  } else {
+    // As for stack growth, leave the callee saves intact. With no start-PC
+    // push, both the original SP and the call-site SP are 16-byte aligned.
+    unsigned Saved =
+        MF->getInfo<X86MachineFunctionInfo>()->getCalleeSavedFrameSize();
+    assert(AddSize >= Saved && "frame smaller than callee saves");
+    AddSize = alignDown(AddSize - Saved, 16u);
   }
 
   if (AddSize > 0) {
@@ -109,16 +112,14 @@ int X86AsmPrinter::emitSOFECall(const MachineInstr &MI) {
     Add.addOperand(MCOperand::createImm(AddSize));
     Add.addOperand(MCOperand::createImm(0));
     OutStreamer->emitInstruction(Add, getSubtargetInfo());
+  }
 
-    bool IsWin64Prologue = MF->getTarget().getMCAsmInfo().usesWindowsCFI();
-    bool NeedsDwarfCFI = !IsWin64Prologue && MF->needsFrameMoves();
-    if (NeedsDwarfCFI) {
-      // Add CFI directive for debugging
-      const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
-      unsigned DwarfFramePtr = TRI->getDwarfRegNum(X86::RSP, true);
-      // 32: left frame size of current function
-      OutStreamer->emitCFIDefCfa(DwarfFramePtr, 32);
-    }
+  if (!MF->getTarget().getMCAsmInfo().usesWindowsCFI() &&
+      MF->needsFrameMoves()) {
+    // Include the return address in the part of the frame still on the stack.
+    const auto *TRI = MF->getSubtarget().getRegisterInfo();
+    OutStreamer->emitCFIDefCfa(TRI->getDwarfRegNum(X86::RSP, true),
+                               MF->getFrameInfo().getStackSize() + 8 - AddSize);
   }
 
   MCInst CallInst;
@@ -262,17 +263,15 @@ void X86AsmPrinter::emitCJReturnPollStubs() {
   if (!CJReturnPolls.empty() && TT.isOSBinFormatMachO()) {
     Metadata *MD =
         MF->getFunction().getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
-    if (auto *MDS = dyn_cast_or_null<MDString>(MD)) {
-      MachODescSymbol = OutContext.getOrCreateSymbol(
-          ".Lmethod_desc." + MDS->getString() + "." + CurrentFnSym->getName());
-    }
+    if (isa_and_nonnull<MDString>(MD))
+      MachODescSymbol = getCJMachOMethodDescriptor(*CurrentFnSym);
   }
   MCSymbol *FunctionBegin = getFunctionBegin();
   if (!FunctionBegin)
     FunctionBegin = CurrentFnSym;
   for (const auto &Poll : CJReturnPolls) {
     OutStreamer->emitLabel(Poll.second);
-    // startPC is the same label the frame stores (AsmPrinter.cpp:1039-1046).
+    // startPC is the same label used in the function map.
     // r10/r11 are not return registers. GOT jmp does not clobber them.
     EmitAndCountInstruction(MCInstBuilder(X86::LEA64r)
                                .addReg(X86::R10).addReg(X86::RIP).addImm(1)
@@ -287,9 +286,7 @@ void X86AsmPrinter::emitCJReturnPollStubs() {
                                    Poll.first ? Poll.first : CurrentFnSym,
                                    OutContext))
                                .addReg(0));
-    // On Mach-O, weak/linkonce_odr coalescing can leave multiple __cjfuncmap
-    // pairs for the same startPC with different per-package descriptors.
-    // Pass this atom's own descriptor in r9 (SysV x86_64 caller-saved,
+    // The Mach-O return-poll ABI passes the descriptor in r9 (SysV x86_64 caller-saved,
     // non-return, saved at -72(%rbp) in HandleReturnSafepointStub.S).
     if (MachODescSymbol) {
       EmitAndCountInstruction(
@@ -376,54 +373,6 @@ void X86AsmPrinter::emitCJSafepointOutlineStub() {
   OutStreamer->emitLabel(Label);
   OutStreamer->emitInstruction(JMP, STI);
 }
-
-void X86AsmPrinter::reloadSPForEpilogue(MachineFunction &MF) {
-  const MachineFrameInfo &MFI = MF.getFrameInfo();
-  uint64_t StackSize = MFI.getStackSize();
-  bool Is64Bit = MF.getSubtarget<X86Subtarget>().is64Bit();
-  unsigned SubOpc = Is64Bit ? X86::SUB64ri32 : X86::SUB32ri;
-  unsigned MovOpc = Is64Bit ? X86::MOV64rr : X86::MOV32rr;
-  unsigned SPReg = Is64Bit ? X86::RSP : X86::ESP;
-  unsigned BPReg = Is64Bit ? X86::RBP : X86::EBP;
-  unsigned SlotSize = Is64Bit ? 8 : 4;
-
-  EmitAndCountInstruction(MCInstBuilder(MovOpc).addReg(SPReg).addReg(BPReg));
-
-  bool IsWin64Prologue = MF.getTarget().getMCAsmInfo().usesWindowsCFI();
-  // assume MF HasFP == true
-  if (IsWin64Prologue) {
-    uint64_t FrameSize = StackSize - SlotSize;
-    X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
-    uint64_t NumBytes = FrameSize - X86FI->getCalleeSavedFrameSize();
-
-    // Win64 ABI has a less restrictive limitation of 240; 128 works equally
-    // well and might require smaller successive adjustments.
-    const uint64_t Win64MaxSEHOffset = 128;
-    uint64_t SEHFrameOffset = std::min(NumBytes, Win64MaxSEHOffset);
-    // Win64 ABI requires 16-byte alignment for the UWOP_SET_FPREG opcode.
-    SEHFrameOffset &= -16;
-
-    EmitAndCountInstruction(MCInstBuilder(SubOpc)
-                                .addReg(SPReg)
-                                .addReg(SPReg)
-                                .addImm(SEHFrameOffset)
-                                .addReg(0));
-  } else {
-    EmitAndCountInstruction(MCInstBuilder(SubOpc)
-                                .addReg(SPReg)
-                                .addReg(SPReg)
-                                .addImm(StackSize - SlotSize)
-                                .addReg(0));
-  }
-}
-
-
-
-
-
-
-
-
 
 void X86AsmPrinter::emitGetCJThreadId() {
   auto &Ctx = OutStreamer->getContext();

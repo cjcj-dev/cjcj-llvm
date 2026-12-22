@@ -2718,33 +2718,6 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
     }
     break;
   }
-  case X86::PUSHPC64: {
-    // call $nextInst for cangjie
-    MCSymbol *NextIns = OutContext.createTempSymbol("StorePC", true);
-    EmitAndCountInstruction(
-        MCInstBuilder(X86::CALL64pcrel32)
-            .addExpr(MCSymbolRefExpr::create(NextIns, OutContext)));
-    OutStreamer->emitLabel(NextIns);
-    if (MF->getTarget().getTargetTriple().isOSBinFormatMachO()) {
-      Function &Func = MF->getFunction();
-      Metadata *MD = Func.getParent()->getModuleFlag("Cangjie_PACKAGE_ID");
-      if (MD == nullptr)
-        report_fatal_error("There is not cangjie package id in module!");
-      StringRef PACKAGEID = dyn_cast<MDString>(MD)->getString();
-      MCSymbol *DescSymbol = OutContext.getOrCreateSymbol(
-          ".Lmethod_desc." + PACKAGEID + "._" + MF->getName());
-      EmitAndCountInstruction(
-          MCInstBuilder(X86::LEA64r)
-              .addReg(X86::R10)
-              .addReg(X86::RIP)
-              .addImm(0)
-              .addReg(0)
-              .addExpr(MCSymbolRefExpr::create(DescSymbol, OutContext))
-              .addReg(0));
-      EmitAndCountInstruction(MCInstBuilder(X86::PUSH64r).addReg(X86::R10));
-    }
-    return;
-  }
 
   case X86::ADD32ri: {
     // Lower the MO_GOT_ABSOLUTE_ADDRESS form of ADD32ri.

@@ -302,7 +302,6 @@ protected:
   virtual void emitGetCJThreadId() {}
   virtual void emitCJSafepointOutlineStub() {}
   int64_t getAllocBufferOffsetInCJTLS() const;
-  int64_t getMutatorOffsetInCJTLS() const;
   int64_t getProtectAddrOffsetInCJTLS() const;
   int64_t getSafepointCheckAddrOffsetInCJTLS() const;
   int64_t getCJThreadOffsetInCJTLS() const;
@@ -644,10 +643,13 @@ public:
   /// something at the end of their file.
   virtual void emitEndOfAsmFile(Module &) {}
 
-  /// Targets can override this to emit stuff before the first basic block in
-  /// the function.
   void emitCJMetadataInfo(CJMetadataInfo &CMI, Module &M);
 
+  /// Shared by Mach-O return polls and the function map.
+  MCSymbol *getCJMachOMethodDescriptor(const MCSymbol &FuncName) const;
+
+  /// Targets can override this to emit stuff before the first basic block in
+  /// the function.
   virtual void emitFunctionBodyStart() {}
 
   /// Targets can override this to emit stuff after the last basic block in the
@@ -673,12 +675,6 @@ public:
   virtual int emitCJSafepointInlineCall(unsigned) { return 0; }
 
   virtual void emitMetadataAddress() {}
-
-  /// Reload the SP to the correct position when entering epilogue.
-  /// This is because SP might change in function execution under certain
-  /// circumstances and our exception handling reqires that SP should be
-  /// at the same place as it leaves the prologue.
-  virtual void reloadSPForEpilogue(MachineFunction &) {}
 
   /// Targets should implement this to emit instructions.
   virtual void emitInstruction(const MachineInstr *) {
