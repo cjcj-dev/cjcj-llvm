@@ -3,10 +3,37 @@
 ; RUN: llc -O2 -verify-machineinstrs -mtriple=arm64-apple-darwin < %s | FileCheck %s
 ; RUN: llc -O2 -verify-machineinstrs -mtriple=arm64-apple-ios < %s | FileCheck %s
 ; RUN: llc -O2 -verify-machineinstrs -mtriple=arm64-apple-ios -code-model=large < %s | FileCheck %s
+; RUN: llc -O2 -verify-machineinstrs -mtriple=arm64-apple-darwin -code-model=large < %s | FileCheck %s
+
+; The large code model reaches the runtime through the GOT on Mach-O. Emit
+; objects too: the assembly streamer accepts operands the encoder rejects.
+; RUN: llc -O2 -verify-machineinstrs -mtriple=arm64-apple-ios -code-model=large < %s | FileCheck %s --check-prefix=GOT
+; RUN: llc -O2 -verify-machineinstrs -mtriple=arm64-apple-darwin -code-model=large < %s | FileCheck %s --check-prefix=GOT
+; RUN: llc -O2 -verify-machineinstrs -mtriple=arm64e-apple-darwin -code-model=large < %s | FileCheck %s --check-prefix=GOT
+; RUN: llc -O0 -mtriple=arm64-apple-ios -code-model=large -relocation-model=pic -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O2 -mtriple=arm64-apple-ios -code-model=large -relocation-model=pic -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O0 -mtriple=arm64-apple-ios -code-model=large -relocation-model=static -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O2 -mtriple=arm64-apple-ios -code-model=large -relocation-model=static -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O0 -mtriple=arm64-apple-darwin -code-model=large -relocation-model=pic -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O2 -mtriple=arm64-apple-darwin -code-model=large -relocation-model=pic -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O0 -mtriple=arm64-apple-darwin -code-model=large -relocation-model=static -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O2 -mtriple=arm64-apple-darwin -code-model=large -relocation-model=static -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O0 -mtriple=arm64e-apple-darwin -code-model=large -relocation-model=pic -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O2 -mtriple=arm64e-apple-darwin -code-model=large -relocation-model=pic -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O0 -mtriple=arm64e-apple-darwin -code-model=large -relocation-model=static -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -O2 -mtriple=arm64e-apple-darwin -code-model=large -relocation-model=static -filetype=obj < %s | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
 
 ; The stack check overwrites X9 and, through the stack growth stub, LR. It
 ; always runs in the entry prologue, ahead of the whole body. Small frames
 ; need no check, so use large ones.
+
+; GOT-LABEL: _split:
+; GOT:       adrp x16, _CJ_MCC_StackGrowStub@GOTPAGE
+; GOT-NEXT:  ldr x16, [x16, _CJ_MCC_StackGrowStub@GOTPAGEOFF]
+; GOT-NEXT:  blr x16
+
+; RELOC:      ARM64_RELOC_GOT_LOAD_PAGEOFF12 _CJ_MCC_StackGrowStub
+; RELOC-NEXT: ARM64_RELOC_GOT_LOAD_PAGE21 _CJ_MCC_StackGrowStub
 
 declare void @CJ_MCC_StackCheck() "cj-stack-check"
 declare token @llvm.cj.gc.statepoint(i64 immarg, i32 immarg, ptr, i32 immarg, i32 immarg, ...)

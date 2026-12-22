@@ -160,14 +160,14 @@ void AArch64AsmPrinter::emitCangjieRuntimeCall(MCSymbol *Sym, bool IsTailCall) {
   using namespace AArch64;
   if (TM.getCodeModel() == CodeModel::Large &&
       getSubtargetInfo().getTargetTriple().isOSBinFormatMachO()) {
-    EmitToStreamer(*OutStreamer, MCInstBuilder(ADRP).addReg(X16).addExpr(
-        MCSymbolRefExpr::create(Sym, OutContext)));
+    EmitToStreamer(
+        *OutStreamer,
+        MCInstBuilder(ADRP).addReg(X16).addExpr(MCSymbolRefExpr::create(
+            Sym, AArch64::S_MACHO_GOTPAGE, OutContext)));
     EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(LDRXui)
-                       .addReg(X16)
-                       .addReg(X16)
-                       .addExpr(MCSymbolRefExpr::create(Sym, OutContext))
-                       .addImm(0));
+                   MCInstBuilder(LDRXui).addReg(X16).addReg(X16).addExpr(
+                       MCSymbolRefExpr::create(Sym, AArch64::S_MACHO_GOTPAGEOFF,
+                                               OutContext)));
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(IsTailCall ? BR : BLR).addReg(X16));
   } else {
