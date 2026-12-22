@@ -76,8 +76,6 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
     return 0;
   const MachineFunction *MF = MI.getMF();
   const Function &CallerFunc = MF->getFunction();
-  if (!CallerFunc.hasCangjieGC())
-    return 0;
   const MachineOperand *MOSym = nullptr;
   const TargetMachine &TM = MF->getTarget();
   const Triple &TT = TM.getTargetTriple();
@@ -86,6 +84,10 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
       TM.getCodeModel() == CodeModel::Large && TT.isOSBinFormatMachO() ? 8 : 0;
   if (MI.getOpcode() == TargetOpcode::STATEPOINT ||
       MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL) {
+    // The IDs below are only meaningful in Cangjie GC functions. Plain calls
+    // are expanded by name in any caller, e.g. a "cjstub" wrapper without a GC.
+    if (!CallerFunc.hasCangjieGC())
+      return 0;
     StatepointOpers SO(&MI);
     if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
       return 48; // 12 instructions for direct TLAB array path

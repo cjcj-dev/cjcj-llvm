@@ -2301,7 +2301,7 @@ void AsmPrinter::emitFunctionBody() {
         break;
       }
       default:
-        if (!CangjieSrc || !tryEmitCangjieSpecificCall(&MI))
+        if (!tryEmitCangjieSpecificCall(&MI))
           emitInstruction(&MI);
 
         auto CountInstruction = [&](const MachineInstr &MI) {

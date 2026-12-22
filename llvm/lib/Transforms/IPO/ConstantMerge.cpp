@@ -162,7 +162,8 @@ static bool mergeConstants(Module &M) {
     for (GlobalVariable &GV : llvm::make_early_inc_range(M.globals())) {
       // If this GV is dead, remove it.
       GV.removeDeadConstantUsers();
-      if (GV.use_empty() && GV.hasLocalLinkage()) {
+      if (GV.use_empty() && GV.hasLocalLinkage() &&
+          !GV.hasAttribute("cj-native")) {
         GV.eraseFromParent();
         ++ChangesMade;
         continue;

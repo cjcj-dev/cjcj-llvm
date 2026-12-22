@@ -330,6 +330,9 @@ static bool runIPSCCP(
   // delete the global and any stores that remain to it.
   for (const auto &I : make_early_inc_range(Solver.getTrackedGlobals())) {
     GlobalVariable *GV = I.first;
+    // Cangjie call stubs reference this global only when the call is emitted.
+    if (GV->hasAttribute("cj-native"))
+      continue;
     if (SCCPSolver::isOverdefined(I.second))
       continue;
     LLVM_DEBUG(dbgs() << "Found that GV '" << GV->getName()
