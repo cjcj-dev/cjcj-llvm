@@ -71,6 +71,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Value.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/Casting.h"
@@ -2533,6 +2534,21 @@ bool DSEState::eliminateRedundantStoresOfExistingValues() {
   return MadeChange;
 }
 
+// The Cangjie GC scans a stack slot at every safepoint where the slot is live.
+// "initializes" only promises that the callee writes the slot before it reads
+// it, so the callee can reach a safepoint while the slot still holds what the
+// caller stored. Keep the caller's stores, which zero the slot, unless the
+// pointer is known to refer to memory without GC pointers.
+static bool mayBeCangjieRootSlot(const Function &F, const Value *Ptr) {
+  if (!F.hasCangjieGC())
+    return false;
+  const auto *AI = dyn_cast<AllocaInst>(getUnderlyingObject(Ptr));
+  // The stack map finds the roots of an alloca from its allocated type. Raw
+  // storage, such as [N x i8], has no such type information.
+  return !AI || containsGCPtrType(AI->getAllocatedType()) ||
+         AI->getAllocatedType()->isArrayTy() || AI->isArrayAllocation();
+}
+
 SmallVector<MemoryLocation, 1>
 DSEState::getInitializesArgMemLoc(const Instruction *I) {
   const CallBase *CB = dyn_cast<CallBase>(I);
@@ -2550,7 +2566,8 @@ DSEState::getInitializesArgMemLoc(const Instruction *I) {
     Attribute InitializesAttr = CB->getParamAttr(Idx, Attribute::Initializes);
     // initializes on byval arguments refers to the callee copy, not the
     // original memory the caller passed in.
-    if (InitializesAttr.isValid() && !CB->isByValArgument(Idx))
+    if (InitializesAttr.isValid() && !CB->isByValArgument(Idx) &&
+        !mayBeCangjieRootSlot(F, CurArg))
       Inits = InitializesAttr.getValueAsConstantRangeList();
 
     // Check whether "CurArg" could alias with global variables. We require
