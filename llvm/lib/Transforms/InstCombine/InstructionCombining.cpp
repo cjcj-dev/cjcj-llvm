@@ -3842,17 +3842,30 @@ isAllocSiteRemovable(Instruction *AI, SmallVectorImpl<Instruction *> &Users,
           case Intrinsic::lifetime_start:
           case Intrinsic::lifetime_end:
           case Intrinsic::objectsize:
-          case Intrinsic::cj_memset:
             Users.emplace_back(I);
             continue;
+          case Intrinsic::cj_memset: {
+            // Same operands as llvm.memset, but not a MemIntrinsic. The
+            // destination is the only pointer operand, so this is always a
+            // write to the allocation.
+            auto *IsVolatile = dyn_cast<ConstantInt>(II->getArgOperand(3));
+            if (!IsVolatile || !IsVolatile->isZero() || isRefSet(Access))
+              return std::nullopt;
+            Access |= ModRefInfo::Mod;
+            Users.emplace_back(I);
+            continue;
+          }
           case Intrinsic::launder_invariant_group:
           case Intrinsic::strip_invariant_group:
             Users.emplace_back(I);
             Worklist.push_back(I);
             continue;
           case Intrinsic::cj_gcwrite_ref:
-            if (II->getOperand(0) == PI)
+            // Storing the pointer itself lets it escape. As the base object or
+            // field address, it is written through.
+            if (II->getOperand(0) == PI || isRefSet(Access))
               return std::nullopt;
+            Access |= ModRefInfo::Mod;
             Users.emplace_back(I);
             continue;
           }
