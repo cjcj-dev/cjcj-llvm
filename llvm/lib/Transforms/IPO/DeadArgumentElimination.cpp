@@ -745,6 +745,8 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
 
   // Remember which arguments are still alive.
   SmallVector<bool, 10> ArgAlive(FTy->getNumParams(), false);
+  // The new index of each argument, or -1 if it is removed.
+  SmallVector<int, 10> NewArgNo(FTy->getNumParams(), -1);
   // Construct the new parameter list from non-dead arguments. Also construct
   // a new set of parameter attributes to correspond. Skip the first parameter
   // attribute, since that belongs to the return value.
@@ -755,6 +757,7 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
     if (LiveValues.erase(Arg)) {
       Params.push_back(I->getType());
       ArgAlive[ArgI] = true;
+      NewArgNo[ArgI] = Params.size() - 1;
       ArgAttrVec.push_back(PAL.getParamAttrs(ArgI));
       HasLiveReturnedArg |= PAL.hasParamAttr(ArgI, Attribute::Returned);
     } else {
@@ -1084,6 +1087,8 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
   F->getAllMetadata(MDs);
   for (auto [KindID, Node] : MDs)
     NF->addMetadata(KindID, *Node);
+  // Its layouts are keyed by argument number, so they follow the arguments.
+  remapCJParamLayouts(*NF, *F, NewArgNo);
 
   // If either the return value(s) or argument(s) are removed, then probably the
   // function does not follow standard calling conventions anymore. Hence, add
