@@ -30,6 +30,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/IR/CJStructTypeGCInfo.h"
@@ -4467,6 +4468,170 @@ static Value *buildReconstructedBaseObj(Value *V, Type *Int8AS1Ty,
   return NullBase;
 }
 
+// Heap reference fields hold encoded words, so every access needs a barrier.
+// Vectorizers may merge neighbouring fields into one <N x ptr addrspace(1)>
+// access, which has no barrier form. Split plain and masked accesses back into
+// scalar ones, which materializeManagedAS1Barriers then lowers. Accesses to
+// AS0 or other plain storage hold plain references and stay as they are.
+static bool scalarizeManagedAS1VectorAccesses(Function &F) {
+  struct VectorAccess {
+    Instruction *I;
+    Value *Slot;
+    Value *Vec;            // Stored value, or the value of masked-off lanes.
+    Value *Mask = nullptr; // Null if every lane is accessed.
+    Align Alignment;
+    bool IsLoad;
+  };
+
+  auto IsAS1PtrVector = [](Type *Ty) {
+    auto *VT = dyn_cast<VectorType>(Ty);
+    return VT && VT->getElementType()->isPointerTy() &&
+           VT->getElementType()->getPointerAddressSpace() == 1;
+  };
+  auto IsManagedSlot = [](Value *Slot) {
+    return Slot->getType()->isPointerTy() &&
+           Slot->getType()->getPointerAddressSpace() == 1 &&
+           !isCJPlainStorage(Slot);
+  };
+
+  SmallVector<VectorAccess, 8> Accesses;
+  for (Instruction &I : instructions(F)) {
+    if (I.getMetadata("cj.colored.value") || I.getMetadata("cj.plain.slot"))
+      continue;
+    if (isa<LoadInst, StoreInst>(I)) {
+      Value *Slot = getLoadStorePointerOperand(&I);
+      Type *Ty = getLoadStoreType(&I);
+      if (!IsAS1PtrVector(Ty) || !IsManagedSlot(Slot))
+        continue;
+      auto *LI = dyn_cast<LoadInst>(&I);
+      auto *SI = dyn_cast<StoreInst>(&I);
+      if (isa<ScalableVectorType>(Ty) ||
+          !(LI ? LI->isSimple() : SI->isSimple()))
+        report_fatal_error("cannot add a GC barrier to a volatile, atomic or "
+                           "scalable vector access to heap references");
+      Accesses.push_back({&I, Slot,
+                          LI ? PoisonValue::get(Ty) : SI->getValueOperand(),
+                          nullptr, getLoadStoreAlignment(&I), LI != nullptr});
+      continue;
+    }
+    auto *II = dyn_cast<IntrinsicInst>(&I);
+    if (!II)
+      continue;
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::masked_load:
+    case Intrinsic::masked_store: {
+      const bool IsLoad = II->getIntrinsicID() == Intrinsic::masked_load;
+      Value *Slot = II->getArgOperand(IsLoad ? 0 : 1);
+      Value *Vec = II->getArgOperand(IsLoad ? 2 : 0);
+      if (!IsAS1PtrVector(Vec->getType()) || !IsManagedSlot(Slot))
+        break;
+      if (isa<ScalableVectorType>(Vec->getType()))
+        report_fatal_error("cannot add a GC barrier to a scalable masked "
+                           "vector access to heap references");
+      Accesses.push_back({&I, Slot, Vec, II->getArgOperand(IsLoad ? 1 : 2),
+                          II->getParamAlign(IsLoad ? 0 : 1).valueOrOne(),
+                          IsLoad});
+      break;
+    }
+    case Intrinsic::masked_gather:
+    case Intrinsic::masked_scatter:
+    case Intrinsic::masked_expandload:
+    case Intrinsic::masked_compressstore:
+    case Intrinsic::vp_load:
+    case Intrinsic::vp_store:
+    case Intrinsic::vp_gather:
+    case Intrinsic::vp_scatter:
+    case Intrinsic::experimental_vp_strided_load:
+    case Intrinsic::experimental_vp_strided_store: {
+      // The first operand is the stored value of a store, else the slot.
+      const bool IsLoad = !II->getType()->isVoidTy();
+      Type *DataTy = IsLoad ? II->getType() : II->getArgOperand(0)->getType();
+      Value *Slot = II->getArgOperand(IsLoad ? 0 : 1);
+      Type *SlotTy = Slot->getType()->getScalarType();
+      if (IsAS1PtrVector(DataTy) && SlotTy->getPointerAddressSpace() == 1 &&
+          (Slot->getType()->isVectorTy() || IsManagedSlot(Slot)))
+        report_fatal_error("cannot add GC barriers to " +
+                           Twine(II->getCalledFunction()->getName()) +
+                           " of heap references");
+      break;
+    }
+    default:
+      break;
+    }
+  }
+
+  const DataLayout &DL = F.getDataLayout();
+  const unsigned AliasMD[] = {LLVMContext::MD_alias_scope,
+                              LLVMContext::MD_noalias};
+  for (const VectorAccess &A : Accesses) {
+    auto *VT = cast<FixedVectorType>(A.Vec->getType());
+    Type *EltTy = VT->getElementType();
+    const uint64_t EltBytes = DL.getTypeStoreSize(EltTy).getFixedValue();
+    const unsigned NumElts = VT->getNumElements();
+
+    // Take the vectors apart before the first barrier and build the result
+    // after the last one. Barriers are calls, and a wide vector that is live
+    // across a call needs an over-aligned spill slot, which the stackmap cannot
+    // describe.
+    IRBuilder<> IRB(A.I);
+    SmallVector<Value *, 8> Elts;
+    SmallVector<Value *, 8> Active;
+    for (unsigned Idx = 0; Idx != NumElts; ++Idx) {
+      Elts.push_back(IRB.CreateExtractElement(A.Vec, IRB.getInt64(Idx)));
+      Active.push_back(A.Mask
+                           ? IRB.CreateExtractElement(A.Mask, IRB.getInt64(Idx))
+                           : IRB.getTrue());
+    }
+
+    for (unsigned Idx = 0; Idx != NumElts; ++Idx) {
+      if (match(Active[Idx], PatternMatch::m_Zero()))
+        continue;
+      Instruction *InsertPt = A.I;
+      BasicBlock *Head = nullptr;
+      if (!match(Active[Idx], PatternMatch::m_One())) {
+        Head = A.I->getParent();
+        InsertPt = SplitBlockAndInsertIfThen(Active[Idx], A.I->getIterator(),
+                                             /*Unreachable=*/false);
+      }
+      IRB.SetInsertPoint(InsertPt);
+      IRB.SetCurrentDebugLocation(A.I->getDebugLoc());
+      const uint64_t Offset = Idx * EltBytes;
+      Value *EltSlot =
+          Offset ? IRB.CreateConstGEP1_64(IRB.getInt8Ty(), A.Slot, Offset)
+                 : A.Slot;
+      const Align EltAlign = commonAlignment(A.Alignment, Offset);
+      if (!A.IsLoad) {
+        StoreInst *Elt = IRB.CreateAlignedStore(Elts[Idx], EltSlot, EltAlign);
+        Elt->copyMetadata(*A.I, AliasMD);
+        if (auto *SI = dyn_cast<StoreInst>(A.I))
+          Elt->setCJStoreStrength(SI->getCJStoreStrength());
+        continue;
+      }
+      LoadInst *Elt = IRB.CreateAlignedLoad(EltTy, EltSlot, EltAlign);
+      Elt->copyMetadata(*A.I, AliasMD);
+      if (!Head) {
+        Elts[Idx] = Elt;
+        continue;
+      }
+      IRB.SetInsertPoint(A.I->getParent(), A.I->getParent()->begin());
+      PHINode *Phi = IRB.CreatePHI(EltTy, 2);
+      Phi->addIncoming(Elt, InsertPt->getParent());
+      Phi->addIncoming(Elts[Idx], Head);
+      Elts[Idx] = Phi;
+    }
+
+    if (A.IsLoad) {
+      IRB.SetInsertPoint(A.I);
+      Value *Result = PoisonValue::get(VT);
+      for (unsigned Idx = 0; Idx != NumElts; ++Idx)
+        Result = IRB.CreateInsertElement(Result, Elts[Idx], IRB.getInt64(Idx));
+      A.I->replaceAllUsesWith(Result);
+    }
+    A.I->eraseFromParent();
+  }
+  return !Accesses.empty();
+}
+
 // Lower native managed AS1 load/store instructions into barrier entries at the
 // start of CJBarrierLowering so they participate uniformly in dominating-barrier
 // elision, slot-domain reuse, loop versioning, ZGC fast-path lowering, and
@@ -4588,6 +4753,7 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   if (!F.hasCangjieGC())
     return Changed;
 
+  Changed |= scalarizeManagedAS1VectorAccesses(F);
   Changed |= materializeManagedAS1Barriers(F);
 
   const Triple TT(F.getParent()->getTargetTriple());
