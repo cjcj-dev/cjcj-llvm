@@ -13617,6 +13617,23 @@ SDValue AArch64TargetLowering::LowerRETURNADDR(SDValue Op,
     ReturnAddress = DAG.getLoad(
         VT, DL, DAG.getEntryNode(),
         DAG.getNode(ISD::ADD, DL, VT, FrameAddr, Offset), MachinePointerInfo());
+  } else if (MF.getFunction().hasCangjieGC() &&
+             !MF.getFunction().hasFnAttribute(Attribute::Naked)) {
+    // The stack check in the prologue can call the stack growth stub and
+    // clobber LR. Read the copy saved in the frame record instead. Address it
+    // through FP directly because growing the stack also moves the frame.
+    MFI.setFrameAddressIsTaken(true);
+    MachineSDNode *Load = DAG.getMachineNode(
+        AArch64::LDRXui, DL, VT, DAG.getRegister(AArch64::FP, MVT::i64),
+        DAG.getTargetConstant(1, DL, MVT::i64));
+    DAG.setNodeMemRefs(
+        Load, {MF.getMachineMemOperand(
+                  MachinePointerInfo::getUnknownStack(MF),
+                  MachineMemOperand::MOLoad |
+                      MachineMemOperand::MODereferenceable |
+                      MachineMemOperand::MOInvariant,
+                  LLT::scalar(64), Align(8))});
+    ReturnAddress = SDValue(Load, 0);
   } else {
     // Return LR, which contains the return address. Mark it an implicit
     // live-in.

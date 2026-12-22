@@ -1017,6 +1017,13 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
 
   // Add call target
   SDValue CallTarget = CallNode->getOperand(1);
+  // The stack check is expanded inline and never calls its target. A target
+  // materialized in a register (e.g. by the large code model) would tie the
+  // check to an instruction that must not precede it in the prologue.
+  if (const Function *Callee = SI.ActualCalledFunction;
+      Callee && Callee->isCangjieStackCheck())
+    CallTarget = DAG.getTargetGlobalAddress(Callee, getCurSDLoc(),
+                                            CallTarget.getValueType());
   Ops.push_back(CallTarget);
 
   // Add call arguments

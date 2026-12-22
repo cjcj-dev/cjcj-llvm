@@ -1602,8 +1602,14 @@ void VarArgsLoweringHelper::createVarArgAreaAndStoreRegisters(
     }
     const auto &AvailableXmms = ArgXMMs.slice(NumXMMRegs);
     if (!AvailableXmms.empty()) {
-      Register AL = TheMachineFunction.addLiveIn(X86::AL, &X86::GR8RegClass);
-      ALVal = DAG.getCopyFromReg(Chain, DL, AL, MVT::i8);
+      // The Cangjie stack check clobbers RAX in the prologue. AL is only an
+      // upper bound, so save every register instead of reading it.
+      if (TheMachineFunction.getFunction().hasCangjieGC()) {
+        ALVal = DAG.getConstant(8, DL, MVT::i8);
+      } else {
+        Register AL = TheMachineFunction.addLiveIn(X86::AL, &X86::GR8RegClass);
+        ALVal = DAG.getCopyFromReg(Chain, DL, AL, MVT::i8);
+      }
       for (MCPhysReg Reg : AvailableXmms) {
         // FastRegisterAllocator spills virtual registers at basic
         // block boundary. That leads to usages of xmm registers
@@ -1685,14 +1691,18 @@ void VarArgsLoweringHelper::forwardMustTailParameters(SDValue &Chain) {
 
   // Forward AL for SysV x86_64 targets, since it is used for varargs.
   if (is64Bit() && !isWin64() && !CCInfo.isAllocated(X86::AL)) {
-    Register ALVReg = TheMachineFunction.addLiveIn(X86::AL, &X86::GR8RegClass);
+    // As above, forward the upper bound when the stack check clobbers RAX.
+    Register ALVReg;
+    if (!TheMachineFunction.getFunction().hasCangjieGC())
+      ALVReg = TheMachineFunction.addLiveIn(X86::AL, &X86::GR8RegClass);
     Forwards.push_back(ForwardedRegister(ALVReg, X86::AL, MVT::i8));
   }
 
   // Copy all forwards from physical to virtual registers.
   for (ForwardedRegister &FR : Forwards) {
     // FIXME: Can we use a less constrained schedule?
-    SDValue RegVal = DAG.getCopyFromReg(Chain, DL, FR.VReg, FR.VT);
+    SDValue RegVal = FR.VReg ? DAG.getCopyFromReg(Chain, DL, FR.VReg, FR.VT)
+                             : DAG.getConstant(8, DL, FR.VT);
     FR.VReg = TheMachineFunction.getRegInfo().createVirtualRegister(
         TargLowering.getRegClassFor(FR.VT));
     Chain = DAG.getCopyToReg(Chain, DL, FR.VReg, RegVal);

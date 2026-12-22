@@ -1952,6 +1952,25 @@ bool CJStackPointerInserter::rewriteStatepoint(MachineFunction &MF,
   return true;
 }
 
+// Registers overwritten by the inline stack check or by the call to the growth
+// stub. See X86AsmPrinter::emitCJStackCheck and
+// AArch64AsmPrinter::emitCJStackCheck. X16 and X17 may also be used by a linker
+// veneer for the call.
+static SmallVector<MCPhysReg, 4>
+getStackCheckClobbers(const MachineFunction &MF) {
+  const bool IsAArch64 = MF.getTarget().getTargetTriple().isAArch64();
+  const auto *TRI = MF.getSubtarget().getRegisterInfo();
+  SmallVector<MCPhysReg, 4> Clobbers;
+  for (unsigned Reg = 1, E = TRI->getNumRegs(); Reg != E; ++Reg) {
+    StringRef Name = TRI->getName(Reg);
+    if (IsAArch64 ? Name == "X9" || Name == "X16" || Name == "X17" ||
+                        Name == "LR"
+                  : Name == "RAX")
+      Clobbers.push_back(Reg);
+  }
+  return Clobbers;
+}
+
 // SelectionDAG may split the IR entry block while expanding a select and
 // schedule the stack check in a successor. Restore it to the entry before
 // attaching incoming argument locations, so frame lowering finds the check
@@ -1967,8 +1986,10 @@ static void placeStackCheck(MachineFunction &MF, MachineInstr &MI,
   Entry.sortUniqueLiveIns();
 
   // Unlike a normal call, the stack-growth stub preserves incoming arguments.
-  // Their copies now follow the check, so keep the live-ins across its mask.
+  // Their copies now follow the check, so keep the live-ins across its mask,
+  // except for the registers overwritten by the check itself.
   const auto *TRI = MF.getSubtarget().getRegisterInfo();
+  const SmallVector<MCPhysReg, 4> Clobbers = getStackCheckClobbers(MF);
   for (MachineOperand &MO : MI.operands()) {
     if (!MO.isRegMask())
       continue;
@@ -1978,7 +1999,28 @@ static void placeStackCheck(MachineFunction &MF, MachineInstr &MI,
     for (const auto &LI : Entry.liveins())
       for (MCPhysReg Reg : TRI->subregs_inclusive(LI.PhysReg))
         Mask[Reg / 32] |= 1u << (Reg % 32);
+    for (MCPhysReg Clobber : Clobbers)
+      for (MCRegAliasIterator AI(Clobber, TRI, /*IncludeSelf=*/true);
+           AI.isValid(); ++AI)
+        Mask[(*AI).id() / 32] &= ~(1u << ((*AI).id() % 32));
     MO.setRegMask(Mask);
+  }
+
+  // Lowering must not read a clobbered live-in in the body: the check always
+  // ends up ahead of it in the prologue.
+  for (MCPhysReg Clobber : Clobbers) {
+    if (none_of(Entry.liveins(), [&](const auto &LI) {
+          return TRI->regsOverlap(LI.PhysReg, Clobber);
+        }))
+      continue;
+    for (const MachineInstr &I :
+         make_range(std::next(MI.getIterator()), Entry.instr_end())) {
+      if (I.readsRegister(Clobber, TRI))
+        report_fatal_error(Twine("Cangjie stack check clobbers live-in ") +
+                           TRI->getName(Clobber) + " in " + MF.getName());
+      if (I.modifiesRegister(Clobber, TRI))
+        break;
+    }
   }
 }
 
