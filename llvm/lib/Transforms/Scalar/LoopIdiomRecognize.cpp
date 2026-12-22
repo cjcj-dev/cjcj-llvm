@@ -74,6 +74,7 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/ProfDataUtils.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/User.h"
 #include "llvm/IR/Value.h"
@@ -479,6 +480,13 @@ LoopIdiomRecognize::isLegalStore(StoreInst *SI) {
   Value *StorePtr = SI->getPointerOperand();
 
   if (DL->hasUnstableRepresentation(StoredVal->getType()))
+    return LegalStoreKind::None;
+
+  // Under the Cangjie GC, barrier lowering colors every reference stored to the
+  // heap, including null. A memset or memcpy would skip the barrier and leave
+  // slots that the GC cannot read.
+  if (SI->getFunction()->hasCangjieGC() &&
+      containsGCPtrType(StoredVal->getType()))
     return LegalStoreKind::None;
 
   // Transformations could invalidate the external-state pointers
