@@ -440,13 +440,14 @@ static Value *emitReservedHeapSlot(IRBuilder<> &Builder, Module *M, Value *Place
   Slow->setDoesNotThrow();
   Builder.CreateBr(Done);
 
-  Builder.SetInsertPoint(ResumeAt);
+  Builder.SetInsertPoint(Done, Done->begin());
   PHINode *In = Builder.CreatePHI(Builder.getInt1Ty(), InteriorHit ? 3 : 2,
                                  Name + ".result");
   if (InteriorHit)
     In->addIncoming(Builder.getTrue(), Entry);
   In->addIncoming(Builder.getTrue(), Probe);
   In->addIncoming(Slow, Scan);
+  Builder.SetInsertPoint(ResumeAt);
   return In;
 }
 
@@ -1955,8 +1956,9 @@ struct SlotDomainCache {
       return nullptr;
     Decision &D = It->second;
     if (!D.InHeap) {
-      Instruction *At = D.Join->getFirstNonPHI();
-      if (!At)
+      // The iterator places the phi ahead of debug records on that instruction.
+      BasicBlock::iterator At = D.Join->getFirstNonPHIIt();
+      if (At == D.Join->end())
         return nullptr;
       LLVMContext &Ctx = D.Join->getContext();
       D.InHeap = PHINode::Create(Type::getInt1Ty(Ctx), pred_size(D.Join),
@@ -2868,7 +2870,8 @@ public:
     B.SetInsertPoint(Local);
     auto *Load = B.CreateLoad(DstTy, Slot, "cj.root");
     Load->setAtomic(AtomicOrdering::Monotonic);
-    B.SetInsertPoint(ReadInst);
+    BasicBlock *Join = ReadInst->getParent();
+    B.SetInsertPoint(Join, Join->begin());
     auto *Result = B.CreatePHI(DstTy, 2, "cj.nonheap");
     ReadInst->replaceAllUsesWith(Result);
     ReadInst->moveBefore(Global);
@@ -2968,7 +2971,7 @@ public:
     if (Accessor)
       Rec.SlowBBs.push_back(Accessor);
 
-    B.SetInsertPoint(Succ->getFirstNonPHI());
+    B.SetInsertPoint(Succ, Succ->getFirstNonPHIIt());
     PHINode *Phi = B.CreatePHI(DstTy, Accessor ? 3 : 2);
     ReadInst->replaceAllUsesWith(Phi);
     Phi->addIncoming(Uncolored, Fast);
@@ -3556,7 +3559,7 @@ static void hoistCallFreeLoopsGCEpoch(
       Type *SlotTy = getEpochSlotType(M, Slot);
       PHINode *HeaderPhi = PHINode::Create(
           SlotTy, pred_size(Header), getEpochSlotName(Slot) + ".loop",
-          &Header->front());
+          Header->begin());
       SSAUpdater Updater;
       Updater.Initialize(SlotTy, (getEpochSlotName(Slot) + ".epoch").str());
       Updater.AddAvailableValue(Header, HeaderPhi);
@@ -3765,7 +3768,7 @@ static void cacheGCEpoch(
           EpochSlot Slot = static_cast<EpochSlot>(S);
           PHINode *JoinPhi = PHINode::Create(
               getEpochSlotType(M, Slot), pred_size(Rec.JoinBB),
-              getEpochSlotName(Slot) + ".epoch", &Rec.JoinBB->front());
+              getEpochSlotName(Slot) + ".epoch", Rec.JoinBB->begin());
           for (BasicBlock *Pred : predecessors(Rec.JoinBB))
             JoinPhi->addIncoming(EdgeVals[Slot].lookup(Pred), Pred);
           NextLive[Slot] = JoinPhi;
@@ -3827,7 +3830,7 @@ static void cacheGCEpoch(
         EpochSlot Slot = static_cast<EpochSlot>(S);
         PHINode *FinPhi = PHINode::Create(
             getEpochSlotType(M, Slot), pred_size(Rec.StoreFinishBB),
-            getEpochSlotName(Slot) + ".epoch", &Rec.StoreFinishBB->front());
+            getEpochSlotName(Slot) + ".epoch", Rec.StoreFinishBB->begin());
         for (BasicBlock *Pred : predecessors(Rec.StoreFinishBB))
           FinPhi->addIncoming(
               Pred == StoreSlowBB ? SlowMaskVals[Slot] : Live[Slot], Pred);
@@ -3894,7 +3897,7 @@ static void cacheGCEpoch(
           EpochSlot Slot = static_cast<EpochSlot>(S);
           PHINode *DonePhi = PHINode::Create(
               getEpochSlotType(M, Slot), pred_size(Rec.JoinBB),
-              getEpochSlotName(Slot) + ".epoch", &Rec.JoinBB->front());
+              getEpochSlotName(Slot) + ".epoch", Rec.JoinBB->begin());
           for (BasicBlock *Pred : predecessors(Rec.JoinBB))
             DonePhi->addIncoming(
                 Pred == StoreAccessorBB ? AccVals[Slot] : FinishVals[Slot],
