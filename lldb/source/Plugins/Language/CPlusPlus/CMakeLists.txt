@@ -16,7 +16,9 @@ add_lldb_library(lldbPluginCPlusPlusLanguage PLUGIN
   CPlusPlusLanguage.cpp
   CPlusPlusNameParser.cpp
   CxxStringTypes.cpp
+  CjTypes.cpp
   Generic.cpp
+  LibCj.cpp
   GenericBitset.cpp
   GenericInitializerList.cpp
   GenericList.cpp

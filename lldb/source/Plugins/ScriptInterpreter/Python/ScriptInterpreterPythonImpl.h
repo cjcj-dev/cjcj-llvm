@@ -424,6 +424,11 @@ public:
   python::PythonObject m_saved_stderr;
   std::unique_ptr<SessionIORedirect> m_stdout_redirect;
   std::unique_ptr<SessionIORedirect> m_stderr_redirect;
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  python::PythonObject m_bridged_stdin;
+  python::PythonObject m_bridged_stdout;
+  python::PythonObject m_bridged_stderr;
+#endif
   python::PythonModule m_main_module;
   python::PythonDictionary m_session_dict;
   python::PythonDictionary m_sys_module_dict;

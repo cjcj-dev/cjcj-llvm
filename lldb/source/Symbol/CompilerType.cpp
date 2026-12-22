@@ -846,6 +846,19 @@ CompilerType CompilerType::GetFieldAtIndex(size_t idx, std::string &name,
   return CompilerType();
 }
 
+CompilerType CompilerType::GetFieldWithName(std::string name) const {
+  uint32_t num_fields = GetNumFields();
+  for (uint32_t i = 0; i < num_fields; i++) {
+    std::string field_name = "";
+    auto field = GetFieldAtIndex(i, field_name, nullptr, nullptr, nullptr);
+    if (field_name == name) {
+      return field;
+    }
+  }
+
+  return CompilerType();
+}
+
 uint32_t CompilerType::GetNumDirectBaseClasses() const {
   if (IsValid())
     if (auto type_system_sp = GetTypeSystem())

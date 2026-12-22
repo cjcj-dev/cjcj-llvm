@@ -41,7 +41,9 @@
 #include "BlockPointer.h"
 #include "CPlusPlusNameParser.h"
 #include "Coroutines.h"
+#include "CjTypes.h"
 #include "CxxStringTypes.h"
+#include "LibCj.h"
 #include "Generic.h"
 #include "LibCxx.h"
 #include "LibCxxAtomic.h"
@@ -526,6 +528,8 @@ void CPlusPlusLanguage::CxxMethodName::Parse() {
       } else {
         m_parse_error = true;
       }
+      // C++ parsing rules do not apply to Cangjie.
+      m_parse_error = true;
     }
     if (m_context.empty()) {
       m_scope_qualified = std::string(m_basename);
@@ -2088,6 +2092,116 @@ static void LoadSystemFormatters(lldb::TypeCategoryImplSP cpp_category_sp) {
                 "unichar summary provider", "unichar", widechar_flags);
 }
 
+static void LoadCjFormatterSummary(lldb::TypeCategoryImplSP cpp_category_sp) {
+  if (!cpp_category_sp) {
+    return;
+  }
+
+  TypeSummaryImpl::Flags cj_flags;
+  cj_flags.SetDontShowValue(true).SetSkipPointers(true).SetDontShowChildren(true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::BasicSummaryProvider,
+      "Rune summary provider", ConstString("Rune"), cj_flags);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::BasicSummaryProvider,
+      "Int8 summary provider", ConstString("Int8"), cj_flags);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::BasicSummaryProvider,
+      "UInt8 summary provider", ConstString("UInt8"), cj_flags);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::StringSummaryProvider,
+      "String summary provider", ConstString("^std[.]core::String$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::UnitSummaryProvider,
+      "Unit summary provider", ConstString("Unit"), cj_flags);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::CStringSummaryProvider,
+      "CString summary provider", ConstString("CString"), cj_flags);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::CPointerSummaryProvider,
+      "CPointer summary provider", ConstString("^CPointer<.+>$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::RangeSummaryProvider,
+      "Range summary provider", ConstString("^std[.]core::Range<.+>$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::DateTimeSummaryProvider,
+      "DateTime summary provider", ConstString("^std[.]time::DateTime$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::DecimalSummaryProvider,
+      "Decimal summary provider", ConstString("^std[.]math.numeric::Decimal$"), cj_flags, true);
+
+  // Applies only to the enum type without parameters.
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::EnumSummaryProvider,
+      "Enum0 summary provider", ConstString("^(.+)?E0\\$(.+)$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::Enum2SummaryProvider,
+      "Enum2 summary provider", ConstString("(.+)?E2\\$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::OptionPtrSummaryProvider,
+      "Option ptr summary provider", ConstString("^std[.]core::Option<.+> \\*$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::OptionSummaryProvider,
+      "Option summary provider", ConstString("^std[.]core::Option<.+>$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::EnumOptionSummaryProvider,
+      "Option summary provider", ConstString("^std[.]core::E1\\$Option<.+>$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::EnumOptionPtrSummaryProvider,
+      "Option ptr summary provider", ConstString("^std[.]core::E1\\$Option<.+> \\*$"), cj_flags, true);
+
+  AddCXXSummary(cpp_category_sp, lldb_private::formatters::FunctionSummaryProvider,
+      "Function summary provider",
+      ConstString("(.+::|^)\\(.*\\)( ?)->.+$"), cj_flags, true);
+}
+
+static void LoadCjFormatterSynthetic(lldb::TypeCategoryImplSP cpp_category_sp) {
+  if (!cpp_category_sp) {
+    return;
+  }
+
+  SyntheticChildren::Flags cj_synth_flags;
+  cj_synth_flags.SetCascades(true).SetSkipPointers(false).SetSkipReferences(false);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjClassSyntheticFrontEndCreator,
+      "Class synthetic children", ConstString("^.+$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjOptionSyntheticFrontEndCreator,
+      "Option synthetic children", ConstString("^std[.]core::Option<.+>( \\*)?$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjArraySyntheticFrontEndCreator,
+      "Array synthetic children", ConstString("^std[.]core::Array<.+>$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjTupleSyntheticFrontEndCreator,
+      "Tuple synthetic children", ConstString("^Tuple<.+>$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjEnumSyntheticFrontEndCreator,
+      "Enum synthetic children", ConstString("(.+)?(Enum|E1)\\$(.+)"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjE2SyntheticFrontEndCreator,
+      "Enum2 synthetic children", ConstString("(.+)?E2\\$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjE3SyntheticFrontEndCreator,
+      "Enum3 synthetic children", ConstString("(.+)?E3\\$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjComplexAsSimpleSyntheticFrontEndCreator,
+      "String synthetic children", ConstString("^(std[.]core::|C)String$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjComplexAsSimpleSyntheticFrontEndCreator,
+      "CPointer synthetic children", ConstString("^CPointer<.+>$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjArrayListSyntheticFrontEndCreator,
+      "ArrayList synthetic children", ConstString("^std[.]collection::ArrayList<.+>$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjHashMapSyntheticFrontEndCreator,
+      "HashMap synthetic children", ConstString("^std[.]collection::HashMap<.+>$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjHashSetSyntheticFrontEndCreator,
+      "HashSet synthetic children", ConstString("^std[.]collection::HashSet<.+>$"), cj_synth_flags, true);
+
+  AddCXXSynthetic(cpp_category_sp, lldb_private::formatters::CjVArraySyntheticFrontEndCreator,
+      "VArray synthetic children", ConstString("^VArray<.+>$"), cj_synth_flags, true);
+}
+
 std::unique_ptr<Language::TypeScavenger> CPlusPlusLanguage::GetTypeScavenger() {
   class CPlusPlusTypeScavenger : public Language::ImageListTypeScavenger {
   public:
@@ -2122,6 +2236,8 @@ lldb::TypeCategoryImplSP CPlusPlusLanguage::GetFormatters() {
       LoadMsvcStlFormatters(g_category);
       LoadCommonStlFormatters(g_category);
       LoadSystemFormatters(g_category);
+      LoadCjFormatterSummary(g_category);
+      LoadCjFormatterSynthetic(g_category);
     }
   });
   return g_category;

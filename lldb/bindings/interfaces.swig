@@ -1,5 +1,10 @@
 /* Various liblldb typedefs that SWIG needs to know about.  */
 #define __extension__ /* Undefine GCC keyword to make Swig happy when processing glibc's stdint.h. */
+/* The ISO C99 standard specifies that in C++ implementations limit macros such
+   as INT32_MAX should only be defined if __STDC_LIMIT_MACROS is. */
+#ifndef __STDC_LIMIT_MACROS
+#define __STDC_LIMIT_MACROS
+#endif
 %include "stdint.i"
 
 %include "lldb/lldb-defines.h"
@@ -158,6 +163,8 @@ REPLACE_BUF_GETTER_WITH_STRING(SBStructuredData, GetStringValue)
 %include "lldb/API/SBSymbolContextList.h"
 %include "lldb/API/SBTarget.h"
 %include "lldb/API/SBThread.h"
+%include "lldb/API/SBCJThread.h"
+%include "lldb/API/SBMixedArkTSDebugger.h"
 %include "lldb/API/SBThreadCollection.h"
 %include "lldb/API/SBThreadPlan.h"
 %include "lldb/API/SBTrace.h"

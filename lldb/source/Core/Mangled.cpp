@@ -4,6 +4,12 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+// Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+// This source file is part of the Cangjie project, licensed under Apache-2.0
+// with Runtime Library Exception.
+//
+// See https://cangjie-lang.cn/pages/LICENSE for license information.
+//
 //===----------------------------------------------------------------------===//
 
 #include "lldb/Core/Mangled.h"
@@ -19,11 +25,14 @@
 #include "lldb/Utility/RegularExpression.h"
 #include "lldb/Utility/Stream.h"
 #include "lldb/lldb-enumerations.h"
+#include "lldb/Symbol/Block.h"
+#include "lldb/Symbol/VariableList.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Support/Compiler.h"
+#include "CangjieDemangle.h"
 
 #include <mutex>
 #include <string>
@@ -43,6 +52,9 @@ bool Mangled::IsMangledName(llvm::StringRef name) {
 Mangled::ManglingScheme Mangled::GetManglingScheme(llvm::StringRef name) {
   if (name.empty())
     return Mangled::eManglingSchemeNone;
+
+  if (name.starts_with("_C"))
+    return Mangled::eManglingSchemeCangjie;
 
   if (name.starts_with("?"))
     return Mangled::eManglingSchemeMSVC;
@@ -241,6 +253,7 @@ bool Mangled::GetRichManglingInfo(RichManglingContext &context,
     // The current mangled_name_filter would allow llvm_unreachable here.
     return false;
 
+  case eManglingSchemeCangjie:
   case eManglingSchemeItanium:
     // We want the rich mangling info here, so we don't care whether or not
     // there is a demangled string in the pool already.
@@ -281,7 +294,116 @@ bool Mangled::GetRichManglingInfo(RichManglingContext &context,
   llvm_unreachable("Fully covered switch above!");
 }
 
-ConstString Mangled::GetDemangledName() const {
+static void CollectionGenericParamesFromFunction(const SymbolContext &const_sc, std::vector<std::string> &vector) {
+  SymbolContext &sc = const_cast<SymbolContext &>(const_sc);
+  if (!sc.function) {
+    return;
+  }
+
+  auto block = sc.GetFunctionBlock();
+  if (!block) {
+    return;
+  }
+  auto var_list = block->GetBlockVariableList(true);
+  if (!var_list) {
+    return;
+  }
+
+  for (unsigned i = 0; i < var_list->GetSize(); ++i) {
+    auto var_sp = var_list->GetVariableAtIndex(i);
+    auto name = var_sp->GetName().GetStringRef();
+    if (!name.consume_front("$G_")) {
+      continue;
+    }
+
+    uint64_t index;
+    // Radix is 10
+    if (name.consumeInteger(10, index)) {
+      continue;
+    }
+
+    Type *type = var_sp->GetType();
+    if (!type)
+      continue;
+
+    vector.push_back(type->GetName().AsCString(nullptr));
+  }
+}
+
+static std::string GetDemangleInfo(const char *mangled, const SymbolContext *sc) {
+  Log *log = GetLog(LLDBLog::Demangle);
+  std::string name(mangled);
+  std::string suffix(".objKlass");
+  auto pos = name.find(suffix);
+  if (pos != std::string::npos && pos == name.size() - suffix.size()) {
+    name.erase(pos);
+  }
+  std::vector<std::string> parames;
+  if (sc && sc->function) {
+    CollectionGenericParamesFromFunction(*sc, parames);
+  }
+
+  auto demangle_info = Cangjie::Demangle(name, parames);
+  std::string pkgname = demangle_info.GetPkgName();
+  std::string fullname = demangle_info.GetFullName();
+  if (!pkgname.empty()) {
+    fullname = pkgname + std::string("::") + fullname;
+  }
+  LLDB_LOG(log, "Cangjie Demangle: %s->%s", mangled, fullname.c_str());
+  return fullname;
+}
+
+std::string Mangled::GetDemangledTypeName(std::string &type_name) {
+  auto demangle_info = Cangjie::DemangleType(type_name);
+  std::string fullname = demangle_info.GetFullName();
+  return fullname;
+}
+
+ConstString Mangled::GetDemangledBaseName(const SymbolContext *sc) const {
+  std::string demangled;
+  if (m_mangled && m_demangled.IsNull()) {
+    demangled = GetDemangleInfo(m_mangled.AsCString(nullptr), sc);
+  }
+  if (!m_demangled.IsNull()) {
+    demangled = std::string(m_demangled.AsCString(nullptr));
+  }
+
+  if (demangled.find("(") != std::string::npos) {
+    demangled = demangled.substr(0, demangled.find("("));
+  } else {
+    return ConstString();
+  }
+
+  if (demangled.find_last_of("::") != std::string::npos) {
+    demangled = demangled.substr(demangled.find_last_of("::") + 1);
+  }
+
+  while (true) {
+    auto left = demangled.find_first_of("<");
+    auto right = demangled.find_first_of(">");
+    if (left != std::string::npos && right != std::string::npos && left < right) {
+      demangled.erase(left, right - left + 1);
+      continue;
+    }
+    break;
+  }
+  if (!demangled.empty()) {
+    return ConstString(demangled.c_str());
+  }
+
+  return ConstString();
+}
+
+ConstString Mangled::GetDemangledName(const SymbolContext *sc) const {
+  // Cangjie: context-sensitive demangling (generic parameters come from sc).
+  if (m_mangled && (m_demangled.IsNull() || (sc && sc->function))) {
+    std::string cjdemangled = GetDemangleInfo(m_mangled.AsCString(nullptr), sc);
+    if (!cjdemangled.empty()) {
+      m_demangled.SetStringWithMangledCounterpart(llvm::StringRef(cjdemangled),
+                                                  m_mangled);
+      return m_demangled;
+    }
+  }
   return GetDemangledNameImpl(/*force=*/false);
 }
 
@@ -314,6 +436,7 @@ ConstString Mangled::GetDemangledNameImpl(bool force) const {
   case eManglingSchemeMSVC:
     demangled_name = GetMSVCDemangledStr(m_mangled);
     break;
+  case eManglingSchemeCangjie:
   case eManglingSchemeItanium: {
     std::pair<char *, DemangledNameInfo> demangled =
         GetItaniumDemangledStr(m_mangled.GetCString());
@@ -351,10 +474,12 @@ ConstString Mangled::GetDemangledNameImpl(bool force) const {
   return m_demangled;
 }
 
-ConstString Mangled::GetDisplayDemangledName() const {
+ConstString Mangled::GetDisplayDemangledName(const SymbolContext *sc) const {
+  if (GetManglingScheme(m_mangled.GetStringRef()) == eManglingSchemeCangjie)
+    return GetDemangledName(sc);
   if (Language *lang = Language::FindPlugin(GuessLanguage()))
     return lang->GetDisplayDemangledName(*this);
-  return GetDemangledName();
+  return GetDemangledName(sc);
 }
 
 bool Mangled::NameMatches(const RegularExpression &regex) const {
@@ -366,13 +491,20 @@ bool Mangled::NameMatches(const RegularExpression &regex) const {
 }
 
 // Get the demangled name if there is one, else return the mangled name.
-ConstString Mangled::GetName(Mangled::NamePreference preference) const {
+ConstString Mangled::GetName(Mangled::NamePreference preference, const SymbolContext *sc) const {
   if (preference == ePreferMangled && m_mangled)
     return m_mangled;
 
   // Call the accessor to make sure we get a demangled name in case it hasn't
   // been demangled yet...
-  ConstString demangled = GetDemangledName();
+  ConstString demangled = GetDemangledName(sc);
+  if (preference == ePreferDemangledWithoutArguments && demangled) {
+    std::string demangled_without_arg(demangled.AsCString(nullptr));
+    if (demangled_without_arg.find("(") != std::string::npos) {
+      demangled_without_arg = demangled_without_arg.substr(0, demangled_without_arg.find("("));
+    }
+    return ConstString(demangled_without_arg.c_str());
+  }
 
   if (preference == ePreferDemangledWithoutArguments) {
     if (Language *lang = Language::FindPlugin(GuessLanguage())) {

@@ -94,11 +94,11 @@ bool SymbolContext::DumpStopContext(
     } else {
       ConstString name;
       if (!show_function_arguments)
-        name = function->GetNameNoArguments();
+        name = function->GetNameNoArguments(this);
       if (!name && show_function_display_name)
         name = function->GetDisplayName();
       if (!name)
-        name = function->GetName();
+        name = function->GetName(this);
       if (name)
         s->PutCStringColorHighlighted(name.GetStringRef(), settings);
     }

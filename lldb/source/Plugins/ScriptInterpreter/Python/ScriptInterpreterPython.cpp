@@ -1047,6 +1047,31 @@ void ScriptInterpreterPythonImpl::LeaveSession() {
       }
     }
   }
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  // Always close bridged stdio files whenever a Python thread state exists
+  // (even if PyThreadState_GetDict() failed), so duplicated pipe write handles
+  // are released before ~ScriptInterpreterIORedirect() calls JoinReadThread().
+  if (PyGILState_GetThisThreadState()) {
+    if (m_bridged_stdin.IsValid()) {
+      auto close_res = m_bridged_stdin.CallMethod("close");
+      if (!close_res)
+        llvm::consumeError(close_res.takeError());
+      m_bridged_stdin.Reset();
+    }
+    if (m_bridged_stdout.IsValid()) {
+      auto close_res = m_bridged_stdout.CallMethod("close");
+      if (!close_res)
+        llvm::consumeError(close_res.takeError());
+      m_bridged_stdout.Reset();
+    }
+    if (m_bridged_stderr.IsValid()) {
+      auto close_res = m_bridged_stderr.CallMethod("close");
+      if (!close_res)
+        llvm::consumeError(close_res.takeError());
+      m_bridged_stderr.Reset();
+    }
+  }
+#endif
 
   // Tear down the pipe redirects (closes each write end and joins its reader).
   // The wrappers were flushed above, so nothing buffered is lost.
@@ -1147,6 +1172,19 @@ bool ScriptInterpreterPythonImpl::SetStdHandle(FileSP file_sp,
   save_file = sys_module_dict.GetItemForKey(PythonString(py_name));
 
   sys_module_dict.SetItemForKey(PythonString(py_name), new_file.get());
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+  // Remember the bridged Python file objects so LeaveSession() can close
+  // them and release duplicated pipe handles on MinGW (non-UCRT).
+  if (file.GetDescriptor() != File::kInvalidDescriptor) {
+    llvm::StringRef name(py_name);
+    if (name == "stdin")
+      m_bridged_stdin = new_file.get();
+    else if (name == "stdout")
+      m_bridged_stdout = new_file.get();
+    else if (name == "stderr")
+      m_bridged_stderr = new_file.get();
+  }
+#endif
   return true;
 }
 
@@ -1209,6 +1247,9 @@ bool ScriptInterpreterPythonImpl::EnterSession(uint16_t on_entry_flags,
 
     if (on_entry_flags & Locker::NoSTDIN) {
       m_saved_stdin.Reset();
+#if defined(_WIN32) && defined(__MINGW32__) && !defined(_UCRT)
+      m_bridged_stdin.Reset();
+#endif
     } else {
       if (!SetStdHandle(in_sp, "stdin", m_saved_stdin, "r",
                         /*serialize_terminal_output=*/false)) {

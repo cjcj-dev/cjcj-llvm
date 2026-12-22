@@ -65,6 +65,8 @@ struct Entry {
     ThreadStopReasonRaw,
     ThreadReturnValue,
     ThreadCompletedExpression,
+      CJThreadState,
+      CJThreadOSTid,
     ScriptThread,
     ThreadInfo,
     TargetArch,

@@ -43,6 +43,8 @@ add_lldb_library(lldbCommands NO_PLUGIN_DEPENDENCIES
   CommandOptionArgumentTable.cpp
   CommandOptionsProcessAttach.cpp
   CommandOptionsProcessLaunch.cpp
+  CommandObjectCJThread.cpp
+  CommandObjCJThreadCommon.cpp
 
   LINK_COMPONENTS
     Support

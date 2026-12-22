@@ -801,7 +801,7 @@ std::optional<Type::ParsedName>
 Type::GetTypeScopeAndBasename(llvm::StringRef name) {
   ParsedName result;
 
-  if (name.empty())
+  if (name.empty() || name.contains("->")) // For cangjie function type
     return std::nullopt;
 
   if (name.consume_front("struct "))

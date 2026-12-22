@@ -879,8 +879,15 @@ uint32_t SBValue::GetNumChildren(uint32_t max) {
 
   ValueLocker locker;
   lldb::ValueObjectSP value_sp(GetSP(locker));
-  if (value_sp)
-    num_children = value_sp->GetNumChildrenIgnoringErrors(max);
+  if (value_sp) {
+    // Cangjie std.core::Range<T> values are displayed without children.
+    static const RegularExpression range_regex(
+        llvm::StringRef("^std[.]core::Range<.+>$"));
+    if (range_regex.Execute(value_sp->GetQualifiedTypeName().GetStringRef()))
+      num_children = 0;
+    else
+      num_children = value_sp->GetNumChildrenIgnoringErrors(max);
+  }
 
   return num_children;
 }

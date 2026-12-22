@@ -97,6 +97,7 @@ add_lldb_library(liblldb SHARED ${option_framework}
   SBSymbolContextList.cpp
   SBTarget.cpp
   SBThread.cpp
+  SBCJThread.cpp
   SBThreadCollection.cpp
   SBThreadPlan.cpp
   SBTrace.cpp
@@ -116,6 +117,7 @@ add_lldb_library(liblldb SHARED ${option_framework}
   SBWatchpoint.cpp
   SBWatchpointOptions.cpp
   SystemInitializerFull.cpp
+  SBMixedArkTSDebugger.cpp
 
   ADDITIONAL_HEADER_DIRS
     ${LLDB_INCLUDE_DIR}/lldb/API
@@ -141,6 +143,11 @@ add_lldb_library(liblldb SHARED ${option_framework}
 
   ${option_install_prefix}
 )
+
+# Let liblldb resolve sibling dylibs (e.g. the Cangjie frontend) next to it.
+if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+  target_link_options(liblldb PRIVATE "-Wl,-rpath,@loader_path")
+endif()
 
 if (NOT LLDB_ENABLE_DYNAMIC_SCRIPTINTERPRETERS)
   if (LLDB_ENABLE_PYTHON)

@@ -232,6 +232,7 @@ protected:
   friend class SBFrameList;
   friend class SBInstruction;
   friend class SBThread;
+  friend class SBCJThread;
   friend class SBValue;
 
   friend class lldb_private::ScriptInterpreter;

@@ -96,6 +96,9 @@ protected:
   /// Returns true if the process is for a core file.
   bool IsCoreFile() const;
 
+  /// number of woker in ThreadPool, default 3
+  static constexpr int DYLD_CONCURRENCY_THREADING {3};
+
   /// If possible sets a breakpoint on a function called by the runtime
   /// linker each time a module is loaded or unloaded.
   bool SetRendezvousBreakpoint();

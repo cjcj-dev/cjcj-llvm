@@ -50,6 +50,9 @@
 #include "lldb/ValueObject/ValueObjectSynthetic.h"
 #include "lldb/ValueObject/ValueObjectVTable.h"
 #include "lldb/lldb-enumerations.h"
+#include "lldb/lldb-private-types.h"
+#include "lldb/Target/SectionLoadList.h"
+#include "lldb/Symbol/TypeList.h"
 
 #include "llvm/Support/Compiler.h"
 
@@ -234,6 +237,12 @@ bool ValueObject::UpdateFormatsIfNeeded() {
   return any_change;
 }
 
+CompilerType ValueObject::GetDynamicType() {
+  auto dynamic_value = new ValueObjectDynamicValue(*this, eNoDynamicValues);
+  dynamic_value->UpdateDynamicType();
+  return dynamic_value->GetCompilerType();
+}
+
 void ValueObject::SetNeedsUpdate() {
   m_update_point.SetNeedsUpdate();
   // We have to clear the value string here so ConstResult children will notice
@@ -253,7 +262,6 @@ void ValueObject::ClearDynamicTypeInformation() {
 
 CompilerType ValueObject::GetCompilerType() {
   CompilerType compiler_type(GetCompilerTypeImpl());
-
   if (m_flags.m_did_calculate_complete_objc_class_type) {
     if (m_override_type.IsValid())
       return m_override_type;
@@ -410,6 +418,10 @@ ValueObjectSP ValueObject::GetChildAtIndex(uint32_t idx, bool can_create) {
     }
 
     ValueObject *child = m_children.GetChildAtIndex(idx);
+    if (child && (child->GetName() == "$ti*" || child->GetName() == "$ti")) {
+      // Filter typeinfo of generic variable.
+      return child_sp;
+    }
     if (child != nullptr)
       return child->GetSP();
   }
@@ -1588,7 +1600,7 @@ bool ValueObject::DumpPrintableRepresentation(
         str = GetSummaryAsCString();
       else if (val_obj_display == eValueObjectRepresentationStyleSummary) {
         if (!CanProvideValue()) {
-          strm.Format("{0} @ {1}", GetTypeName(), GetLocationAsCString());
+          strm.Format("{0} @ {1}", GetDisplayTypeName(), GetLocationAsCString());
           str = strm.GetString();
         } else
           str = GetValueAsCString();
@@ -1705,6 +1717,11 @@ static const char *ConvertBoolean(lldb::LanguageType language_type,
 }
 
 bool ValueObject::SetValueFromCString(const char *value_str, Status &error) {
+  if (GetCompilerType().GetTypeName().GetStringRef().contains("$G")) {
+    auto dynamic_value = new ValueObjectDynamicValue(*this, eNoDynamicValues);
+    dynamic_value->UpdateDynamicType();
+  }
+
   error.Clear();
   if (GetIsConstant()) {
     error = Status::FromErrorString("Cannot change the value of a constant");
@@ -1840,6 +1857,11 @@ bool ValueObject::IsRuntimeSupportValue() {
 }
 
 bool ValueObject::IsNilReference() {
+  ConstString match("^std[.]core::Enum\\$Option<.+>( \\*)?$");
+  RegularExpression regex(match.GetStringRef());
+  if (regex.Execute(GetTypeName().AsCString(nullptr))) {
+    return false;
+  }
   if (Language *language = Language::FindPlugin(GetObjectRuntimeLanguage())) {
     return language->IsNilReference(*this);
   }
@@ -2355,6 +2377,7 @@ ValueObjectSP ValueObject::GetValueForExpressionPath_Impl(
   llvm::StringRef remainder = expression;
 
   while (true) {
+    remainder = remainder.trim();
     llvm::StringRef temp_expression = remainder;
 
     CompilerType root_compiler_type = root->GetCompilerType();
@@ -2523,6 +2546,56 @@ ValueObjectSP ValueObject::GetValueForExpressionPath_Impl(
       // If this was an empty expression it would have been caught by the if
       // above.
       assert(!bracket_expr.empty());
+
+      bracket_expr = bracket_expr.trim();
+
+      if (bracket_expr.contains("..")) {
+        // handling Cangjie Array slice and except VArray.
+        ConstString match("(.+[.]|^)(VArray)<.+>$");
+        RegularExpression regex(match.GetStringRef());
+        if (regex.Execute(root->GetTypeName().AsCString(nullptr))) {
+          return nullptr;
+        }
+        llvm::StringRef sleft, sright;
+        uint32_t low_index, high_index;
+        std::tie(sleft, sright) = bracket_expr.split("..");
+        if (sleft.getAsInteger(0, low_index)) {
+          if (sleft.empty()) {
+            low_index = 0;
+          } else {
+            low_index = UINT32_MAX;
+          }
+        }
+
+        if (sright.getAsInteger(0, high_index)) {
+          if (sright.empty()) {
+            high_index = UINT32_MAX;
+          } else {
+            high_index = 0;
+          }
+        }
+
+        if (low_index > high_index) {
+          low_index = UINT32_MAX;
+          high_index = UINT32_MAX;
+        }
+
+        if (low_index == 0 && high_index == 0) {
+          low_index = UINT32_MAX - 1;
+        }
+
+        if (root->HasSyntheticValue()) {
+            root = root->GetSyntheticValue();
+        }
+
+        root = root->GetChildAtIndex(high_index * (UINT32_MAX + 1ULL) + low_index, true);
+        if (!root) {
+          return nullptr;
+        } else {
+          remainder = temp_expression.substr(close_bracket_position + 1); // skip ]
+          continue;
+        }
+      }
 
       if (!bracket_expr.contains('-')) {
         // if no separator, this is of the form [N].  Note that this cannot be
@@ -3887,4 +3960,115 @@ ValueImpl::GetSP(Process::StopLocker &stop_locker,
     value_sp->SetName(m_name);
 
   return value_sp;
+}
+
+bool ValueObject::GetCangjieDynamicType(
+  TypeAndOrName &class_type_or_name, bool should_update, bool should_check_parent) {
+  if (IsCangjieGenericType()) {
+    return true;
+  }
+  auto size = GetCompilerType().GetByteSize(nullptr);
+  // do not find dynamicType if compilerType's size less than 8 byte.
+  // for interfaces, dynamic type lookup is mandatory, regardless of size.
+  if (!size || *size < 8) {
+    return false;
+  }
+  Log *log = GetLog(LLDBLog::Expressions);
+  ConstString match("^std[.]core::(Enum\\$)?Option<.+>( \\*)?$|(.+)?E2\\$");
+  RegularExpression regex(match.GetStringRef());
+  if (regex.Execute(GetTypeName().AsCString(nullptr))) {
+    return false;
+  }
+  auto type_class = GetCompilerType().GetTypeClass() == lldb::eTypeClassTypedef ?
+                    GetCompilerType().GetTypedefedType().GetTypeClass() :
+                    GetCompilerType().GetTypeClass();
+  if (type_class == lldb::eTypeClassBuiltin) {
+    return false;
+  }
+
+  if (should_check_parent) {
+    if (GetParent() && GetParent()->GetAddressOf().address == GetAddressOf().address) {
+      return false;
+    }
+  }
+  if (type_class != lldb::eTypeClassClass) {
+    return false;
+  }
+  Status error;
+  uint64_t type_addr = 0;
+  class_type_or_name.Clear();
+  auto target = GetTargetSP();
+  target->ReadMemory(Address(this->GetAddressOf().address), &type_addr, sizeof(uint64_t), error);
+  if (error.Fail()) {
+    return false;
+  }
+  target->ReadMemory(Address(type_addr), &type_addr, sizeof(uint64_t), error);
+  if (error.Fail()) {
+    return false;
+  }
+  // max type_name length is 128.
+  char type_name[128];
+  target->ReadMemory(Address(type_addr), &type_name, 128, error);
+  if (error.Fail()) {
+    return false;
+  }
+
+  std::string dynamic_name(type_name);
+  auto pos = dynamic_name.find(":");
+  while (pos != std::string::npos) {
+    dynamic_name.replace(pos, 1, "::");
+    // "::" size is 2.
+    pos = dynamic_name.find(":", pos + 2);
+  }
+  pos = dynamic_name.find("/");
+  while (pos != std::string::npos) {
+    dynamic_name.replace(pos, 1, "::");
+    pos = dynamic_name.find("/", pos + 2);  // size of "::" is 2
+  }
+  bool is_ti_type = false;
+  if (!GetTypeName().GetStringRef().contains("E1$")) {
+    if (dynamic_name != GetTypeName().AsCString(nullptr)) {
+      is_ti_type = true;
+    }
+  }
+  TypeQuery query(dynamic_name, TypeQueryOptions::e_exact_match |
+                                    TypeQueryOptions::e_find_one);
+  TypeResults results;
+  target->GetImages().FindTypes(nullptr, query, results);
+  TypeSP type_sp = results.GetFirstType();
+  if (type_sp != nullptr) {
+    class_type_or_name.SetTypeSP(type_sp);
+    class_type_or_name.SetName(type_sp->GetFullCompilerType().GetTypeName().AsCString(nullptr));
+    return true;
+  }
+  if (is_ti_type) {
+    has_typeinfo = true;
+    return true;
+  }
+  LLDB_LOGF(log, "Can not found dynamic type with variable name %s", this->GetName().AsCString(nullptr));
+  return false;
+}
+
+bool ValueObject::IsCangjieGenericType() {
+  if (GetTypeName().GetStringRef().contains("$G") ||
+      GetTypeName().GetStringRef().contains("Interface$")) {
+    return true;
+  }
+  if (GetCompilerType().GetTypeClass() ==lldb::eTypeClassTypedef) {
+    return GetCompilerType().GetTypedefedType().GetTypeName().GetStringRef().contains("Interface$");
+  }
+  return has_typeinfo;
+}
+
+bool ValueObject::IsCangjieDynamicType() {
+  TypeAndOrName class_type_or_name;
+  return GetCangjieDynamicType(class_type_or_name, false);
+}
+
+bool ValueObject::IsGenericValueType() {
+  if (IsCangjieGenericType()) {
+    GetDynamicType();
+    return is_generic_value_type;
+  }
+  return false;
 }

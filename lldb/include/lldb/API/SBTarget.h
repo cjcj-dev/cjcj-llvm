@@ -25,6 +25,9 @@
 #include "lldb/API/SBWatchpoint.h"
 #include "lldb/API/SBWatchpointOptions.h"
 
+#include <string>
+#include <vector>
+
 namespace lldb_private {
 namespace python {
 class SWIGBridge;
@@ -1053,6 +1056,7 @@ protected:
   friend class SBFrame;
   friend class SBFunction;
   friend class SBInstruction;
+  friend class SBMixedArkTSDebugger;
   friend class SBModule;
   friend class SBModuleSpec;
   friend class SBPlatform;

@@ -252,6 +252,11 @@ Status TargetList::CreateTargetInternal(Debugger &debugger,
   LLDB_SCOPED_TIMERF("TargetList::CreateTarget (file = '%s', arch = '%s')",
                      user_exe_path.str().c_str(),
                      specified_arch.GetArchitectureName());
+
+#if defined(__APPLE__)
+  debugger.SetPropertyValue(NULL, eVarSetOperationAssign, "target.env-vars",
+                            "LLDB_DEBUGSERVER_EXTRA_ARG_1=--unmask-signals");
+#endif
   Status error;
   const bool is_dummy_target = false;
 

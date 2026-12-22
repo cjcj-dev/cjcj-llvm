@@ -43,6 +43,7 @@
 #include "lldb/ValueObject/ValueObjectConstResult.h"
 #include "lldb/lldb-enumerations.h"
 #include "llvm/BinaryFormat/Dwarf.h"
+#include "lldb/Target/CJThread.h"
 
 using namespace lldb_private;
 
@@ -212,6 +213,17 @@ UserExpression::Evaluate(ExecutionContext &exe_ctx,
         "memory.",
         StateAsCString(process->GetState())));
     return lldb::eExpressionSetupError;
+  }
+  auto thread = exe_ctx.GetThreadPtr();
+  lldb::CJThreadSP old_cjthread = process->GetBindCJThread();
+  lldb::CJThreadSP new_cjthread = process->FindCJThreadByOSThreadID(thread->GetID(), false);
+  if (old_cjthread != new_cjthread) {
+    if (old_cjthread) {
+      old_cjthread->UnBindCJThreadToOSThread(*process);
+    }
+    if (new_cjthread) {
+      new_cjthread->BindCJThreadToOSThread(*process);
+    }
   }
 
   // Explicitly force the IR interpreter to evaluate the expression when the
@@ -411,6 +423,22 @@ UserExpression::Evaluate(ExecutionContext &exe_ctx,
     return lldb::eExpressionInterrupted;
   }
 
+  if (result_valobj_sp.get() == nullptr) {
+    result_valobj_sp = ValueObjectConstResult::Create(
+        exe_ctx.GetBestExecutionContextScope(), std::move(error));
+  }
+
+  if (result_valobj_sp->IsPointerType()) {
+    Status err;
+    auto name = result_valobj_sp->GetName();
+    bool is_option_enum = result_valobj_sp->GetTypeName().GetStringRef().contains("E2$");
+    result_valobj_sp = result_valobj_sp->Dereference(err);
+    if (err.Fail()) {
+      return lldb::eExpressionSetupError;
+    }
+    result_valobj_sp->SetIsOptionlikeReference(is_option_enum);
+    result_valobj_sp->SetName(name);
+  }
   if (error.Fail())
     set_error(std::move(error));
   return execution_results;

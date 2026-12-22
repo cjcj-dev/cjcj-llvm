@@ -347,7 +347,7 @@ let Definition = "thread", Path = "target.process.thread" in {
     Desc<"If true, when step-in/step-out/step-over leave the current frame, they will continue to step out till they come to a function with debug information. Passing a frame argument to step-out will override this option.">;
   def StepAvoidRegex: Property<"step-avoid-regexp", "Regex">,
     Global,
-    DefaultStringValue<"^std::">,
+    DefaultStringValue<"^(compress|crypto|encoding|net|serialization|std)[.][a-z]+::">,
     Desc<"A regular expression defining functions step-in won't stop in.">;
   def StepAvoidLibraries: Property<"step-avoid-libraries", "FileSpecList">,
     Global,

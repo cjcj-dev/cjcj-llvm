@@ -14,8 +14,12 @@ lldb_tablegen(TargetProperties.json -dump-json
 add_lldb_library(lldbTarget
   ABI.cpp
   AssertFrameRecognizer.cpp
+  CJRegisterContext.cpp
+  CJThread.cpp
   DynamicRegisterInfo.cpp
   CoreFileMemoryRanges.cpp
+  MixedDebugger.cpp
+  MixedArkTSDebugger.cpp
   ExecutionContext.cpp
   InstrumentationRuntime.cpp
   InstrumentationRuntimeStopInfo.cpp

@@ -185,6 +185,10 @@ void DynamicLoaderPOSIXDYLD::DidLaunch() {
     }
 
     LoadVDSO();
+    ModuleSP interpreter = m_interpreter_module.lock();
+    if (interpreter) {
+      module_list.Append(interpreter);
+    }
     m_process->GetTarget().ModulesDidLoad(module_list);
   }
 }

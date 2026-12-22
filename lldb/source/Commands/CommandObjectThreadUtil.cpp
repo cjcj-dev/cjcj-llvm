@@ -11,6 +11,7 @@
 #include "lldb/Interpreter/CommandReturnObject.h"
 #include "lldb/Target/Process.h"
 #include "lldb/Target/Thread.h"
+#include "lldb/Target/CJThread.h"
 
 using namespace lldb;
 using namespace lldb_private;
@@ -18,18 +19,28 @@ using namespace llvm;
 
 CommandObjectIterateOverThreads::CommandObjectIterateOverThreads(
     CommandInterpreter &interpreter, const char *name, const char *help,
-    const char *syntax, uint32_t flags)
+    const char *syntax, uint32_t flags, bool use_cjthread)
     : CommandObjectParsed(interpreter, name, help, syntax, flags) {
   // These commands all take thread ID's as arguments.
   AddSimpleArgumentList(eArgTypeThreadIndex, eArgRepeatStar);
+  m_use_cjthread = use_cjthread;
 }
 
 CommandObjectMultipleThreads::CommandObjectMultipleThreads(
     CommandInterpreter &interpreter, const char *name, const char *help,
-    const char *syntax, uint32_t flags)
+    const char *syntax, uint32_t flags, bool use_cjthread)
     : CommandObjectParsed(interpreter, name, help, syntax, flags) {
   // These commands all take thread ID's as arguments.
   AddSimpleArgumentList(eArgTypeThreadIndex, eArgRepeatStar);
+  m_use_cjthread = use_cjthread;
+}
+
+ThreadList &CommandObjectIterateOverThreads::getTargetThreadList() {
+  Process *process = m_exe_ctx.GetProcessPtr();
+  if (m_use_cjthread)
+    return process->GetCJThreadList();
+  else
+    return process->GetThreadList();
 }
 
 void CommandObjectIterateOverThreads::DoExecute(Args &command,
@@ -40,6 +51,16 @@ void CommandObjectIterateOverThreads::DoExecute(Args &command,
   m_unique_stacks = false;
 
   if (command.GetArgumentCount() == 0) {
+    if (m_use_cjthread) {
+      // this should be optimized using m_exe_ctx, but currently
+      // the execution context does not track the selected cjthread.
+      Process *process = m_exe_ctx.GetProcessPtr();
+      ThreadSP thread =
+          process ? process->GetCJThreadList().GetSelectedThread() : ThreadSP();
+      if (thread)
+        HandleOneThread(thread->GetID(), result);
+      return;
+    }
     Thread *thread = m_exe_ctx.GetThreadPtr();
     if (thread)
       HandleOneThread(thread->GetID(), result);
@@ -57,14 +78,17 @@ void CommandObjectIterateOverThreads::DoExecute(Args &command,
   if (all_threads || m_unique_stacks) {
     Process *process = m_exe_ctx.GetProcessPtr();
 
-    for (ThreadSP thread_sp : process->Threads())
-      tids.push_back(thread_sp->GetID());
+    if (m_use_cjthread)
+      for (ThreadSP thread_sp : process->CJThreads())
+        tids.push_back(thread_sp->GetID());
+    else
+      for (ThreadSP thread_sp : process->Threads())
+        tids.push_back(thread_sp->GetID());
   } else {
     const size_t num_args = command.GetArgumentCount();
-    Process *process = m_exe_ctx.GetProcessPtr();
 
     std::lock_guard<std::recursive_mutex> guard(
-        process->GetThreadList().GetMutex());
+        getTargetThreadList().GetMutex());
 
     for (size_t i = 0; i < num_args; i++) {
       uint32_t thread_idx;
@@ -74,8 +98,7 @@ void CommandObjectIterateOverThreads::DoExecute(Args &command,
         return;
       }
 
-      ThreadSP thread =
-          process->GetThreadList().FindThreadByIndexID(thread_idx);
+      ThreadSP thread = getTargetThreadList().FindThreadByIndexID(thread_idx);
 
       if (!thread) {
         result.AppendErrorWithFormat("no thread with index: \"%s\"",
@@ -98,12 +121,14 @@ void CommandObjectIterateOverThreads::DoExecute(Args &command,
 
     // Write the thread id's and unique call stacks to the output stream
     Stream &strm = result.GetOutputStream();
-    Process *process = m_exe_ctx.GetProcessPtr();
     for (const UniqueStack &stack : unique_stacks) {
       // List the common thread ID's
       const std::vector<uint32_t> &thread_index_ids =
           stack.GetUniqueThreadIndexIDs();
-      strm.Format("{0} thread(s) ", thread_index_ids.size());
+      if (m_use_cjthread)
+        strm.Format("{0} cangjie thread(s) ", thread_index_ids.size());
+      else
+        strm.Format("{0} thread(s) ", thread_index_ids.size());
       for (const uint32_t &thread_index_id : thread_index_ids) {
         strm.Format("#{0} ", thread_index_id);
       }
@@ -111,8 +136,8 @@ void CommandObjectIterateOverThreads::DoExecute(Args &command,
 
       // List the shared call stack for this set of threads
       uint32_t representative_thread_id = stack.GetRepresentativeThread();
-      ThreadSP thread = process->GetThreadList().FindThreadByIndexID(
-          representative_thread_id);
+      ThreadSP thread = getTargetThreadList().FindThreadByIndexID(
+            representative_thread_id);
       if (!HandleOneThread(thread->GetID(), result)) {
         return;
       }
@@ -135,8 +160,7 @@ bool CommandObjectIterateOverThreads::BucketThread(
     lldb::tid_t tid, std::set<UniqueStack> &unique_stacks,
     CommandReturnObject &result) {
   // Grab the corresponding thread for the given thread id.
-  Process *process = m_exe_ctx.GetProcessPtr();
-  Thread *thread = process->GetThreadList().FindThreadByID(tid).get();
+  Thread *thread = getTargetThreadList().FindThreadByID(tid).get();
   if (thread == nullptr) {
     result.AppendErrorWithFormatv("Failed to process thread #{0}.\n", tid);
     return false;
@@ -166,6 +190,14 @@ bool CommandObjectIterateOverThreads::BucketThread(
   return true;
 }
 
+ThreadList &CommandObjectMultipleThreads::getTargetThreadList() {
+  Process *process = m_exe_ctx.GetProcessPtr();
+  if (m_use_cjthread)
+    return process->GetCJThreadList();
+  else
+    return process->GetThreadList();
+}
+
 void CommandObjectMultipleThreads::DoExecute(Args &command,
                                              CommandReturnObject &result) {
   Process &process = m_exe_ctx.GetProcessRef();
@@ -174,11 +206,15 @@ void CommandObjectMultipleThreads::DoExecute(Args &command,
   const size_t num_args = command.GetArgumentCount();
 
   std::lock_guard<std::recursive_mutex> guard(
-      process.GetThreadList().GetMutex());
+      getTargetThreadList().GetMutex());
 
   if (num_args > 0 && ::strcmp(command.GetArgumentAtIndex(0), "all") == 0) {
-    for (ThreadSP thread_sp : process.Threads())
-      tids.push_back(thread_sp->GetID());
+    if (m_use_cjthread)
+      for (ThreadSP thread_sp : process.CJThreads())
+        tids.push_back(thread_sp->GetID());
+    else
+      for (ThreadSP thread_sp : process.Threads())
+        tids.push_back(thread_sp->GetID());
   } else {
     if (num_args == 0) {
       Thread &thread = m_exe_ctx.GetThreadRef();
@@ -193,7 +229,7 @@ void CommandObjectMultipleThreads::DoExecute(Args &command,
         return;
       }
 
-      ThreadSP thread = process.GetThreadList().FindThreadByIndexID(thread_idx);
+      ThreadSP thread = getTargetThreadList().FindThreadByIndexID(thread_idx);
 
       if (!thread) {
         result.AppendErrorWithFormat("no thread with index: \"%s\"",

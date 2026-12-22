@@ -2106,6 +2106,18 @@ let Command = "thread backtrace" in {
              "ID 0 is the base unwinder, 1+ are synthetic providers.">;
 }
 
+let Command = "cjthread backtrace" in {
+  def cjthread_backtrace_count : Option<"count", "c">, Group<1>, Arg<"Count">,
+  Desc<"How many frames to display">;
+  def cjthread_backtrace_start : Option<"start", "s">, Group<1>,
+  Arg<"FrameIndex">, Desc<"Frame in which to start the backtrace">;
+}
+
+let Command = "cjthread list" in {
+  def cjthread_list_state : Option<"state", "s">, Group<1>, Arg<"None">,
+  Desc<"Filter cjthreads by state. Valid values: idle (0), ready (1), running (2), pending (3), syscall (4).">;
+}
+
 let Command = "thread step scope" in {
   def thread_step_scope_step_in_avoids_no_debug
       : Option<"step-in-avoids-no-debug", "a">,

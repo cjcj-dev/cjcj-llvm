@@ -423,6 +423,19 @@ lldb::tid_t Breakpoint::GetThreadID() const {
   return m_options.GetThreadSpecNoCreate()->GetTID();
 }
 
+void Breakpoint::SetCJThreadID(lldb::tid_t thread_id) {
+  if (m_options.GetCJThreadID() == thread_id) {
+    return;
+  }
+
+  m_options.SetCJThreadID(thread_id);
+  SendBreakpointChangedEvent(eBreakpointEventTypeThreadChanged);
+}
+
+lldb::tid_t Breakpoint::GetCJThreadID() const {
+  return m_options.GetCJThreadID();
+}
+
 void Breakpoint::SetThreadIndex(uint32_t index) {
   if (m_options.GetThreadSpec()->GetIndex() == index)
     return;
@@ -600,7 +613,7 @@ void Breakpoint::ModulesChanged(ModuleList &module_list, bool load,
         // address that we haven't resolved to a section yet.  So we'll have to
         // look in all the new modules to resolve this location. Otherwise, if
         // it was set in this module, re-resolve it here.
-        if (section_sp && section_sp->GetModule() == module_sp) {
+        if (!section_sp || section_sp->GetModule() == module_sp) {
           if (!seen)
             seen = true;
 

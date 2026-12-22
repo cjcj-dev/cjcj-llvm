@@ -1362,6 +1362,7 @@ public:
   GetProviderChainIds() const {
     return m_provider_chain_ids;
   }
+  virtual bool IsSynthetic() const { return false; }
 
 protected:
   friend class ThreadPlan;

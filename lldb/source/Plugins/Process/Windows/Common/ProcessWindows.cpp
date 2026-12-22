@@ -381,6 +381,12 @@ void ProcessWindows::RefreshStateAfterStop() {
       return;
     }
 
+    // If an internal breakpoint has been set stopinfo.
+    // And we can not find any watchpoint here. We should return.
+    if (site && site->ValidForThisThread(*stop_thread)) {
+      return;
+    }
+
     LLDB_LOG(log, "single stepping thread {0}", stop_thread->GetID());
     stop_info = StopInfo::CreateStopReasonToTrace(*stop_thread);
     stop_thread->SetStopInfo(stop_info);

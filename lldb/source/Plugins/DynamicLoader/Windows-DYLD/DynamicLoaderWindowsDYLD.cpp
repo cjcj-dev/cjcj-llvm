@@ -195,7 +195,7 @@ ThreadPlanSP
 DynamicLoaderWindowsDYLD::GetStepThroughTrampolinePlan(Thread &thread,
                                                        bool stop) {
   auto arch = m_process->GetTarget().GetArchitecture();
-  if (arch.GetMachine() != llvm::Triple::x86) {
+  if (arch.GetMachine() != llvm::Triple::x86 && arch.GetMachine() != llvm::Triple::x86_64) {
     return ThreadPlanSP();
   }
 
@@ -230,9 +230,13 @@ DynamicLoaderWindowsDYLD::GetStepThroughTrampolinePlan(Thread &thread,
 
   const char *first_mnemonic = first_insn->GetMnemonic(&exe_ctx);
   const char *second_mnemonic = second_insn->GetMnemonic(&exe_ctx);
+  // Cangjie: MinGW/x64 import thunks also use jmpq/jmp and int3 padding.
   if (!first_mnemonic || !second_mnemonic ||
-      strcmp(first_mnemonic, "jmpl") != 0 ||
-      strcmp(second_mnemonic, "nop") != 0)
+      (strcmp(first_mnemonic, "jmpl") != 0 &&
+       strcmp(first_mnemonic, "jmpq") != 0 &&
+       strcmp(first_mnemonic, "jmp") != 0) ||
+      (strcmp(second_mnemonic, "nop") != 0 &&
+       strcmp(second_mnemonic, "int3") != 0))
     return ThreadPlanSP();
 
   assert(first_insn->DoesBranch() && !second_insn->DoesBranch());

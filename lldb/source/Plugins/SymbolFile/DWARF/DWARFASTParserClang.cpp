@@ -2145,9 +2145,16 @@ bool DWARFASTParserClang::ParseTemplateDIE(
   return false;
 }
 
+static bool ShouldParseCjTemplateParameterInfos(void) {
+  /* Cangjie has no template parameter infos. */
+  return false;
+}
+
 bool DWARFASTParserClang::ParseTemplateParameterInfos(
     const DWARFDIE &parent_die,
     TypeSystemClang::TemplateParameterInfos &template_param_infos) {
+  if (!ShouldParseCjTemplateParameterInfos())
+    return false;
 
   if (!parent_die)
     return false;

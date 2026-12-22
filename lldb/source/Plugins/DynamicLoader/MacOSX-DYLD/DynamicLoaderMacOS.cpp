@@ -159,15 +159,20 @@ bool DynamicLoaderMacOS::IsFullyInitialized() {
       m_process->GetDynamicLoaderProcessState());
   if (!process_state_sp)
     return true;
-  if (process_state_sp->GetAsDictionary()->HasKey("error"))
+  StructuredData::Dictionary *dict = process_state_sp->GetAsDictionary();
+  if (!dict)
     return true;
-  if (!process_state_sp->GetAsDictionary()->HasKey("process_state string"))
+  if (dict->HasKey("error"))
     return true;
-  std::string proc_state = process_state_sp->GetAsDictionary()
-                               ->GetValueForKey("process_state string")
-                               ->GetAsString()
-                               ->GetValue()
-                               .str();
+  if (!dict->HasKey("process_state string"))
+    return true;
+  auto state_obj = dict->GetValueForKey("process_state string");
+  if (!state_obj)
+    return true;
+  StructuredData::String *state_str = state_obj->GetAsString();
+  if (!state_str)
+    return true;
+  std::string proc_state = state_str->GetValue().str();
   if (proc_state == "dyld_process_state_not_started" ||
       proc_state == "dyld_process_state_dyld_initialized" ||
       proc_state == "dyld_process_state_terminated_before_inits") {

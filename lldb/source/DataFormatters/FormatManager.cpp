@@ -187,6 +187,14 @@ void FormatManager::GetPossibleMatches(
     return;
   ScriptInterpreter *script_interpreter =
       target_sp->GetDebugger().GetScriptInterpreter();
+
+  // Skip the possible types of VArray.
+  ConstString match(R"((^(unsigned|signed) char ?\[[0-9]+\]$)|(^char32_t ?\[[0-9]+\]$))");
+  RegularExpression regex(match.GetStringRef());
+  if (regex.Execute(type_name.AsCString(nullptr))) {
+    return;
+  }
+
   if (valobj.GetBitfieldBitSize() > 0) {
     StreamString sstring;
     sstring.Format("{0}:{1}", type_name, valobj.GetBitfieldBitSize());
@@ -584,7 +592,7 @@ FormatManager::GetCandidateLanguages(lldb::LanguageType lang_type) {
   case lldb::eLanguageTypeC_plus_plus_03:
   case lldb::eLanguageTypeC_plus_plus_11:
   case lldb::eLanguageTypeC_plus_plus_14:
-    return {lldb::eLanguageTypeC_plus_plus, lldb::eLanguageTypeObjC};
+    return {lldb::eLanguageTypeC_plus_plus};
   default:
     return {lang_type};
   }

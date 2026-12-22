@@ -62,6 +62,7 @@
 #include "lldb/Target/Target.h"
 #include "lldb/Target/TargetList.h"
 #include "lldb/Target/Thread.h"
+#include "lldb/Target/CJThread.h"
 #include "lldb/Target/ThreadPlan.h"
 #include "lldb/Target/ThreadPlanBase.h"
 #include "lldb/Target/ThreadPlanCallFunction.h"
@@ -472,8 +473,8 @@ Process::Process(lldb::TargetSP target_sp, ListenerSP listener_sp,
           *this, eStateUnloaded, eStateUnloaded, "rename-this-thread")),
       m_mod_id(), m_process_unique_id(0), m_thread_index_id(0),
       m_thread_id_to_index_id_map(), m_exit_status(-1),
-      m_thread_list_real(*this), m_thread_list(*this), m_thread_plans(*this),
-      m_extended_thread_list(*this),
+      m_thread_list_real(*this), m_thread_list(*this), m_cjthread_list(*this),
+      m_thread_plans(*this), m_extended_thread_list(*this),
       m_base_direction(RunDirection::eRunForward), m_extended_thread_stop_id(0),
       m_queue_list(this), m_queue_list_stop_id(0),
       m_unix_signals_sp(unix_signals_sp), m_abi_sp(), m_process_input_reader(),
@@ -1550,6 +1551,10 @@ bool Process::IsPossibleDynamicValue(ValueObject &in_value) {
   if (in_value.IsDynamic())
     return false;
   LanguageType known_type = in_value.GetObjectRuntimeLanguage();
+
+  if (in_value.IsCangjieDynamicType()) {
+    return true;
+  }
 
   if (known_type != eLanguageTypeUnknown && known_type != eLanguageTypeC) {
     LanguageRuntime *runtime = GetLanguageRuntime(known_type);
@@ -4007,6 +4012,12 @@ bool Process::ShouldBroadcastEvent(Event *event_ptr) {
 
     m_stdio_communication.SynchronizeWithReadThread();
     RefreshStateAfterStop();
+    /* update cjthread list */
+    m_cjthread_list.Clear();
+    m_cjthreadlist_state = CJThreadListState::WaitRefresh;
+    Status error;
+    RefreshCJThreadList(error);
+
     if (ProcessEventData::GetInterruptedFromEvent(event_ptr)) {
       LLDB_LOGF(log,
                 "Process::ShouldBroadcastEvent (%p) stopped due to an "
@@ -4721,6 +4732,20 @@ void Process::ProcessEventData::DoOnRemoval(Event *event_ptr) {
       if (process_sp->GetTarget().RunStopHooks())
         SetRestarted(true);
     }
+  }
+
+  lldb::tid_t selected_thread_id = process_sp->GetThreadList().GetSelectedThread()->GetID();
+  lldb::CJThreadSP old_cjthread = process_sp->GetBindCJThread();
+  if (old_cjthread && old_cjthread->GetHostThreadID() == selected_thread_id) {
+    return;
+  }
+  if (old_cjthread) {
+    old_cjthread->UnBindCJThreadToOSThread(*process_sp);
+  }
+  lldb::CJThreadSP new_cjthread = process_sp->FindCJThreadByOSThreadID(selected_thread_id, false);
+  if (new_cjthread) {
+    new_cjthread->BindCJThreadToOSThread(*process_sp);
+    process_sp->GetCJThreadList().SetSelectedThreadByID(new_cjthread->GetCJThreadID());
   }
 }
 
@@ -6780,6 +6805,24 @@ Status Process::WriteMemoryTags(lldb::addr_t addr, size_t len,
 
   return DoWriteMemoryTags(addr, len, tag_manager->GetAllocationTagType(),
                            *packed_tags);
+}
+
+lldb::CJThreadSP Process::FindCJThreadByOSThreadID(lldb::tid_t tid, bool can_update) {
+  Status error;
+  if (can_update) {
+    RefreshCJThreadList(error, true);
+    if (error.Fail()) {
+      return nullptr;
+    }
+  }
+  for (lldb::ThreadSP thread_sp : CJThreads()) {
+    lldb::CJThreadSP cjthread_sp = std::static_pointer_cast<CJThread>(thread_sp);
+    if (cjthread_sp != nullptr && cjthread_sp->GetHostThreadID() == tid) {
+      return cjthread_sp;
+    }
+  }
+
+  return nullptr;
 }
 
 // Create a CoreFileMemoryRange from a MemoryRegionInfo
