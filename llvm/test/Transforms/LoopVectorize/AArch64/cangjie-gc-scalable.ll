@@ -109,3 +109,49 @@ latch:
 exit:
   ret void
 }
+
+; The last address is used after the loop, so it would be extracted from a vector
+; of references.
+; CHECK-LABEL: @escaping_address(
+; CHECK-NOT: <vscale x
+; CHECK: ret ptr addrspace(1)
+define ptr addrspace(1) @escaping_address(ptr addrspace(1) noalias %dst, ptr addrspace(1) noalias %src) gc "cangjie" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %from = getelementptr inbounds i64, ptr addrspace(1) %src, i64 %i
+  %to = getelementptr inbounds i64, ptr addrspace(1) %dst, i64 %i
+  %x = load i64, ptr addrspace(1) %from, align 8
+  store i64 %x, ptr addrspace(1) %to, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, 1024
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %last = phi ptr addrspace(1) [ %to, %loop ]
+  ret ptr addrspace(1) %last
+}
+
+; CHECK-LABEL: @escaping_address_no_gc(
+; CHECK: extractelement <vscale x 2 x ptr addrspace(1)>
+; CHECK: ret ptr addrspace(1)
+define ptr addrspace(1) @escaping_address_no_gc(ptr addrspace(1) noalias %dst, ptr addrspace(1) noalias %src) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %from = getelementptr inbounds i64, ptr addrspace(1) %src, i64 %i
+  %to = getelementptr inbounds i64, ptr addrspace(1) %dst, i64 %i
+  %x = load i64, ptr addrspace(1) %from, align 8
+  store i64 %x, ptr addrspace(1) %to, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, 1024
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %last = phi ptr addrspace(1) [ %to, %loop ]
+  ret ptr addrspace(1) %last
+}

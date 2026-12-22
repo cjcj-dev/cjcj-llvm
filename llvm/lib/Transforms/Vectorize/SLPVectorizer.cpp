@@ -7220,6 +7220,11 @@ static bool isMaskedLoadCompress(
     unsigned &InterleaveFactor, SmallVectorImpl<int> &CompressMask,
     VectorType *&LoadVecTy) {
   InterleaveFactor = 0;
+  // Even a plain wide load also reads the gaps between the scalars. The GC
+  // lowering would treat what it finds there as references.
+  if (isUnsupportedCangjieMaskedAccess(cast<LoadInst>(VL.front()),
+                                       /*IsGather=*/false))
+    return false;
   Type *ScalarTy = VL.front()->getType();
   const size_t Sz = VL.size();
   auto *VecTy = cast<VectorType>(getWidenedType(ScalarTy, Sz));
@@ -7265,9 +7270,8 @@ static bool isMaskedLoadCompress(
       Ptr0, LoadVecTy, CommonAlignment, DL,
       cast<LoadInst>(Order.empty() ? VL.back() : VL[Order.back()]), &AC, &DT,
       &TLI);
-  if (IsMasked && (isUnsupportedCangjieMaskedAccess(LI, /*IsGather=*/false) ||
-                   !TTI.isLegalMaskedLoad(LoadVecTy, CommonAlignment,
-                                          LI->getPointerAddressSpace())))
+  if (IsMasked && !TTI.isLegalMaskedLoad(LoadVecTy, CommonAlignment,
+                                         LI->getPointerAddressSpace()))
     return false;
   // TODO: perform the analysis of each scalar load for better
   // safe-load-unconditionally analysis.
@@ -7468,6 +7472,9 @@ bool BoUpSLP::analyzeConstantStrideCandidate(
     const ArrayRef<Value *> PointerOps, Type *ScalarTy, Align Alignment,
     const SmallVectorImpl<unsigned> &SortedIndices, const int64_t Diff,
     Value *Ptr0, StridedPtrInfo &SPtrInfo) const {
+  // This can widen the scalars to integers, so check their original type.
+  if (F->hasCangjieGC() && containsGCPtrType(ScalarTy))
+    return false;
   const size_t Sz = PointerOps.size();
   SmallVector<int64_t> SortedOffsetsFromBase(Sz);
   // Go through `PointerOps` in sorted order and record offsets from
@@ -7569,6 +7576,9 @@ bool BoUpSLP::analyzeRtStrideCandidate(ArrayRef<Value *> PointerOps,
                                        SmallVectorImpl<unsigned> &SortedIndices,
                                        StridedPtrInfo &SPtrInfo,
                                        bool IsLoad) const {
+  // This can widen the scalars to integers, so check their original type.
+  if (F->hasCangjieGC() && containsGCPtrType(BaseTy))
+    return false;
   // If each value in `PointerOps` is of the form `%x + Offset` where `Offset`
   // is constant, we partition `PointerOps` sequence into subsequences of
   // pointers with the same offset. For each offset we record values from
@@ -15431,6 +15441,8 @@ void BoUpSLP::transformNodes() {
       // Check if profitable to represent consecutive load + reverse as strided
       // load with stride -1.
       if (!E.ReorderIndices.empty() && isReverseOrder(E.ReorderIndices) &&
+          !isUnsupportedCangjieMaskedAccess(E.getMainOp(),
+                                            /*IsGather=*/false) &&
           TTI->isLegalStridedLoadStore(VecTy, CommonAlignment)) {
         SmallVector<int> Mask;
         inversePermutation(E.ReorderIndices, Mask);
@@ -15472,6 +15484,8 @@ void BoUpSLP::transformNodes() {
       // Check if profitable to represent consecutive load + reverse as strided
       // load with stride -1.
       if (!E.ReorderIndices.empty() && isReverseOrder(E.ReorderIndices) &&
+          !isUnsupportedCangjieMaskedAccess(E.getMainOp(),
+                                            /*IsGather=*/false) &&
           TTI->isLegalStridedLoadStore(VecTy, CommonAlignment)) {
         SmallVector<int> Mask;
         inversePermutation(E.ReorderIndices, Mask);

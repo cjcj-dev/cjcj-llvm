@@ -31,6 +31,22 @@ bool VNCoercion::canCoerceMustAliasedValueToLoad(Value *StoredVal, Type *LoadTy,
   if (StoredTy == LoadTy)
     return true;
 
+  // Don't coerce non-integral pointers to integers or vice versa. Different
+  // types of such pointers, like <1 x ptr> and ptr, would also be converted
+  // through integers.
+  bool StoredNI = isNonIntegralOrGCPointer(StoredTy, *F);
+  bool LoadNI = isNonIntegralOrGCPointer(LoadTy, *F);
+  if (StoredNI && LoadNI)
+    return false;
+  if (StoredNI != LoadNI) {
+    // As a special case, allow coercion of memset used to initialize
+    // an array w/null.  Despite non-integral pointers not generally having a
+    // specific bit pattern, we do assume null is zero.
+    auto *C = dyn_cast<Constant>(StoredVal);
+    if (!C || !C->isNullValue())
+      return false;
+  }
+
   const DataLayout &DL = F->getDataLayout();
   TypeSize MinStoreSize = DL.getTypeSizeInBits(StoredTy);
   TypeSize LoadSize = DL.getTypeSizeInBits(LoadTy);
@@ -64,27 +80,9 @@ bool VNCoercion::canCoerceMustAliasedValueToLoad(Value *StoredVal, Type *LoadTy,
   if (!TypeSize::isKnownGE(MinStoreSize, LoadSize))
     return false;
 
-  bool StoredNI = isNonIntegralOrGCPointer(StoredTy, *F);
-  bool LoadNI = isNonIntegralOrGCPointer(LoadTy, *F);
-  // Don't coerce non-integral pointers to integers or vice versa.
-  if (StoredNI != LoadNI) {
-    // As a special case, allow coercion of memset used to initialize
-    // an array w/null.  Despite non-integral pointers not generally having a
-    // specific bit pattern, we do assume null is zero.
-    if (auto *CI = dyn_cast<Constant>(StoredVal))
-      return CI->isNullValue();
-    return false;
-  } else if (StoredNI && LoadNI &&
-             StoredTy->getPointerAddressSpace() !=
-                 LoadTy->getPointerAddressSpace()) {
-    return false;
-  }
-
-  // The implementation below uses inttoptr for vectors of unequal size; we
-  // can't allow this for non integral pointers. We could teach it to extract
-  // exact subvectors if desired.
-  if (StoredNI && (StoredTy->isScalableTy() || MinStoreSize != LoadSize))
-    return false;
+  // The special case above.
+  if (StoredNI != LoadNI)
+    return true;
 
   if (StoredTy->isTargetExtTy() || LoadTy->isTargetExtTy())
     return false;

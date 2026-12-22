@@ -119,38 +119,49 @@ static bool hasUndefSource(AnyMemTransferInst *MI) {
   return isa<AllocaInst>(Src) && Src->hasOneUse();
 }
 
-/// Return true if \p MI, which copies one pointer-sized value, may copy a
-/// reference of the Cangjie GC. An integer copy of a reference is invisible to
-/// the GC, so later passes could keep it across a safepoint, where it goes
-/// stale.
-static bool mayCopyCangjieReference(const AnyMemTransferInst &MI,
+/// Return true if bytes \p Offset to \p Offset + \p Size of a value of type
+/// \p Ty consist only of whole fields that are not Cangjie GC references. Bytes
+/// do not count as such fields, as arrays of them can hold anything.
+static bool coversOnlyNonReferences(Type *Ty, uint64_t Offset, uint64_t Size,
+                                    const DataLayout &DL) {
+  for (uint64_t End = Offset + Size; Offset < End;) {
+    Type *FieldTy = Ty;
+    APInt Rest(64, Offset);
+    while (DL.getGEPIndexForOffset(FieldTy, Rest))
+      ;
+    TypeSize FieldSize = DL.getTypeStoreSize(FieldTy);
+    if (!Rest.isZero() || FieldSize.isScalable() ||
+        FieldSize.getFixedValue() <= 1 || containsGCPtrType(FieldTy))
+      return false;
+    Offset += FieldSize.getFixedValue();
+  }
+  return true;
+}
+
+/// Return true if \p MI, which copies \p Size bytes, the size of a pointer, may
+/// copy a reference of the Cangjie GC. An integer copy of a reference is
+/// invisible to the GC, so later passes could keep it across a safepoint, where
+/// it goes stale.
+static bool mayCopyCangjieReference(const AnyMemTransferInst &MI, uint64_t Size,
                                     const DataLayout &DL) {
   if (!MI.getFunction()->hasCangjieGC())
     return false;
-  bool IsHeapAccess = false, IsNonReferenceSlot = false;
+  // Only the type of an alloca tells what its memory holds. Other pointers, in
+  // the heap or not, may point to references.
+  bool IsNonReference = false;
   for (const Value *Ptr : {MI.getRawDest(), MI.getRawSource()}) {
     const auto *AI = dyn_cast<AllocaInst>(getUnderlyingObject(Ptr));
-    if (!AI) {
-      IsHeapAccess |= isGCPointerType(Ptr->getType());
+    if (!AI)
       continue;
-    }
-    // The type of an alloca tells which of its slots hold references. Find the
-    // type of the accessed slot if possible.
     Type *Ty = AI->getAllocatedType();
     int64_t Offset;
     if (GetPointerBaseWithConstantOffset(Ptr, Offset, DL) == AI &&
-        Offset >= 0) {
-      APInt Rest(64, Offset);
-      while (DL.getGEPIndexForOffset(Ty, Rest))
-        ;
-      if (!Rest.isZero())
-        Ty = AI->getAllocatedType();
-    }
-    if (containsGCPtrType(Ty))
+        Offset >= 0 && coversOnlyNonReferences(Ty, Offset, Size, DL))
+      IsNonReference = true;
+    else if (containsGCPtrType(Ty))
       return true;
-    IsNonReferenceSlot = true;
   }
-  return IsHeapAccess && !IsNonReferenceSlot;
+  return !IsNonReference;
 }
 
 Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
@@ -200,7 +211,7 @@ Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
   if (Size > 8 || (Size&(Size-1)))
     return nullptr;  // If not 1/2/4/8 bytes, exit.
 
-  if (Size == DL.getPointerSize(1) && mayCopyCangjieReference(*MI, DL))
+  if (Size == DL.getPointerSize(1) && mayCopyCangjieReference(*MI, Size, DL))
     return nullptr;
 
   // If it is an atomic and alignment is less than the size then we will

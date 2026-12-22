@@ -109,3 +109,100 @@ define void @reference_field(ptr addrspace(1) %dst) gc "cangjie" {
   call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) align 8 %dst, ptr align 8 %field, i64 8, i1 false)
   ret void
 }
+
+; The type of a pointer argument does not tell whether its memory holds a
+; reference, even if it is not a heap pointer.
+; CHECK-LABEL: @argument_to_argument(
+; CHECK-NOT: load i64
+; CHECK: call void @llvm.memcpy.p0.p0.i64(
+; CHECK-NOT: store i64
+; CHECK: ret void
+define void @argument_to_argument(ptr noalias sret(%S) %dst, ptr noalias %src) gc "cangjie" {
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 8, i1 false)
+  ret void
+}
+
+; CHECK-LABEL: @argument_to_argument_no_gc(
+; CHECK: load i64
+; CHECK: store i64
+; CHECK: ret void
+define void @argument_to_argument_no_gc(ptr noalias sret(%S) %dst, ptr noalias %src) {
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 8, i1 false)
+  ret void
+}
+
+; The copy starts at an integer but also covers a part of the reference.
+; CHECK-LABEL: @packed_reference(
+; CHECK-NOT: store i64
+; CHECK: call void @llvm.memcpy.p1.p0.i64(
+; CHECK: ret void
+define void @packed_reference(ptr addrspace(1) %dst) gc "cangjie" {
+  %a = alloca <{ i32, ptr addrspace(1) }>, align 8
+  call void @use(ptr %a)
+  call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) align 8 %dst, ptr align 8 %a, i64 8, i1 false)
+  ret void
+}
+
+; An array of bytes can hold anything.
+; CHECK-LABEL: @bytes_to_heap(
+; CHECK-NOT: store i64
+; CHECK: call void @llvm.memcpy.p1.p0.i64(
+; CHECK: ret void
+define void @bytes_to_heap(ptr addrspace(1) %dst) gc "cangjie" {
+  %a = alloca [16 x i8], align 8
+  call void @use(ptr %a)
+  call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) align 8 %dst, ptr align 8 %a, i64 8, i1 false)
+  ret void
+}
+
+; CHECK-LABEL: @heap_to_bytes(
+; CHECK-NOT: load i64
+; CHECK: call void @llvm.memcpy.p0.p1.i64(
+; CHECK: ret void
+define void @heap_to_bytes(ptr addrspace(1) %src) gc "cangjie" {
+  %a = alloca [16 x i8], align 8
+  call void @llvm.memcpy.p0.p1.i64(ptr align 8 %a, ptr addrspace(1) align 8 %src, i64 8, i1 false)
+  call void @use(ptr %a)
+  ret void
+}
+
+; The integer slot shows that the argument does not point to a reference.
+; CHECK-LABEL: @integer_field_to_argument(
+; CHECK-NOT: @llvm.memcpy
+; CHECK: store i64 {{.*}}, ptr %dst
+; CHECK: ret void
+define void @integer_field_to_argument(ptr %dst) gc "cangjie" {
+  %a = alloca { ptr addrspace(1), i64 }, align 8
+  call void @use(ptr %a)
+  %field = getelementptr inbounds i8, ptr %a, i64 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %field, i64 8, i1 false)
+  ret void
+}
+
+; Two integers next to a reference, as in a string.
+; CHECK-LABEL: @integer_fields(
+; CHECK-NOT: @llvm.memcpy
+; CHECK: store i64 {{.*}}, ptr addrspace(1) %dst
+; CHECK: ret void
+define void @integer_fields(ptr addrspace(1) %dst) gc "cangjie" {
+  %a = alloca { ptr addrspace(1), i32, i32 }, align 8
+  call void @use(ptr %a)
+  %fields = getelementptr inbounds i8, ptr %a, i64 8
+  call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) align 8 %dst, ptr align 8 %fields, i64 8, i1 false)
+  ret void
+}
+
+; One slot is an integer, but the other one is a reference.
+; CHECK-LABEL: @integer_to_reference_field(
+; CHECK-NOT: store i64
+; CHECK: call void @llvm.memcpy.p0.p0.i64(
+; CHECK: ret void
+define void @integer_to_reference_field() gc "cangjie" {
+  %a = alloca i64, align 8
+  %b = alloca { i64, ptr addrspace(1) }, align 8
+  call void @use(ptr %a)
+  %field = getelementptr inbounds i8, ptr %b, i64 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %field, ptr align 8 %a, i64 8, i1 false)
+  call void @use(ptr %b)
+  ret void
+}

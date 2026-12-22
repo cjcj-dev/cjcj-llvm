@@ -139,9 +139,14 @@ void LoopVectorizationUtils::reportVectorization(OptimizationRemarkEmitter *ORE,
 /// widened. The GC tracks references one by one, so a late pass splits such
 /// vectors into scalars. It handles fixed-width loads, stores and shuffles, but
 /// neither calls nor scalable vectors. Addresses of loads and stores stay
-/// scalar and do not count.
-static bool needsCangjieReferenceVector(const Instruction &I) {
-  if (isa<GetElementPtrInst>(I))
+/// scalar and do not count, unless they are used after \p TheLoop: then the
+/// last address is extracted from a vector. Other users in the loop that need a
+/// vector of addresses are found on their own.
+static bool needsCangjieReferenceVector(const Instruction &I,
+                                        const Loop &TheLoop) {
+  if (isa<GetElementPtrInst>(I) && all_of(I.users(), [&](const User *U) {
+        return TheLoop.contains(cast<Instruction>(U));
+      }))
     return false;
   if (containsGCPtrType(I.getType()))
     return true;
@@ -352,8 +357,10 @@ bool VFSelectionContext::isScalableVectorizationAllowed() {
     return false;
   }
 
-  if (F.hasCangjieGC() && any_of(TheLoop->blocks(), [](BasicBlock *BB) {
-        return any_of(*BB, needsCangjieReferenceVector);
+  if (F.hasCangjieGC() && any_of(TheLoop->blocks(), [&](BasicBlock *BB) {
+        return any_of(*BB, [&](const Instruction &I) {
+          return needsCangjieReferenceVector(I, *TheLoop);
+        });
       })) {
     reportVectorizationInfo(
         "Scalable vectorization is not supported for Cangjie GC references",

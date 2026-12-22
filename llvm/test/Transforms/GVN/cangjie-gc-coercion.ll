@@ -50,3 +50,55 @@ define ptr addrspace(1) @int_to_reference_no_gc(ptr %p, i64 %x) {
   %v = load ptr addrspace(1), ptr %p, align 8
   ret ptr addrspace(1) %v
 }
+
+; CHECK-LABEL: @scalable_int_to_reference(
+; CHECK-NOT: inttoptr
+; CHECK: load <vscale x 2 x ptr addrspace(1)>
+define <vscale x 2 x ptr addrspace(1)> @scalable_int_to_reference(ptr %p, <vscale x 2 x i64> %x) gc "cangjie" {
+  store <vscale x 2 x i64> %x, ptr %p, align 16
+  %v = load <vscale x 2 x ptr addrspace(1)>, ptr %p, align 16
+  ret <vscale x 2 x ptr addrspace(1)> %v
+}
+
+; CHECK-LABEL: @scalable_reference_to_int(
+; CHECK-NOT: ptrtoint
+; CHECK: load <vscale x 2 x i64>
+define <vscale x 2 x i64> @scalable_reference_to_int(ptr %p, <vscale x 2 x ptr addrspace(1)> %x) gc "cangjie" {
+  store <vscale x 2 x ptr addrspace(1)> %x, ptr %p, align 16
+  %v = load <vscale x 2 x i64>, ptr %p, align 16
+  ret <vscale x 2 x i64> %v
+}
+
+; CHECK-LABEL: @scalable_int_to_reference_no_gc(
+; CHECK: inttoptr <vscale x 2 x i64> %x to <vscale x 2 x ptr addrspace(1)>
+; CHECK-NOT: load
+define <vscale x 2 x ptr addrspace(1)> @scalable_int_to_reference_no_gc(ptr %p, <vscale x 2 x i64> %x) {
+  store <vscale x 2 x i64> %x, ptr %p, align 16
+  %v = load <vscale x 2 x ptr addrspace(1)>, ptr %p, align 16
+  ret <vscale x 2 x ptr addrspace(1)> %v
+}
+
+; A vector of one reference would be converted to a reference through an integer.
+; CHECK-LABEL: @vector_to_reference(
+; CHECK-NOT: ptrtoint
+; CHECK-NOT: inttoptr
+; CHECK: load ptr addrspace(1), ptr %p
+; CHECK-NOT: ptrtoint
+; CHECK-NOT: inttoptr
+; CHECK: ret ptr addrspace(1)
+define ptr addrspace(1) @vector_to_reference(ptr %p, <1 x ptr addrspace(1)> %x, <1 x ptr addrspace(1)> %y, i1 %c) gc "cangjie" {
+entry:
+  br i1 %c, label %then, label %else
+
+then:
+  store <1 x ptr addrspace(1)> %x, ptr %p, align 8
+  br label %join
+
+else:
+  store <1 x ptr addrspace(1)> %y, ptr %p, align 8
+  br label %join
+
+join:
+  %v = load ptr addrspace(1), ptr %p, align 8
+  ret ptr addrspace(1) %v
+}
