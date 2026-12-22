@@ -1266,8 +1266,24 @@ AArch64FrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
       MF, FI, FrameReg,
       /*PreferFP=*/
       MF.getFunction().hasFnAttribute(Attribute::SanitizeHWAddress) ||
-          MF.getFunction().hasFnAttribute(Attribute::SanitizeMemTag),
+          MF.getFunction().hasFnAttribute(Attribute::SanitizeMemTag) ||
+          MF.getFunction().hasCangjieGC(),
       /*ForSimm=*/false);
+}
+
+StackOffset
+AArch64FrameLowering::getFrameIndexRefForCJ(const MachineFunction &MF, int FI,
+                                            Register &FrameReg) const {
+  // Cangjie stack maps carry no base register. The runtime adds every slot and
+  // callee-save offset to x29.
+  StackOffset Offset = resolveFrameIndexReference(
+      MF, FI, FrameReg, /*PreferFP=*/true, /*ForSimm=*/false);
+  // Scalable objects between x29 and the slot leave no fixed FP offset.
+  // Realigned frames are rejected when the stack map is recorded.
+  if (hasFP(MF) && FrameReg != AArch64::FP &&
+      !MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
+    report_fatal_error("Cangjie stackmap slot is not addressable from x29");
+  return Offset;
 }
 
 StackOffset
@@ -1704,7 +1720,7 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
   assert((!produceCompactUnwindFrame(AFL, MF) ||
           CC == CallingConv::PreserveMost || CC == CallingConv::PreserveAll ||
           CC == CallingConv::CXX_FAST_TLS || CC == CallingConv::Win64 ||
-          (Count & 1) == 0) &&
+          CC == CallingConv::CangjieGC || (Count & 1) == 0) &&
          "Odd number of callee-saved regs to spill!");
   int ByteOffset = AFI->getCalleeSavedStackSize();
   int StackFillDir = -1;
@@ -1866,6 +1882,7 @@ void computeCalleeSaveRegisterPairs(const AArch64FrameLowering &AFL,
     assert((!produceCompactUnwindFrame(AFL, MF) ||
             CC == CallingConv::PreserveMost || CC == CallingConv::PreserveAll ||
             CC == CallingConv::CXX_FAST_TLS || CC == CallingConv::Win64 ||
+            CC == CallingConv::CangjieGC ||
             (RPI.isPaired() &&
              ((RPI.Reg1 == AArch64::LR && RPI.Reg2 == AArch64::FP) ||
               RPI.Reg1 + 1 == RPI.Reg2))) &&

@@ -398,7 +398,9 @@ void AArch64AsmPrinter::emitMccNewObjectFastPath(const MachineInstr *MI,
   MCInst CallNewObjSlowPath = MCInstBuilder(Opcode).addOperand(CallSlowPath);
   ParamForEmitNewObj Param(LFinish, FinExpr, CallNewObjSlowPath);
   emitMccNewObjectForCopyGC(Param);
-  SM.recordCJStackMap(*MI);
+  // LowerSTATEPOINT records the map for statepoint allocations.
+  if (!isStatepointOpcode(MI->getOpcode()))
+    SM.recordCJStackMap(*MI);
 }
 
 void AArch64AsmPrinter::emitCJThrowException(const MachineInstr *MI,

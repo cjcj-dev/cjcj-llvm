@@ -9,9 +9,11 @@
 ; call-site SP, including the two pairs below the frame record on Darwin.
 ; CHECK-LABEL: combined:
 ; OTHER:       sub sp, sp, #96
-; ELF:         str d8, [sp, #64]
+; ELF:         stp x29, x30, [sp, #64]
+; ELF-NEXT:    str d8, [sp, #80]
+; ELF:         add x29, sp, #64
 ; WIN:         str x19, [sp, #64]
-; OTHER:       add x29, sp, #72
+; WIN:         add x29, sp, #72
 ; MACHO:       sub sp, sp, #112
 ; MACHO-NEXT:  stp d9, d8, [sp, #64]
 ; MACHO-NEXT:  stp x20, x19, [sp, #80]
@@ -29,7 +31,8 @@
 ; The separate local allocation rounds up to 9008 (= 8192 + 816).
 ; Windows probes and allocates the same 563 16-byte units via __chkstk.
 ; CHECK-LABEL: split:
-; ELF:         str d8, [sp, #-48]!
+; ELF:         stp x29, x30, [sp, #-48]!
+; ELF-NEXT:    str d8, [sp, #16]
 ; MACHO:       stp d9, d8, [sp, #-48]!
 ; MACHO-NEXT:  stp x20, x19, [sp, #16]
 ; MACHO-NEXT:  stp x29, x30, [sp, #32]

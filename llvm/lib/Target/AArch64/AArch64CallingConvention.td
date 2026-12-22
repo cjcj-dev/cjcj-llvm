@@ -596,6 +596,12 @@ def CSR_AArch64_AAPCS : CalleeSavedRegs<(add X19, X20, X21, X22, X23, X24,
                                            D8,  D9,  D10, D11,
                                            D12, D13, D14, D15)>;
 
+// The Cangjie runtime finds every ELF callee save at a positive offset from a
+// 16-byte aligned x29, so the frame record stays at the bottom of the area.
+def CSR_AArch64_Cangjie_AAPCS
+    : CalleeSavedRegs<(add X19, X20, X21, X22, X23, X24, X25, X26, X27, X28,
+                           D8,  D9,  D10, D11, D12, D13, D14, D15, LR, FP)>;
+
 // A variant for treating X18 as callee saved, when interfacing with
 // code that needs X18 to be preserved.
 def CSR_AArch64_AAPCS_X18 : CalleeSavedRegs<(add X18, CSR_AArch64_AAPCS)>;
@@ -710,6 +716,17 @@ def RetCC_AArch64_Cangjie_GCCheck : CallingConv<[
 def CSR_AArch64_CangjieGC
     : CalleeSavedRegs<(add (sequence "X%u", 0, 8),
                            (sequence "X%u", 10, 28), FP, LR, SP,
+                           (sequence "Q%u", 0, 31))>;
+
+// CSR_AArch64_CangjieGC in save order. SP is not spilled, and the frame record
+// is at the end of the area each platform expects.
+def CSR_AArch64_CangjieGC_Callee
+    : CalleeSavedRegs<(add (sequence "X%u", 0, 8), (sequence "X%u", 10, 28),
+                           (sequence "Q%u", 0, 31), LR, FP)>;
+
+def CSR_Darwin_AArch64_CangjieGC_Callee
+    : CalleeSavedRegs<(add LR, FP, (sequence "X%u", 0, 8),
+                           (sequence "X%u", 10, 28),
                            (sequence "Q%u", 0, 31))>;
 
 def CSR_AArch64_AAPCS_SwiftError

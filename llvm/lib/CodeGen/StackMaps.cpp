@@ -1419,7 +1419,13 @@ static void setPrologueInfo(CompressedInfo &Data,
     Data.StackSize = FnInfo.StackSize;
   }
   for (const auto &CS : FnInfo.CSReg2Stack) {
-    Data.CalleeSavedReg |= Data.CSRegMap.at(CS.first);
+    // The runtime derives the caller's frame from the recorded saves, so one it
+    // has no encoding for cannot be left out.
+    auto It = Data.CSRegMap.find(CS.first);
+    if (It == Data.CSRegMap.end())
+      report_fatal_error(
+          "Cangjie stackmap cannot encode a callee-saved register");
+    Data.CalleeSavedReg |= It->second;
     int Offset = CS.second / Data.SlotSize;
     Offset = (Offset > 0) ? Offset : -Offset;
     Data.CalleeSavedOffsets.emplace_back(Offset);

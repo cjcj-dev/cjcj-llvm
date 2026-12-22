@@ -179,6 +179,13 @@ AArch64RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
       return CSR_Win_AArch64_AAPCS_SaveList;
     return CSR_AArch64_AAPCS_X18_SaveList;
 
+  case CallingConv::CangjieGC:
+    if (Darwin)
+      return CSR_Darwin_AArch64_CangjieGC_Callee_SaveList;
+    if (Windows)
+      return CSR_Win_AArch64_AAPCS_SaveList;
+    return CSR_AArch64_CangjieGC_Callee_SaveList;
+
   case CallingConv::CXX_FAST_TLS:
     if (Darwin)
       return AFI.isSplitCSR() ? CSR_Darwin_AArch64_CXX_TLS_PE_SaveList
@@ -194,8 +201,10 @@ AArch64RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
     if (Windows)
       return AFI.hasSVE_AAPCS(*MF) ? CSR_Win_AArch64_SVE_AAPCS_SaveList
                                    : CSR_Win_AArch64_AAPCS_SaveList;
-    return AFI.hasSVE_AAPCS(*MF) ? CSR_AArch64_SVE_AAPCS_SaveList
-                                 : CSR_AArch64_AAPCS_SaveList;
+    if (AFI.hasSVE_AAPCS(*MF))
+      return CSR_AArch64_SVE_AAPCS_SaveList;
+    return F.hasCangjieGC() ? CSR_AArch64_Cangjie_AAPCS_SaveList
+                            : CSR_AArch64_AAPCS_SaveList;
   }
 }
 
@@ -430,6 +439,15 @@ AArch64RegisterInfo::getStrictlyReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());
   markSuperRegs(Reserved, AArch64::WSP);
   markSuperRegs(Reserved, AArch64::WZR);
+
+  // x28 holds ThreadLocalData in Cangjie code. Mach-O compact unwind saves
+  // registers in pairs, so x27 is reserved along with it there.
+  if (MF.getFunction().hasCangjieGC() ||
+      MF.getFunction().hasFnAttribute("pkg_c_wrapper")) {
+    markSuperRegs(Reserved, AArch64::W28);
+    if (MF.getTarget().getTargetTriple().isOSBinFormatMachO())
+      markSuperRegs(Reserved, AArch64::W27);
+  }
 
   if (TFI->isFPReserved(MF))
     markSuperRegs(Reserved, AArch64::W29);

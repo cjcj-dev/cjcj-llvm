@@ -8,25 +8,25 @@
 ; RUN: llc -run-pass=cj-frame-symmetry-verifier %t.mir -o /dev/null
 ; RUN: sed 's/ADDXri \$sp, 48/ADDXri $sp, 32/' %t.mir > %t.bad.mir
 ; RUN: not llc -run-pass=cj-frame-symmetry-verifier %t.bad.mir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DELTA
-; RUN: sed 's/ADDXri \$sp, 24/ADDXri $sp, 16/' %t.mir > %t.fp.mir
+; RUN: sed 's/ADDXri \$sp, 16/ADDXri $sp, 24/' %t.mir > %t.fp.mir
 ; RUN: not llc -run-pass=cj-frame-symmetry-verifier %t.fp.mir -o /dev/null 2>&1 | FileCheck %s --check-prefix=FP
-; RUN: sed 's/LDPXi \$sp, 3/LDPXi $sp, 2/' %t.mir > %t.pair.mir
+; RUN: sed 's/LDPXi \$sp, 2/LDPXi $sp, 3/' %t.mir > %t.pair.mir
 ; RUN: not llc -run-pass=cj-frame-symmetry-verifier %t.pair.mir -o /dev/null 2>&1 | FileCheck %s --check-prefix=PAIR
-; FP: Cangjie frame symmetry verification failed in 'odd_gprs': frame pointer is at offset -32, but saved at -24
-; PAIR: Cangjie frame symmetry verification failed in 'odd_gprs': callee-saved register FP is restored from offset -32, but saved at -24
+; FP: Cangjie frame symmetry verification failed in 'odd_gprs': frame pointer is at offset -24, but saved at -32
+; PAIR: Cangjie frame symmetry verification failed in 'odd_gprs': callee-saved register FP is restored from offset -24, but saved at -32
 ; DELTA: Cangjie frame symmetry verification failed in 'odd_gprs': stack pointer is off by -16 bytes at the return in %bb.0
 
-; On ELF, x19, LR, FP and d8 occupy 32 contiguous bytes. Darwin pairs
+; On ELF, x19, d8, LR and FP occupy 32 contiguous bytes. Darwin pairs
 ; the saves. Win64 must account for exactly the saves in its SEH record.
 ; CHECK:       .globl {{_?}}odd_gprs
 ; CHECK-NOT:   .long
 ; CHECK-NOT:   .word
 ; CHECK-LABEL: odd_gprs:
 ; ELF:         sub sp, sp, #48
-; ELF-NEXT:    str d8, [sp, #16]
-; ELF-NEXT:    stp x29, x30, [sp, #24]
+; ELF-NEXT:    stp x29, x30, [sp, #16]
+; ELF-NEXT:    str d8, [sp, #32]
 ; ELF-NEXT:    str x19, [sp, #40]
-; ELF-NEXT:    add x29, sp, #24
+; ELF-NEXT:    add x29, sp, #16
 ; MACHO:       sub sp, sp, #64
 ; MACHO-NEXT:  stp d9, d8, [sp, #16]
 ; MACHO-NEXT:  stp x20, x19, [sp, #32]
@@ -38,7 +38,7 @@
 ; CHECK-NOT:   adr
 ; CHECK-NOT:   [x29, #-
 ; CHECK:       str xzr, [sp, #8]
-; ELF:         ldp x29, x30, [sp, #24]
+; ELF:         ldp x29, x30, [sp, #16]
 ; ELF:         add sp, sp, #48
 ; MACHO:       ldp x29, x30, [sp, #48]
 ; MACHO:       add sp, sp, #64

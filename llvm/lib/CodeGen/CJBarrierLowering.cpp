@@ -67,8 +67,6 @@ static bool isCangjieNewObjFunction(StringRef Name) {
 
 static cl::opt<bool> EnableTaggedPointer("enable-tagged-pointer",
                                          cl::init(true), cl::Hidden);
-static cl::opt<bool> EnableGCFastPath("enable-gc-fast-path", cl::init(true),
-                                      cl::Hidden);
 static cl::opt<bool> CJFixedLoadShift(
     "cj-fixed-load-shift", cl::init(true), cl::Hidden,
     cl::desc("Use fixed 16-bit colored pointer shift on 64-bit targets"));
@@ -99,7 +97,6 @@ extern cl::opt<bool> EnableSafepointOutline;
 } // namespace llvm
 
 namespace {
-const static StringRef NewObjFastStr = "CJ_MCC_NewObjectFast";
 constexpr StringRef SafepointStub = "CJ_Safepoint_Stub";
 // Runtime P04 publishes every ZGC reservation (ZMaxVirtualReservations=100).
 // This table is the P01 slot-domain ABI; query only the live entries.
@@ -797,8 +794,7 @@ static uint64_t getAllocatedObjectBytes(Value *Ptr) {
     if (!Callee || SP->actual_arg_size() < 2)
       return 0;
     StringRef Name = Callee->getName();
-    if (isCangjieNewObjFunction(Name) || Name == NewObjFastStr ||
-        Name == "CJ_MCC_NewPinnedObject") {
+    if (isCangjieNewObjFunction(Name) || Name == "CJ_MCC_NewPinnedObject") {
       auto *Size = dyn_cast<ConstantInt>((SP->actual_arg_begin() + 1)->get());
       if (!Size || Size->isNegative() || !Size->getValue().isIntN(64))
         return 0;
@@ -848,8 +844,7 @@ static bool hasHeapSlotMetadata(Instruction *I, Value *Slot) {
 }
 
 static bool isAlwaysHeapAllocatorName(StringRef Name) {
-  return isCangjieNewObjFunction(Name) || Name == NewObjFastStr ||
-         Name == "CJ_MCC_NewPinnedObject" ||
+  return isCangjieNewObjFunction(Name) || Name == "CJ_MCC_NewPinnedObject" ||
          Name == "CJ_MCC_NewWeakRefObject" ||
          Name == "CJ_MCC_NewAndInitEnumTupleObject" ||
          Name == "CJ_MCC_NewArray" || Name == "CJ_MCC_NewArray8" ||
@@ -4164,60 +4159,14 @@ bool CJBarrierLowering::isCJBarrier(Instruction *I) {
   }
 }
 
-static bool replaceFastFunc(Function &F, GCStatepointInst *CI,
-                            StringRef FuncName) {
-  Module *M = F.getParent();
-  Function *Callee = CI->getActualCalledFunction();
-  FunctionType *CalleeType = Callee->getFunctionType();
-  if (CI->getFunctionType() != CalleeType)
-    return false;
-
-  Function *Func = M->getFunction(FuncName);
-  if (Func && Func->getFunctionType() != CalleeType)
-    return false;
-  if (Func == nullptr) {
-    Func = M->declareCJRuntimeFunc(FuncName, CalleeType, true);
-    Func->setLinkage(GlobalValue::InternalLinkage);
-    Func->addFnAttr(Attribute::NoInline);
-    Func->addFnAttr("cj-fast-new-obj");
-    BasicBlock *BB = BasicBlock::Create(M->getContext(), "entry", Func);
-    IRBuilder<> IRB(BB);
-    auto Ret = IRB.CreateCall(Callee, {Func->getArg(0), Func->getArg(1)});
-    IRB.CreateRet(Ret);
-  }
-  CI->setArgOperand(GCStatepointInst::CalledFunctionPos, Func);
-  return true;
-}
-
-static bool doNewFastPath(Function &F, SetVector<GCStatepointInst *> &NewObjs) {
-  if (CangjieJIT)
-    return false;
-
-  bool Changed = false;
-  for (GCStatepointInst *CI : NewObjs)
-    Changed |= replaceFastFunc(F, CI, NewObjFastStr);
-  return Changed;
-}
-
-static bool isNewObj(Instruction *I) {
-  if (auto CI = dyn_cast<GCStatepointInst>(I)) {
-    Function *Callee = CI->getActualCalledFunction();
-    if (Callee && isCangjieNewObjFunction(Callee->getName())) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool isSafepointCall(Instruction *I) {
   if (auto *CI = dyn_cast<GCStatepointInst>(I)) {
     Function *Callee = CI->getActualCalledFunction();
-    if (Callee && Callee->isCangjieSafePoint()) {
-      FunctionType *StubType =
-          FunctionType::get(Type::getVoidTy(I->getContext()), false);
-      return Callee->getFunctionType() == StubType &&
-             CI->getFunctionType() == StubType;
-    }
+    // CI's own type is that of the statepoint intrinsic. The stub forwards no
+    // arguments, so only the wrapped callee has to be void().
+    if (Callee && Callee->isCangjieSafePoint())
+      return Callee->getFunctionType() ==
+             FunctionType::get(Type::getVoidTy(I->getContext()), false);
   }
   return false;
 }
@@ -4767,11 +4716,9 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   const Triple TT(F.getParent()->getTargetTriple());
   const bool UseTaggedPointer =
       EnableTaggedPointer && !TT.isArch32Bit() && !CangjieJIT;
-  const bool UseGCFastPath = EnableGCFastPath && !TT.isArch32Bit();
 
   CJStructTypeGCInfo GCInfo(*F.getParent());
   SetVector<CallInst *> Barriers;
-  SetVector<GCStatepointInst *> News;
   SetVector<GCStatepointInst *> Safepoints;
 
   for (BasicBlock &BB : F) {
@@ -4782,8 +4729,6 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
         Changed = true;
       } else if (isCJBarrier(&I))
         Barriers.insert(cast<CallInst>(&I));
-      else if (UseGCFastPath && isNewObj(&I))
-        News.insert(cast<GCStatepointInst>(&I));
       else if (EnableSafepointOutline && isSafepointCall(&I))
         Safepoints.insert(cast<GCStatepointInst>(&I));
     }
@@ -4792,10 +4737,6 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   // Analyze the final statepoints before allocation expansion changes the CFG.
   if (UseTaggedPointer)
     analyzeDominatingBarriers(F);
-
-  if (!News.empty()) {
-    Changed |= doNewFastPath(F, News);
-  }
 
   if (!Safepoints.empty() && !TT.isARM())
     Changed |= combineSafepointStub(F.getParent(), Safepoints);
