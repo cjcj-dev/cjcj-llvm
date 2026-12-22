@@ -339,7 +339,11 @@ unsigned StackMaps::getNextMetaArgIdx(const MachineInstr *MI, unsigned CurIdx) {
     switch (MO.getImm()) {
     default:
       llvm_unreachable("Unrecognized operand type.");
-    case StackMaps::DirectMemRefOp:
+    case StackMaps::DirectMemRefOp: {
+      const MachineFunction *MF = MI->getParent() ? MI->getMF() : nullptr;
+      CurIdx += (MF && MF->getFunction().hasCangjieGC()) ? 3 : 2;
+      break;
+    }
     case StackMaps::IndirectMemRefOp:
       CurIdx += 3;
       break;
@@ -431,8 +435,6 @@ StackMaps::parseImmOperand(MachineInstr::const_mop_iterator MOI,
     int64_t Imm = (++MOI)->getImm();
     CSInfo.Locations.emplace_back(StackMaps::Location::Direct, Size,
                                   getDwarfRegNum(Reg, TRI), Imm);
-    int64_t FI = (++MOI)->getImm();
-    (void)FI;
     assert(!AP.MF->getFunction().hasCangjieGC() && "illegal cangjie process");
     break;
   }
