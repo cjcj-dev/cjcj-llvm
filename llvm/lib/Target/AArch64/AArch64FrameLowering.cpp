@@ -2879,15 +2879,12 @@ bool AArch64FrameLowering::assignCalleeSavedSpillSlots(
     CS.setFrameIdx(FrameIdx);
     MFI.setIsCalleeSavedObjectIndex(FrameIdx, true);
 
-    // Cangjie: reserve the startPC slot below FP (8 bytes on ELF/COFF,
-    // 16 bytes {method_desc, startPC} on Mach-O). The prologue stores it.
+    // Keep the 16-byte Cangjie slot directly below FP, with startPC at FP-8
+    // and, on Mach-O, method_desc at FP-16. On ELF an odd number of saved
+    // GPRs leaves FP only 8-byte aligned, so stricter alignment adds a gap.
     if (Reg == AArch64::FP && hasFP(MF) && MF.getFunction().hasCangjieGC()) {
       const bool IsCJMachO = isCJMachO(MF);
-      (void)IsCJMachO;
-      // Always 16 bytes directly below the frame record so the slot is part
-      // of the callee-save area: startPC at [fp, #-8] (and method_desc at
-      // [fp, #-16] on Mach-O).
-      int CJIdx = MFI.CreateStackObject(16, Align(16), true);
+      int CJIdx = MFI.CreateStackObject(16, Align(IsCJMachO ? 16 : 8), true);
       MFI.setIsCalleeSavedObjectIndex(CJIdx, true);
       AFI->setCJMachOPCContextFrameIdx(CJIdx);
     }
