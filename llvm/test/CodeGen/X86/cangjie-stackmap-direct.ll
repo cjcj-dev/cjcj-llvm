@@ -1,4 +1,5 @@
 ; RUN: llc -mtriple=x86_64-linux-gnu -stop-after=finalize-isel < %s | FileCheck %s
+; RUN: llc -mtriple=x86_64-linux-gnu < %s | FileCheck %s --check-prefix=ASM --implicit-check-not=.Lstack_map.standard
 ;
 ; The direct location ends at its offset in a standard stack map. Only
 ; Cangjie keeps the raw frame index for alloca lookup after FI elimination.
@@ -6,6 +7,12 @@
 ; CHECK: STACKMAP 7, 0, 0, %stack.0.a, 0, 2, 42,
 ; CHECK-LABEL: name: managed
 ; CHECK: STATEPOINT 9, {{.*}}0, %stack.0.a, 0, 0, 2, 0,
+;
+; The two collectors must stay separate even within one module.
+; ASM-LABEL: __LLVM_StackMaps:
+; ASM: .quad standard
+; ASM: .long 42
+; ASM-LABEL: .Lstack_map.managed:
 
 declare void @llvm.experimental.stackmap(i64, i32, ...)
 declare void @callee()

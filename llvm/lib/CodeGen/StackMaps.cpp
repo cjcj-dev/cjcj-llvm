@@ -732,7 +732,7 @@ StackMaps::parseRegisterLiveOutMask(const uint32_t *Mask) const {
         break;
       }
       I->Size = std::max(I->Size, II->Size);
-      if (TRI->isSuperRegister(I->Reg, II->Reg))
+      if (I->Reg && TRI->isSuperRegister(I->Reg, II->Reg))
         I->Reg = II->Reg;
       II->Reg = 0; // mark for deletion.
     }
@@ -758,12 +758,16 @@ StackMaps::FunctionInfo &StackMaps::getOrInsertFnInfo(const MCSymbol *FnSym) {
     bool HasDynamicFrameSize =
         MFI.hasVarSizedObjects() || RegInfo->hasStackRealignment(*(AP.MF));
     uint64_t FrameSize = HasDynamicFrameSize ? UINT64_MAX : MFI.getStackSize();
+    if (!AP.MF->getFunction().hasCangjieGC()) {
+      FunctionInfo &Info = FnInfos[FnSym];
+      Info.StackSize = FrameSize;
+      return Info;
+    }
     // Use frame pointer offset instead of frame size on win64 in cangjie.
-    if (AP.MF->getFunction().hasCangjieGC() &&
-        AP.getSubtargetInfo().getTargetTriple().isOSWindows()) {
+    if (AP.getSubtargetInfo().getTargetTriple().isOSWindows()) {
       FrameSize = MFI.getWin64FramePointerOffset();
     }
-    if (AP.MF->getFunction().hasCangjieGC() && isARM()) {
+    if (isARM()) {
       FrameSize = MFI.getStackSize();
     }
     // get func callee saved regInfo
@@ -1022,6 +1026,18 @@ void StackMaps::recordStackMapOpers(const MCSymbol &MILabel,
     updateOrInsertFnInfo(AP.CurrentFnSym, CSInfo);
 }
 
+// X86 and AArch64 have a separate StackMaps member for CJMetadata. Route
+// ordinary records to the base printer's collector so its GC printers and
+// default serializer see them, including in mixed-GC modules.
+static StackMaps &getStackMapCollector(AsmPrinter &AP, StackMaps &TargetMaps) {
+  if (AP.MF->getFunction().hasCangjieGC())
+    return TargetMaps;
+  struct Printer : AsmPrinter {
+    static StackMaps &get(AsmPrinter &AP) { return AP.*&Printer::SM; }
+  };
+  return Printer::get(AP);
+}
+
 void StackMaps::recordStackMap(const MCSymbol &L, const MachineInstr &MI) {
   assert(MI.getOpcode() == TargetOpcode::STACKMAP && "expected stackmap");
 
@@ -1030,7 +1046,7 @@ void StackMaps::recordStackMap(const MCSymbol &L, const MachineInstr &MI) {
   OpersInfo.ID = MI.getOperand(PatchPointOpers::IDPos).getImm();
   OpersInfo.MOI = std::next(MI.operands_begin(), Opers.getVarIdx());
   OpersInfo.MOE = MI.operands_end();
-  recordStackMapOpers(L, MI, OpersInfo);
+  getStackMapCollector(AP, *this).recordStackMapOpers(L, MI, OpersInfo);
 }
 
 void StackMaps::recordPatchPoint(const MCSymbol &L, const MachineInstr &MI) {
@@ -1041,12 +1057,13 @@ void StackMaps::recordPatchPoint(const MCSymbol &L, const MachineInstr &MI) {
   OpersInfo.ID = Opers.getID();
   OpersInfo.MOI = std::next(MI.operands_begin(), Opers.getStackMapStartIdx());
   OpersInfo.MOE = MI.operands_end();
-  recordStackMapOpers(L, MI, OpersInfo, Opers.isAnyReg() && Opers.hasDef());
+  StackMaps &Maps = getStackMapCollector(AP, *this);
+  Maps.recordStackMapOpers(L, MI, OpersInfo, Opers.isAnyReg() && Opers.hasDef());
 
 #ifndef NDEBUG
   // verify anyregcc
-  auto &Locations = CSInfos.back().Locations;
   if (Opers.isAnyReg()) {
+    auto &Locations = Maps.CSInfos.back().Locations;
     unsigned NArgs = Opers.getNumCallArgs();
     for (unsigned i = 0, e = (Opers.hasDef() ? NArgs + 1 : NArgs); i != e; ++i)
       assert(Locations[i].Type == Location::Register &&
@@ -1072,7 +1089,8 @@ void StackMaps::recordStatepoint(const MCSymbol &L, const MachineInstr &MI,
     OpersInfo.MOE = MI.operands_end();
   }
 
-  recordStackMapOpers(L, MI, OpersInfo, false, RecordAllRefInReg);
+  getStackMapCollector(AP, *this)
+      .recordStackMapOpers(L, MI, OpersInfo, false, RecordAllRefInReg);
 }
 
 void StackMaps::recordCJReturnMap(const MCSymbol &PC) {
@@ -1274,8 +1292,7 @@ void StackMaps::serializeToStackMapSection() {
   OS.addBlankLine();
 
   // Clean up.
-  CSInfos.clear();
-  ConstPool.clear();
+  reset();
 }
 
 void StackMaps::emitCangjieStackMaps(MCStreamer &OS) {
