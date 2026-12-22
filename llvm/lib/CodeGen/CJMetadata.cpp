@@ -91,7 +91,9 @@ static cl::opt<StackTraceFormat> StackTraceFormatFlag(
 cl::opt<bool> DisableGCSupport("disable-cangjie-gc", cl::init(false), cl::Hidden);
 cl::opt<bool> EnableBarrierOnly("enable-cangjie-barrier-only", cl::init(false), cl::Hidden);
 cl::opt<bool> EnableSafepointOnly("enable-cangjie-safepoint-only", cl::init(false), cl::Hidden);
-cl::opt<bool> EnableStackGrow("cj-stack-grow", cl::init(false), cl::Hidden);
+cl::opt<bool> EnableStackGrow(
+    "cj-stack-grow", cl::init(true), cl::Hidden,
+    cl::desc("Enable Cangjie stack growth (default: true)"));
 cl::opt<bool> CangjieJIT("cangjie-jit", cl::init(false), cl::Hidden);
 // Spelled as in the LLVM 15 Cangjie fork; cjc passes --cj-safepoint-outline=false
 // to llc at -O2.
