@@ -95,6 +95,49 @@ define void @masked_store(ptr addrspace(1) %obj, <4 x ptr addrspace(1)> %refs) g
   ret void
 }
 
+; Rewriting a load replaces the vector used by later heap accesses. Those
+; accesses must take their lanes from the newly assembled vector.
+; CHECK-LABEL: define void @copy_heap(
+; CHECK-COUNT-2: !cj.colored.value
+; CHECK: [[COPY:%.*]] = insertelement <2 x ptr addrspace(1)> %{{.*}}, ptr addrspace(1) %{{.*}}, i64 1
+; CHECK-NEXT: [[LO:%.*]] = extractelement <2 x ptr addrspace(1)> [[COPY]], i64 0
+; CHECK-NEXT: [[HI:%.*]] = extractelement <2 x ptr addrspace(1)> [[COPY]], i64 1
+; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[LO]],
+; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[HI]],
+define void @copy_heap(ptr addrspace(1) %dst, ptr addrspace(1) %src) gc "cangjie" {
+  %refs = load <2 x ptr addrspace(1)>, ptr addrspace(1) %src, align 8
+  store <2 x ptr addrspace(1)> %refs, ptr addrspace(1) %dst, align 8
+  ret void
+}
+
+; CHECK-LABEL: define void @copy_masked(
+; CHECK-COUNT-2: !cj.colored.value
+; CHECK: [[MASKED:%.*]] = insertelement <2 x ptr addrspace(1)> %{{.*}}, ptr addrspace(1) %{{.*}}, i64 1
+; CHECK: [[LO:%.*]] = extractelement <2 x ptr addrspace(1)> [[MASKED]], i64 0
+; CHECK: [[HI:%.*]] = extractelement <2 x ptr addrspace(1)> [[MASKED]], i64 1
+; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[LO]],
+; CHECK: @CJ_MCC_WriteRefField_Strong(ptr addrspace(1) [[HI]],
+define void @copy_masked(ptr addrspace(1) %dst, ptr addrspace(1) %src, <2 x i1> %mask) gc "cangjie" {
+  %refs = call <2 x ptr addrspace(1)> @llvm.masked.load.v2p1.p1(ptr addrspace(1) align 8 %src, <2 x i1> %mask, <2 x ptr addrspace(1)> poison)
+  call void @llvm.masked.store.v2p1.p1(<2 x ptr addrspace(1)> %refs, ptr addrspace(1) align 8 %dst, <2 x i1> %mask)
+  ret void
+}
+
+; The masked-off second lane must come from the first load.
+; CHECK-LABEL: define void @load_passthru(
+; CHECK-COUNT-2: !cj.colored.value
+; CHECK: [[OLD:%.*]] = insertelement <2 x ptr addrspace(1)> %{{.*}}, ptr addrspace(1) %{{.*}}, i64 1
+; CHECK: [[KEEP:%.*]] = extractelement <2 x ptr addrspace(1)> [[OLD]], i64 1
+; CHECK: load ptr addrspace(1), ptr addrspace(1) %other, align 8, !cj.colored.value
+; CHECK-NOT: !cj.colored.value
+; CHECK: insertelement <2 x ptr addrspace(1)> %{{.*}}, ptr addrspace(1) [[KEEP]], i64 1
+define void @load_passthru(ptr %dst, ptr addrspace(1) %src, ptr addrspace(1) %other) gc "cangjie" {
+  %old = load <2 x ptr addrspace(1)>, ptr addrspace(1) %src, align 8
+  %refs = call <2 x ptr addrspace(1)> @llvm.masked.load.v2p1.p1(ptr addrspace(1) align 8 %other, <2 x i1> <i1 true, i1 false>, <2 x ptr addrspace(1)> %old)
+  store <2 x ptr addrspace(1)> %refs, ptr %dst, align 8
+  ret void
+}
+
 ; CHECK-LABEL: define void @load_static(
 ; CHECK-NOT: load <2 x ptr addrspace(1)>
 ; CHECK-COUNT-2: insertelement <2 x ptr addrspace(1)>
