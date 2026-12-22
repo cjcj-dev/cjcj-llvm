@@ -8,7 +8,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "lldb/API/LLDB.h"
 #include "lldb/ValueObject/ValueObject.h"
 #include "lldb/Expression/UserExpression.h"
 #include "lldb/Symbol/CompileUnit.h"
