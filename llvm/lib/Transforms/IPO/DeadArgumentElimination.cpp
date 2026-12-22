@@ -24,6 +24,7 @@
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -602,6 +603,13 @@ void DeadArgumentEliminationPass::surveyFunction(const Function &F) {
       Result = surveyUses(&*AI, MaybeLiveArgUses);
     }
 
+    // The base pointer following a record_mut receiver has no IR uses until
+    // statepoints are rewritten, but the receiver cannot be relocated without
+    // it. Keep the dependency even when the receiver's liveness is pending.
+    if (Result != Live && ArgI && F.hasCangjieGC() &&
+        isCJMutThisArg(F.getArg(ArgI - 1)))
+      Result = markIfNotLive(createArg(&F, ArgI - 1), MaybeLiveArgUses);
+
     // Mark the result.
     markValue(createArg(&F, ArgI), Result, MaybeLiveArgUses);
     // Clear the vector again for the next iteration.
@@ -713,6 +721,14 @@ bool DeadArgumentEliminationPass::removeDeadStuffFromFunction(Function *F) {
   // Don't modify frozen functions
   if (FrozenFunctions.count(F))
     return false;
+
+  // Without its receiver, record_mut would describe whichever argument moves
+  // into that position. Drop it now that the final liveness is known.
+  if (F->hasCangjieGC() && F->hasFnAttribute("record_mut")) {
+    unsigned Receiver = F->hasParamAttribute(0, Attribute::StructRet) ? 1 : 0;
+    if (Receiver < F->arg_size() && !isLive(createArg(F, Receiver)))
+      F->removeFnAttr("record_mut");
+  }
 
   // Start by computing a new prototype for the function, which is the same as
   // the old function, but has fewer arguments and a different return type.
