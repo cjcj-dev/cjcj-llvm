@@ -9,6 +9,8 @@
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
@@ -1299,6 +1301,25 @@ void StackMaps::emitCangjieStackMaps(MCStreamer &OS) {
   emitCangjieCompressedStackMaps(OS);
   return;
 }
+
+namespace {
+/// Capture the actual target-endian bytes produced by DataEncoder. A leaf
+/// header contains only integers, so it requires no section or fixups.
+class LeafStackMapStreamer final : public MCStreamer {
+public:
+  explicit LeafStackMapStreamer(MCContext &Ctx) : MCStreamer(Ctx) {}
+
+  SmallString<16> Bytes;
+  void emitBytes(StringRef Data) override { Bytes.append(Data); }
+  bool emitSymbolAttribute(MCSymbol *, MCSymbolAttr) override {
+    llvm_unreachable("unexpected symbol in stack map header");
+  }
+  void emitCommonSymbol(MCSymbol *, uint64_t, Align) override {
+    llvm_unreachable("unexpected common symbol in stack map header");
+  }
+};
+} // namespace
+
 // use varint and BitTable to store stackMaps
 // Variable-length integer:
 //  The first four bits determine the length of the encoded integer:
@@ -1324,7 +1345,43 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
   bool IsWindows = TT.isOSWindows();
   bool PerFuncELF = TT.isOSBinFormatELF() && AP.TM.getFunctionSections();
   unsigned NextUniqueSecID = 1;
+  StringMap<MCSymbol *> SharedLeafStackMaps;
+  unsigned NextSharedId = 0;
+  LeafStackMapStreamer Header(OutContext);
   for (auto const &FR : FnInfos) {
+    MCSymbol *StackmapFunction =
+        OutContext.getOrCreateSymbol(".Lstack_map." + FR.first->getName());
+    CSIdxEnd = CSIdxStart + FR.second.RecordCount;
+    CompressedInfo Data(
+        (IsWindows && isX86_64()) ? X86WinCalleeSavedReg
+            : isX86_64() ? X86CalleeSavedReg
+            : isAArch64() ? AArch64CalleeSavedReg : ARMCalleeSavedReg,
+        getCJSlotSize(*this));
+    prepareCompressedData(Data, FR.second, CSIdxStart, CSIdxEnd);
+    CSIdxStart = CSIdxEnd;
+
+    // Only callsite-free records are independent of the function's PC.
+    // Choose the shared section before creating any per-function ELF section
+    // so the payload survives discarding any one referencing COMDAT.
+    if (Data.StackMapItem.empty()) {
+      Header.Bytes.clear();
+      emitCangjieCompressedData(Header, Data);
+      MCSymbol *&CanonicalSym = SharedLeafStackMaps[Header.Bytes];
+      if (!CanonicalSym) {
+        // Avoid colliding with a function named shared.<ID>.
+        while (OutContext.lookupSymbol(("shared." + Twine(NextSharedId)).str()))
+          ++NextSharedId;
+        CanonicalSym = OutContext.getOrCreateSymbol(
+            ".Lstack_map.shared." + Twine(NextSharedId++));
+        OS.switchSection(OutContext.getObjectFileInfo()->getCJStackMapSection());
+        OS.emitLabel(CanonicalSym);
+        OS.emitBytes(Header.Bytes);
+      }
+      OS.emitAssignment(StackmapFunction,
+                        MCSymbolRefExpr::create(CanonicalSym, OutContext));
+      continue;
+    }
+
     if (PerFuncELF) {
       const Function *F = M->getFunction(FR.first->getName());
       MCSection *StackMapSec = nullptr;
@@ -1342,18 +1399,8 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
       }
       OS.switchSection(StackMapSec);
     }
-    MCSymbol *StackmapFunction =
-        OutContext.getOrCreateSymbol(".Lstack_map." + FR.first->getName());
     OS.emitLabel(StackmapFunction);
-    CSIdxEnd = CSIdxStart + FR.second.RecordCount;
-    CompressedInfo Data(
-        (IsWindows && isX86_64()) ? X86WinCalleeSavedReg
-            : isX86_64() ? X86CalleeSavedReg
-            : isAArch64() ? AArch64CalleeSavedReg : ARMCalleeSavedReg,
-        getCJSlotSize(*this));
-    prepareCompressedData(Data, FR.second, CSIdxStart, CSIdxEnd);
     emitCangjieCompressedData(OS, Data);
-    CSIdxStart = CSIdxEnd;
   }
   OS.addBlankLine();
   reset();
