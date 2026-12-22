@@ -48,6 +48,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/ProfDataUtils.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/User.h"
 #include "llvm/IR/Value.h"
@@ -77,9 +78,16 @@ STATISTIC(NumCallSlot, "Number of call slot optimizations performed");
 STATISTIC(NumStackMove, "Number of stack-move optimizations performed");
 
 static bool isCJReferenceStore(const StoreInst *SI) {
-  Type *Ty = SI->getValueOperand()->getType()->getScalarType();
-  return SI->getCJStoreStrength() ||
-         (Ty->isPointerTy() && Ty->getPointerAddressSpace() == 1);
+  Type *Ty = SI->getValueOperand()->getType();
+  Type *ScalarTy = Ty->getScalarType();
+  if (SI->getCJStoreStrength() ||
+      (ScalarTy->isPointerTy() && ScalarTy->getPointerAddressSpace() == 1))
+    return true;
+
+  // Under the Cangjie GC, barrier lowering colors every reference stored to the
+  // heap, including null. A memset, memcpy or memmove of a struct or array that
+  // contains references would skip the barrier.
+  return SI->getFunction()->hasCangjieGC() && containsGCPtrType(Ty);
 }
 
 namespace {
