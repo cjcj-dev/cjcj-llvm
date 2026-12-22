@@ -1,6 +1,6 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
-; RUN: llc -mtriple=x86_64-linux-gnu -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,ELF --implicit-check-not=_epilogue
-; RUN: llc -mtriple=x86_64-linux-gnu -tailcallopt -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,ELF --implicit-check-not=_epilogue
+; RUN: llc -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
+; RUN: llc -mtriple=x86_64-linux-gnu -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,ELF --implicit-check-not=_epilogue
+; RUN: llc -mtriple=x86_64-linux-gnu -tailcallopt -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,ELF --implicit-check-not=_epilogue
 
 ; The GC strategy alone no longer forces an x86 frame pointer.
 define void @empty() nounwind gc "cangjie" {

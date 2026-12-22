@@ -49,6 +49,7 @@ add_llvm_component_library(LLVMCodeGen
   ComplexDeinterleavingPass.cpp
   CriticalAntiDepBreaker.cpp
   CJBarrierLowering.cpp
+  CJFrameSymmetryVerifier.cpp
   CJStackPointerInserter.cpp
   DeadMachineInstructionElim.cpp
   DetectDeadLanes.cpp

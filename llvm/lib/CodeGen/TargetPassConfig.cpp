@@ -122,6 +122,9 @@ static cl::opt<bool>
 cl::opt<bool>
     PrintRegUsage("print-regusage", cl::Hidden,
                   cl::desc("Print register usage details collected for IPRA"));
+static cl::opt<bool> VerifyCJFrameSymmetry(
+    "cj-verify-frame-symmetry", cl::Hidden,
+    cl::desc("Verify prologue/epilogue symmetry of Cangjie functions"));
 static cl::opt<cl::boolOrDefault>
     VerifyMachineCode("verify-machineinstrs", cl::Hidden,
                       cl::desc("Verify generated machine code"));
@@ -611,6 +614,7 @@ TargetPassConfig::TargetPassConfig(TargetMachine &TM, PassManagerBase &PM)
   // Register all target independent codegen passes to activate their PassIDs,
   // including this pass itself.
   initializeCodeGen(PR);
+  initializeCJFrameSymmetryVerifierPass(PR);
 
   initializeLibcallLoweringInfoWrapperPass(PR);
 
@@ -1321,6 +1325,16 @@ void TargetPassConfig::addMachinePasses() {
 
   // Add passes that directly emit MI after all other MI passes.
   addPreEmitPass2();
+
+  // Check final managed frames by default in assertion builds.
+  bool VerifyFrames = VerifyCJFrameSymmetry ||
+                      VerifyMachineCode == cl::boolOrDefault::BOU_TRUE;
+#ifndef NDEBUG
+  if (!VerifyCJFrameSymmetry.getNumOccurrences())
+    VerifyFrames = true;
+#endif
+  if (VerifyFrames)
+    addPass(&CJFrameSymmetryVerifierID);
 
   AddingMachinePasses = false;
 }

@@ -1,8 +1,8 @@
-; RUN: llc -O2 -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
-; RUN: llc -O2 -mtriple=x86_64-unknown-freebsd -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
-; RUN: llc -O2 -mtriple=x86_64-apple-macosx -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
-; RUN: llc -O2 -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
-; RUN: llc -O2 -mtriple=x86_64-w64-mingw32 -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-unknown-freebsd -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-apple-macosx -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,SYSV --implicit-check-not=StorePC --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
+; RUN: llc -O2 -mtriple=x86_64-w64-mingw32 -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,WIN --implicit-check-not=_epilogue
 ; RUN: llc -O2 -mtriple=x86_64-apple-macosx -stop-after=prolog-epilog %s -o - | FileCheck %s --check-prefix=MIR --implicit-check-not=PUSHPC64
 ; MIR: stackSize: 24
 ; MIR: frame-setup PUSH64r killed $r14

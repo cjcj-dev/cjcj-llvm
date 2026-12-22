@@ -1,9 +1,9 @@
-; RUN: llc -mtriple=x86_64-apple-macosx11 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=WEAK
+; RUN: llc -mtriple=x86_64-apple-macosx11 -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefix=WEAK
 ; RUN: sed 's/linkonce_odr/weak/' %s | llc -mtriple=x86_64-apple-macosx11 -o - | FileCheck %s --check-prefix=WEAK
 ; RUN: sed 's/linkonce_odr/internal/' %s | llc -mtriple=x86_64-apple-macosx11 -o - | FileCheck %s --check-prefix=LOCAL
 ; RUN: sed 's/linkonce_odr/external/' %s | llc -mtriple=x86_64-apple-macosx11 -o - | FileCheck %s --check-prefix=STRONG
-; RUN: llc -mtriple=x86_64-apple-macosx11 -verify-machineinstrs -filetype=obj %s -o %t.a.o
-; RUN: sed 's/pkgA/pkgB/' %s | llc -mtriple=x86_64-apple-macosx11 -verify-machineinstrs -filetype=obj -o %t.b.o
+; RUN: llc -mtriple=x86_64-apple-macosx11 -verify-machineinstrs -cj-verify-frame-symmetry -filetype=obj %s -o %t.a.o
+; RUN: sed 's/pkgA/pkgB/' %s | llc -mtriple=x86_64-apple-macosx11 -verify-machineinstrs -cj-verify-frame-symmetry -filetype=obj -o %t.b.o
 ; RUN: ld64.lld -dylib -arch x86_64 -platform_version macos 11 11 -undefined dynamic_lookup %t.a.o %t.b.o -o %t.dylib
 ; RUN: llvm-objdump -h %t.dylib | FileCheck %s --check-prefix=LINK
 ; RUN: llvm-nm -m %t.dylib | FileCheck %s --check-prefix=SYMS

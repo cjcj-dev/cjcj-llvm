@@ -1,4 +1,4 @@
-; RUN: not llc -mtriple=x86_64-linux-gnu -verify-machineinstrs %s -o /dev/null 2>&1 | FileCheck %s
+; RUN: not llc -mtriple=x86_64-linux-gnu -verify-machineinstrs -cj-verify-frame-symmetry %s -o /dev/null 2>&1 | FileCheck %s
 
 ; CHECK: The stacksize of too_large exceeds cangjie max stacksize(2GB).
 define void @too_large() "frame-pointer"="all" gc "cangjie" {

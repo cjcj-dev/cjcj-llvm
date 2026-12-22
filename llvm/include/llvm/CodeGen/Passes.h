@@ -40,11 +40,17 @@ class FileSystem;
 } // namespace vfs
 
 extern char &CJStackPointerInserterID;
+extern char &CJFrameSymmetryVerifierID;
 
 LLVM_ABI FunctionPass *createCJBarrierLoweringPass(CodeGenOptLevel OptLevel);
 extern char &CJBarrierLoweringID;
 void initializeCJBarrierLoweringPass(PassRegistry &);
 void initializeCJStackPointerInserterPass(PassRegistry &);
+void initializeCJFrameSymmetryVerifierPass(PassRegistry &);
+
+/// Checks that the prologue and epilogues of a Cangjie function agree on the
+/// stack adjustment and on the saved registers. Reports a fatal error if not.
+void verifyCJFrameSymmetry(const MachineFunction &MF);
 } // namespace llvm
 
 // List of target independent CodeGen pass IDs.

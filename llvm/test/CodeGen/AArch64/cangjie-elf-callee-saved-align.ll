@@ -1,9 +1,20 @@
-; RUN: llc -mtriple=aarch64-unknown-linux-gnu -O2 -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,ELF
-; RUN: llc -mtriple=arm64-apple-darwin -O2 -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,MACHO
-; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,WIN
+; RUN: llc -mtriple=aarch64-unknown-linux-gnu -O2 -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,ELF
+; RUN: llc -mtriple=arm64-apple-darwin -O2 -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,MACHO
+; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,WIN
 ; RUN: llc -mtriple=aarch64-unknown-linux-gnu -O2 -filetype=obj -verify-machineinstrs %s -o %t.elf.o
 ; RUN: llc -mtriple=arm64-apple-darwin -O2 -filetype=obj -verify-machineinstrs %s -o %t.macho.o
 ; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 -filetype=obj -verify-machineinstrs %s -o %t.win.o
+; RUN: llc -mtriple=aarch64-linux-gnu -stop-after=prolog-epilog %s -o %t.mir
+; RUN: llc -run-pass=cj-frame-symmetry-verifier %t.mir -o /dev/null
+; RUN: sed 's/ADDXri \$sp, 48/ADDXri $sp, 32/' %t.mir > %t.bad.mir
+; RUN: not llc -run-pass=cj-frame-symmetry-verifier %t.bad.mir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DELTA
+; RUN: sed 's/ADDXri \$sp, 24/ADDXri $sp, 16/' %t.mir > %t.fp.mir
+; RUN: not llc -run-pass=cj-frame-symmetry-verifier %t.fp.mir -o /dev/null 2>&1 | FileCheck %s --check-prefix=FP
+; RUN: sed 's/LDPXi \$sp, 3/LDPXi $sp, 2/' %t.mir > %t.pair.mir
+; RUN: not llc -run-pass=cj-frame-symmetry-verifier %t.pair.mir -o /dev/null 2>&1 | FileCheck %s --check-prefix=PAIR
+; FP: Cangjie frame symmetry verification failed in 'odd_gprs': frame pointer is at offset -32, but saved at -24
+; PAIR: Cangjie frame symmetry verification failed in 'odd_gprs': callee-saved register FP is restored from offset -32, but saved at -24
+; DELTA: Cangjie frame symmetry verification failed in 'odd_gprs': stack pointer is off by -16 bytes at the return in %bb.0
 
 ; On ELF, x19, LR, FP and d8 occupy 32 contiguous bytes. Darwin pairs
 ; the saves. Win64 must account for exactly the saves in its SEH record.

@@ -1,9 +1,9 @@
-; RUN: llc -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,ELF,OTHER,GROW -DARG=x9
-; RUN: llc -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,ELF,OTHER,THROW -DARG=x0
-; RUN: llc -mtriple=arm64-apple-darwin -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,MACHO,GROW -DARG=x9
-; RUN: llc -mtriple=arm64-apple-darwin -verify-machineinstrs -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,MACHO,THROW -DARG=x0
-; RUN: llc -mtriple=aarch64-pc-windows-msvc -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,WIN,OTHER,GROW -DARG=x9
-; RUN: llc -mtriple=aarch64-pc-windows-msvc -verify-machineinstrs -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,WIN,OTHER,THROW -DARG=x0
+; RUN: llc -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,ELF,OTHER,GROW -DARG=x9
+; RUN: llc -mtriple=aarch64-unknown-linux-gnu -verify-machineinstrs -cj-verify-frame-symmetry -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,ELF,OTHER,THROW -DARG=x0
+; RUN: llc -mtriple=arm64-apple-darwin -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,MACHO,GROW -DARG=x9
+; RUN: llc -mtriple=arm64-apple-darwin -verify-machineinstrs -cj-verify-frame-symmetry -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,MACHO,THROW -DARG=x0
+; RUN: llc -mtriple=aarch64-pc-windows-msvc -verify-machineinstrs -cj-verify-frame-symmetry %s -o - | FileCheck %s --check-prefixes=CHECK,WIN,OTHER,GROW -DARG=x9
+; RUN: llc -mtriple=aarch64-pc-windows-msvc -verify-machineinstrs -cj-verify-frame-symmetry -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,WIN,OTHER,THROW -DARG=x0
 
 ; Release only locals. The lowest spill must remain at or above the aligned
 ; call-site SP, including the two pairs below the frame record on Darwin.

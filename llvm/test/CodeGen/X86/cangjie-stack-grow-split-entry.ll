@@ -1,5 +1,5 @@
 ; RUN: llc -O2 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -O2 -verify-machineinstrs -cj-stack-grow=false < %s | FileCheck %s --check-prefix=THROW
+; RUN: llc -O2 -verify-machineinstrs -cj-verify-frame-symmetry -cj-stack-grow=false < %s | FileCheck %s --check-prefix=THROW
 ; Lowering the select can split the entry block before the stack check.
 ; Check the default-enabled grow path and the incoming XMM argument across it.
 ; CHECK-LABEL: split:
