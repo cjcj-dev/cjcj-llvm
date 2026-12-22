@@ -10854,6 +10854,12 @@ bool AArch64InstrInfo::isFunctionSafeToOutlineFrom(
     MachineFunction &MF, bool OutlineFromLinkOnceODRs) const {
   const Function &F = MF.getFunction();
 
+  // Outlining would move a STATEPOINT or an N2C stub call, and the return
+  // address its stack map or stub describes, into a function without a frame
+  // the Cangjie runtime can unwind.
+  if (F.hasCangjieGC() || F.hasFnAttribute("cjstub"))
+    return false;
+
   // Can F be deduplicated by the linker? If it can, don't outline from it.
   if (!OutlineFromLinkOnceODRs && F.hasLinkOnceODRLinkage())
     return false;
