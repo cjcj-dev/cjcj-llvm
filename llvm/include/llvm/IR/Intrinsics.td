@@ -959,7 +959,7 @@ def int_cj_maybe_local_write_generic : Intrinsic<[],
                                                 [IntrInaccessibleMemOrArgMemOnly, IntrHasSideEffects, IntrWillReturn,
                                                  NoCapture<ArgIndex<0>>,
                                                  NoCapture<ArgIndex<1>>, WriteOnly<ArgIndex<1>>,
-                                                 NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+                                                 NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>]>;
 def int_cj_demode_write_ref         : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty],
                                                 [IntrInaccessibleMemOrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
@@ -980,12 +980,14 @@ def int_cj_memset                              : Intrinsic<[],
                                                            [llvm_anyptr_ty, llvm_i8_ty, llvm_i64_ty, llvm_i1_ty],
                                                            [IntrArgMemOnly, IntrWriteMem, IntrHasSideEffects,
                                                             NoCapture<ArgIndex<0>>, WriteOnly<ArgIndex<0>>]>;
+// Allocation can trigger GC and change weak references in visible memory.
+// This applies to the generic and local allocation variants below as well.
 def int_cj_malloc_object                       : Intrinsic<[llvm_gcptr_ty],
                                                            [llvm_ptr_ty, llvm_i32_ty],
-                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [Throws, IntrHasSideEffects]>;
 def int_cj_malloc_array                        : Intrinsic<[llvm_gcptr_ty],
                                                            [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
-                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [Throws, IntrHasSideEffects]>;
 def int_cj_division_check_sdiv                 : Intrinsic<[llvm_anyint_ty],
                                                            [llvm_anyint_ty, llvm_anyint_ty],
                                                            [Throws, IntrHasSideEffects]>;
@@ -1087,12 +1089,12 @@ def int_cj_is_tupletype_of          : Intrinsic<[llvm_i1_ty],
                                                 [IntrSpeculatable, IntrWillReturn,
                                                  NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
 def int_cj_is_typeinfo_equal        : Intrinsic<[llvm_i1_ty],
-                                                [llvm_ptr_ty, llvm_ptr_ty], [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
+                                                [llvm_ptr_ty, llvm_ptr_ty], [IntrReadMem, IntrArgMemOnly, IntrWillReturn]>;
 def int_cj_is_reference             : Intrinsic<[llvm_i1_ty],
-                                                [llvm_ptr_ty], [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
+                                                [llvm_ptr_ty], [IntrReadMem, IntrArgMemOnly, IntrWillReturn]>;
 def int_cj_alloca_generic           : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_ptr_ty, llvm_i32_ty],
-                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [Throws, IntrHasSideEffects]>;
 def int_cj_gcwrite_generic          : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_i32_ty],
                                                 [IntrArgMemOnly, IntrWillReturn,
@@ -1119,7 +1121,7 @@ def int_cj_get_method_outertype     : Intrinsic<[llvm_ptr_ty],
 // be CSEd, hoisted or speculated like the legacy pair above.
 def int_cj_get_mtable_func_outertype : Intrinsic<[llvm_ptr_ty, llvm_ptr_ty],
                                                  [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
-                                                 [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                 [IntrHasSideEffects]>;
 // Pure lookup of a class virtual method: (ti, vtable slot, func-table index,
 // outer TypeInfo). The lazily initialized extension table it may publish is
 // idempotent, so repeated calls with the same operands return the same value
@@ -1144,15 +1146,16 @@ def int_cj_assign_generic           : Intrinsic<[],
                                                  NoCapture<ArgIndex<0>>, NoAlias<ArgIndex<0>>,
                                                  NoCapture<ArgIndex<1>>, NoAlias<ArgIndex<1>>, ReadOnly<ArgIndex<1>>,
                                                  NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
+// Copying reference fields can invoke barriers and register local roots.
 def int_cj_assign_local_generic     : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_ptr_ty],
-                                                [IntrArgMemOnly, IntrWillReturn,
+                                                [IntrInaccessibleMemOrArgMemOnly, IntrHasSideEffects, IntrWillReturn,
                                                  NoCapture<ArgIndex<0>>, NoAlias<ArgIndex<0>>,
                                                  NoCapture<ArgIndex<1>>, NoAlias<ArgIndex<1>>, ReadOnly<ArgIndex<1>>,
                                                  NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>]>;
 def int_cj_malloc_array_generic     : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_ptr_ty, llvm_i64_ty],
-                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [Throws, IntrHasSideEffects]>;
 def int_cj_array_copy_generic       : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
                                                 [IntrArgMemOnly, IntrHasSideEffects]>;
@@ -1165,16 +1168,16 @@ def int_cj_gcread_generic_payload   : Intrinsic<[],
                                                  NoCapture<ArgIndex<1>>, ReadOnly<ArgIndex<1>>, IntrHasSideEffects]>;
 def int_cj_malloc_local_object      : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_ptr_ty, llvm_i32_ty],
-                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [Throws, IntrHasSideEffects]>;
 def int_cj_malloc_local_array       : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
-                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [Throws, IntrHasSideEffects]>;
 def int_cj_malloc_local_array_generic     : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_ptr_ty, llvm_i64_ty],
-                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [Throws, IntrHasSideEffects]>;
 def int_cj_alloca_local_generic     : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_ptr_ty, llvm_i32_ty],
-                                                [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [Throws, IntrHasSideEffects]>;
 
 
 //===------------------- ObjC ARC runtime Intrinsics --------------------===//
