@@ -1,6 +1,7 @@
 ; RUN: llc -mtriple=aarch64-linux-gnu -cj-safepoint-outline -stop-after=cj-barrier-lowering < %s | FileCheck %s --check-prefix=IR
 ; RUN: llc -mtriple=aarch64-linux-gnu -cj-safepoint-outline -verify-machineinstrs < %s | FileCheck %s --check-prefix=ASM
 ; RUN: llc -mtriple=aarch64-linux-gnu -stop-after=cj-barrier-lowering < %s | FileCheck %s --check-prefix=OFF --implicit-check-not=CJ_Safepoint_Stub
+; RUN: llc -mtriple=aarch64-linux-gnu -cj-safepoint-outline -start-after=cj-barrier-lowering < %s | FileCheck %s --check-prefix=RAW --implicit-check-not=CJStubGV
 
 ; Outlining sends every safepoint in the module to one shared stub. The calls
 ; stay statepoints, with the SafepointStub ID.
@@ -21,6 +22,21 @@
 ; ASM-NOT:     CJ_MCC_HandleSafepoint
 ; ASM:       .LCJ_Safepoint_Stub:
 ; ASM:         CJ_MCC_HandleSafepoint
+
+; Only CJ_Safepoint_Stub holds the outlined check. A safepoint that was not
+; redirected to it must not leave an unreachable copy after the function body.
+; RAW-LABEL: one:
+; RAW-COUNT-2: bl CJ_MCC_HandleSafepoint
+; RAW:         br x9
+; RAW-NEXT:  .Lcj_return_ok{{[0-9]+}}:
+; RAW-NEXT:    ret{{$}}
+; RAW-NEXT:  .Lfunc_end
+; RAW-LABEL: two:
+; RAW:         bl CJ_MCC_HandleSafepoint
+; RAW:         br x9
+; RAW-NEXT:  .Lcj_return_ok{{[0-9]+}}:
+; RAW-NEXT:    ret{{$}}
+; RAW-NEXT:  .Lfunc_end
 
 ; OFF-COUNT-3: statepoint.p0(i64 3, i32 0, ptr elementtype(void ()) @CJ_MCC_HandleSafepoint,
 

@@ -852,16 +852,6 @@ void AArch64AsmPrinter::emitLOHs() {
 
 void AArch64AsmPrinter::emitFunctionBodyEnd() {
   emitCJReturnPollStubs();
-  if (EnableSafepointOutline && MF && MF->getFunction().hasCangjieGC()) {
-    bool HasSafepoint = false;
-    for (const MachineBasicBlock &MBB : *MF)
-      for (const MachineInstr &MI : MBB)
-        if (isStatepointOpcode(MI.getOpcode()) &&
-            StatepointOpers(&MI).getID() == Cangjie::CJStatepointID::Safepoint)
-          HasSafepoint = true;
-    if (HasSafepoint)
-      emitCJSafepointOutlineStub();
-  }
   if (!AArch64FI->getLOHRelated().empty())
     emitLOHs();
 }
@@ -2973,13 +2963,6 @@ void AArch64AsmPrinter::EmitToStreamer(MCStreamer &S, const MCInst &Inst) {
 }
 
 void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
-  // RET_ReallyLR is expanded to RET LR before printing; poll before leaving
-  // a Cangjie frame so a pending safepoint is observed on return.
-  if (MI->getOpcode() == AArch64::RET && MI->getNumOperands() > 0 &&
-      MI->getOperand(0).isReg() && MI->getOperand(0).getReg() == AArch64::LR &&
-      needsCJReturnPoll())
-    emitCJReturnPoll();
-
   AArch64_MC::verifyInstructionPredicates(MI->getOpcode(), STI->getFeatureBits());
 
 #ifndef NDEBUG
@@ -2988,6 +2971,11 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
     assert(STI->getInstrInfo()->getInstSizeInBytes(*MI) >= InstsEmitted * 4);
   });
 #endif
+
+  // Poll before leaving a Cangjie frame so a pending safepoint is observed on
+  // return.
+  if (AArch64InstrInfo::isCJReturnPollPoint(*MI))
+    emitCJReturnPoll();
 
   // Do any auto-generated pseudo lowerings.
   if (MCInst OutInst; lowerPseudoInstExpansion(MI, OutInst)) {

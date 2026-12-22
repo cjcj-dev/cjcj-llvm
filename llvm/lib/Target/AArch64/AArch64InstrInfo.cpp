@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "AArch64InstrInfo.h"
-#include "llvm/IR/Metadata.h"
 #include "AArch64ExpandImm.h"
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64PointerAuth.h"
@@ -27,6 +26,7 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
+#include "llvm/CodeGen/CJMetadata.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineCombinerPattern.h"
@@ -45,6 +45,7 @@
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -84,15 +85,18 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
       TM.getCodeModel() == CodeModel::Large && TT.isOSBinFormatMachO() ? 8 : 0;
   if (MI.getOpcode() == TargetOpcode::STATEPOINT ||
       MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL) {
-    // The IDs below are only meaningful in Cangjie GC functions. Plain calls
-    // are expanded by name in any caller, e.g. a "cjstub" wrapper without a GC.
-    if (!CallerFunc.hasCangjieGC())
-      return 0;
     StatepointOpers SO(&MI);
-    if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
-      return 48; // 12 instructions for direct TLAB array path
-    if (SO.getID() == Cangjie::CJStatepointID::StackCheck)
-      return 20 + (EnableStackGrow ? 32 : 16) + GotExtra;
+    // The IDs are only meaningful in Cangjie GC functions. Calls are expanded
+    // by name in any caller, e.g. a "cjstub" wrapper without a GC.
+    if (CallerFunc.hasCangjieGC()) {
+      if (!EnableSafepointOutline &&
+          SO.getID() == Cangjie::CJStatepointID::Safepoint)
+        return 24;
+      if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
+        return 48; // 12 instructions for direct TLAB array path
+      if (SO.getID() == Cangjie::CJStatepointID::StackCheck)
+        return 20 + (EnableStackGrow ? 32 : 16) + GotExtra;
+    }
     if (SO.getNumPatchBytes())
       return 0;
     MOSym = &(SO.getCallTarget());
@@ -126,6 +130,18 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
   if (Callee->isGetCJThreadId())
     return 12;
   return 0;
+}
+
+bool AArch64InstrInfo::isCJReturnPollPoint(const MachineInstr &MI) {
+  // RET_ReallyLR becomes RET LR in AArch64ExpandPseudo, before branch
+  // relaxation. RETAA and friends return through a signed LR, which the poll
+  // handler cannot do, so they are not polled.
+  const bool ReturnsToLR = MI.getOpcode() == AArch64::RET_ReallyLR ||
+                           (MI.getOpcode() == AArch64::RET &&
+                            MI.getOperand(0).getReg() == AArch64::LR);
+  const MachineFunction &MF = *MI.getMF();
+  return ReturnsToLR &&
+         needsCJReturnPoll(MF.getFunction(), MF.getTarget().getTargetTriple());
 }
 
 const MDString *AArch64InstrInfo::getCJReturnPollDescriptorPackage(
@@ -262,24 +278,17 @@ unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   if (MI.isMetaInstruction())
     return 0;
 
-  if (F.hasCangjieGC()) {
-    if (MI.getOpcode() == AArch64::RET_ReallyLR) {
-      unsigned DescriptorBytes =
-          MF->getTarget().getTargetTriple().isOSBinFormatMachO() &&
-                  getCJReturnPollDescriptorPackage(*MF)
-              ? 8
-              : 0;
-      return 40 + DescriptorBytes;
-    }
-    if (!EnableSafepointOutline &&
-        (MI.getOpcode() == TargetOpcode::STATEPOINT ||
-         MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL) &&
-        StatepointOpers(&MI).getID() == Cangjie::CJStatepointID::Safepoint) {
-      return 24;
-    }
-    if (unsigned CJBytes = getCangjieSpecificCallInstSizeInBytes(MI))
-      return CJBytes;
+  // The return poll and the return itself, see emitCJReturnPoll.
+  if (isCJReturnPollPoint(MI)) {
+    unsigned DescriptorBytes =
+        MF->getTarget().getTargetTriple().isOSBinFormatMachO() &&
+                getCJReturnPollDescriptorPackage(*MF)
+            ? 8
+            : 0;
+    return 40 + DescriptorBytes;
   }
+  if (unsigned CJBytes = getCangjieSpecificCallInstSizeInBytes(MI))
+    return CJBytes;
 
   // FIXME: We currently only handle pseudoinstructions that don't get expanded
   //        before the assembly printer.

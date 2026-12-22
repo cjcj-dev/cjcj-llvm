@@ -185,6 +185,10 @@ class AArch64InstrInfo final : public AArch64GenInstrInfo {
 public:
   explicit AArch64InstrInfo(const AArch64Subtarget &STI);
 
+  /// Returns true if AsmPrinter emits a Cangjie return poll in front of \p MI.
+  /// getInstSizeInBytes counts the poll as part of \p MI.
+  static bool isCJReturnPollPoint(const MachineInstr &MI);
+
   static const MDString *getCJReturnPollDescriptorPackage(
       const MachineFunction &MF);
 

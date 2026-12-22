@@ -405,6 +405,22 @@ static bool doesCalleeRestoreStack(CallingConv::ID CallConv, bool TailCallOpt) {
          CallConv == CallingConv::Tail || CallConv == CallingConv::SwiftTail;
 }
 
+/// Record the stack argument size of a call to a Cangjie FFI function, which
+/// AsmPrinter passes to the FFI stub.
+static void recordCJFFICallFrameSize(MachineFunction &MF,
+                                     const CallLowering::CallLoweringInfo &Info,
+                                     unsigned StackSize) {
+  if (!Info.Callee.isGlobal())
+    return;
+  const auto *Callee = dyn_cast<Function>(Info.Callee.getGlobal());
+  if (!Callee)
+    return;
+  SmallVector<CCValAssign, 1> Locs;
+  CCState State(Info.CallConv, false, MF, Locs, MF.getFunction().getContext());
+  State.AddAlignedCallFrameSizeMetaDataForCJFFI(const_cast<Function *>(Callee),
+                                                StackSize);
+}
+
 bool AArch64CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
                                       const Value *Val,
                                       ArrayRef<Register> VRegs,
@@ -434,6 +450,9 @@ bool AArch64CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
            "For each split Type there should be exactly one VReg.");
 
     SmallVector<ArgInfo, 8> SplitArgs;
+    // Whether each entry of SplitArgs is a managed reference. The EVTs have
+    // already lost the address space.
+    SmallVector<bool, 8> IsManagedRef;
     CallingConv::ID CC = F.getCallingConv();
 
     for (unsigned i = 0; i < SplitEVTs.size(); ++i) {
@@ -505,13 +524,25 @@ bool AArch64CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
         setArgFlags(CurArgInfo, AttributeList::ReturnIndex, DL, F);
       }
       splitToValueTypes(CurArgInfo, SplitArgs, DL, CC);
+      const LLT ValueTy = MRI.getType(VRegs[i]);
+      IsManagedRef.resize(SplitArgs.size(), ValueTy.isPointer() &&
+                                                ValueTy.getAddressSpace() == 1);
     }
 
     AArch64OutgoingValueAssigner Assigner(AssignFn, AssignFn, Subtarget,
                                           /*IsReturn*/ true);
     OutgoingArgHandler Handler(MIRBuilder, MRI, MIB);
-    Success = determineAndHandleAssignments(Handler, Assigner, SplitArgs,
-                                            MIRBuilder, CC, F.isVarArg());
+    SmallVector<CCValAssign, 16> RetLocs;
+    CCState CCInfo(CC, F.isVarArg(), MF, RetLocs, F.getContext());
+    Success =
+        determineAssignments(Assigner, SplitArgs, CCInfo) &&
+        handleAssignments(Handler, SplitArgs, CCInfo, RetLocs, MIRBuilder);
+
+    // Record GC-ref return registers so the return-poll stackmap reports them.
+    if (Success && F.hasCangjieGC())
+      for (const CCValAssign &VA : RetLocs)
+        if (VA.isRegLoc() && IsManagedRef[VA.getValNo()])
+          MF.addCJReturnRootReg(VA.getLocReg());
   }
 
   if (SwiftErrorVReg) {
@@ -1271,6 +1302,8 @@ bool AArch64CallLowering::lowerTailCall(
                                      CalleeCC, Info.IsVarArg))
     return false;
 
+  recordCJFFICallFrameSize(MF, Info, Assigner.StackSize);
+
   Mask = getMaskForArgs(OutArgs, Info, *TRI, MF);
 
   if (Info.IsVarArg && Info.IsMustTailCall) {
@@ -1493,13 +1526,7 @@ bool AArch64CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
           ? alignTo(Assigner.StackSize, 16)
           : 0;
 
-  if (Info.Callee.isGlobal())
-    if (const auto *CalleeF = dyn_cast<Function>(Info.Callee.getGlobal())) {
-      SmallVector<CCValAssign, 1> FFILocs;
-      CCState FFIState(Info.CallConv, false, MF, FFILocs, F.getContext());
-      FFIState.AddAlignedCallFrameSizeMetaDataForCJFFI(
-          const_cast<Function *>(CalleeF), Assigner.StackSize);
-    }
+  recordCJFFICallFrameSize(MF, Info, Assigner.StackSize);
   CallSeqStart.addImm(Assigner.StackSize).addImm(0);
   MIRBuilder.buildInstr(AArch64::ADJCALLSTACKUP)
       .addImm(Assigner.StackSize)
