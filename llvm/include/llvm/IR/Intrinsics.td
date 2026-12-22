@@ -949,33 +949,33 @@ def int_cj_copy_struct_field        : Intrinsic<[],
                                                 [IntrArgMemOnly, IntrHasSideEffects]>;
 def int_cj_maybe_local_write_ref    : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+                                                [IntrInaccessibleMemOrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
 // Both maybe-local and demode aggregate writes update the local root registry.
 def int_cj_maybe_local_write_struct : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyptr_ty, llvm_anyint_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+                                                [IntrInaccessibleMemOrArgMemOnly, IntrHasSideEffects]>;
 def int_cj_maybe_local_write_generic : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_i32_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects, IntrWillReturn,
+                                                [IntrInaccessibleMemOrArgMemOnly, IntrHasSideEffects, IntrWillReturn,
                                                  NoCapture<ArgIndex<0>>,
                                                  NoCapture<ArgIndex<1>>, WriteOnly<ArgIndex<1>>,
                                                  NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<2>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
 def int_cj_demode_write_ref         : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
-def int_cj_cross_access_barrier    : Intrinsic<[], [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [IntrInaccessibleMemOrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+def int_cj_cross_access_barrier    : Intrinsic<[], [llvm_i64_ty], [IntrHasSideEffects]>;
 def int_cj_get_exported_ref        : Intrinsic<[llvm_gcptr_ty],
-                                                [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
-def int_cj_remove_exported_ref     : Intrinsic<[], [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [llvm_i64_ty], [IntrHasSideEffects]>;
+def int_cj_remove_exported_ref     : Intrinsic<[], [llvm_i64_ty], [IntrHasSideEffects]>;
 def int_cj_create_export_handle         : Intrinsic<[llvm_i64_ty],
-                                                [llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [llvm_gcptr_ty], [IntrHasSideEffects]>;
 def int_cj_get_lambda_addr          : Intrinsic<[llvm_ptr_ty],
-                                                [llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                [llvm_gcptr_ty], [IntrHasSideEffects]>;
 
 //===------------------- Cangjie runtime Intrinsics ------------------------===//
 //
 def int_cj_get_obj_klass                       : Intrinsic<[llvm_ptr_ty],
-                                                           [llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_gcptr_ty], [IntrHasSideEffects]>;
 def int_cj_memset                              : Intrinsic<[],
                                                            [llvm_anyptr_ty, llvm_i8_ty, llvm_i64_ty, llvm_i1_ty],
                                                            [IntrArgMemOnly, IntrWriteMem, IntrHasSideEffects,
@@ -988,35 +988,35 @@ def int_cj_malloc_array                        : Intrinsic<[llvm_gcptr_ty],
                                                            [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_division_check_sdiv                 : Intrinsic<[llvm_anyint_ty],
                                                            [llvm_anyint_ty, llvm_anyint_ty],
-                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [Throws, IntrHasSideEffects]>;
 def int_cj_division_check_udiv                 : Intrinsic<[llvm_anyint_ty],
                                                            [llvm_anyint_ty, llvm_anyint_ty],
-                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [Throws, IntrHasSideEffects]>;
 def int_cj_division_check_srem                 : Intrinsic<[llvm_anyint_ty],
                                                            [llvm_anyint_ty, llvm_anyint_ty],
-                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [Throws, IntrHasSideEffects]>;
 def int_cj_division_check_urem                 : Intrinsic<[llvm_anyint_ty],
                                                            [llvm_anyint_ty, llvm_anyint_ty],
-                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [Throws, IntrHasSideEffects]>;
 def int_cj_acquire_rawdata                     : Intrinsic<[llvm_ptr_ty],
-                                                           [llvm_gcptr_ty, llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_gcptr_ty, llvm_ptr_ty], [IntrHasSideEffects]>;
 def int_cj_release_rawdata                     : Intrinsic<[],
-                                                           [llvm_gcptr_ty, llvm_ptr_ty, llvm_i32_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_gcptr_ty, llvm_ptr_ty, llvm_i32_ty], [IntrHasSideEffects]>;
 def int_cj_post_throw_exception                : Intrinsic<[llvm_gcptr_ty],
-                                                           [llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_ptr_ty], [IntrHasSideEffects]>;
 def int_cj_throw_exception                     : Intrinsic<[],
                                                            [llvm_gcptr_ty],
-                                                           [Throws, IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [Throws, IntrHasSideEffects]>;
 def int_cj_get_exception_wrapper               : Intrinsic<[llvm_ptr_ty],
-                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [], [IntrHasSideEffects]>;
 def int_cj_get_exception_typeid                : Intrinsic<[llvm_i32_ty],
-                                                           [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [], [IntrHasSideEffects]>;
 def int_cj_pre_initialize_package              : Intrinsic<[],
-                                                           [llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_ptr_ty], [IntrHasSideEffects]>;
 def int_cj_fill_in_stack_trace                 : Intrinsic<[llvm_gcptr_ty],
-                                                           [llvm_ptr_ty, llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_ptr_ty, llvm_gcptr_ty], [IntrHasSideEffects]>;
 def int_cj_string_dedup_canonical              : Intrinsic<[llvm_gcptr_ty],
-                                                           [llvm_ptr_ty, llvm_gcptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_ptr_ty, llvm_gcptr_ty], [IntrHasSideEffects]>;
 def int_cj_get_real_heap_size                  : Intrinsic<[llvm_anyint_ty],
                                                            [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_get_allocated_heap_size             : Intrinsic<[llvm_anyint_ty],
@@ -1024,7 +1024,7 @@ def int_cj_get_allocated_heap_size             : Intrinsic<[llvm_anyint_ty],
 def int_cj_get_max_heap_size                   : Intrinsic<[llvm_anyint_ty],
                                                            [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_dump_heap_data                      : Intrinsic<[llvm_i1_ty],
-                                                           [llvm_i32_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_i32_ty], [IntrHasSideEffects]>;
 def int_cj_get_thread_number                   : Intrinsic<[llvm_anyint_ty],
                                                            [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_get_blocking_thread_number          : Intrinsic<[llvm_anyint_ty],
@@ -1044,31 +1044,31 @@ def int_cj_stop_cpu_profiling                  : Intrinsic<[llvm_i1_ty],
 def int_cj_set_gc_threshold                    : Intrinsic<[],
                                                            [llvm_i64_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_invoke_gc                           : Intrinsic<[],
-                                                           [llvm_i1_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_i1_ty], [IntrHasSideEffects]>;
 def int_cj_register_implicit_exception_raisers : Intrinsic<[],
-                                                           [llvm_ptr_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+                                                           [llvm_ptr_ty], [IntrHasSideEffects]>;
 
 //===------------------- Cangjie atomic Operations Intrinsics --------------===//
 //
 def int_cj_atomic_store         : Intrinsic<[],
                                             [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty],
-                                            [IntrArgMemOnly, IntrHasSideEffects]>;
+                                            [IntrHasSideEffects]>;
 def int_cj_atomic_load          : Intrinsic<[llvm_gcptr_ty],
                                             [llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty],
-                                            [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects]>;
+                                            [IntrHasSideEffects]>;
 def int_cj_atomic_swap          : Intrinsic<[llvm_gcptr_ty],
                                             [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty],
-                                            [IntrArgMemOnly, IntrHasSideEffects]>;
+                                            [IntrHasSideEffects]>;
 def int_cj_atomic_compare_swap  : Intrinsic<[llvm_i1_ty],
                                             [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_i32_ty, llvm_i32_ty],
-                                            [IntrArgMemOnly, IntrHasSideEffects]>;
+                                            [IntrHasSideEffects]>;
 
 //===------------------- Cangjie backend Intrinsics ------------------------===//
 //
 def int_cj_get_fp_state         : Intrinsic<[llvm_i64_ty], [llvm_anyint_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_reset_fp_state       : Intrinsic<[], [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_set_location         : Intrinsic<[], [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
-def int_cj_blackhole           : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty], [IntrNoMem, IntrHasSideEffects]>;
+def int_cj_blackhole           : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty], [IntrHasSideEffects]>;
 
 //===------------------- Cangjie generic Intrinsics ------------------------===//
 //
