@@ -108,23 +108,28 @@ if (LLDB_ENABLE_PYTHON)
   endif()
   if(WIN32)
     # On Windows, FindPython3 doesn't reliably expose the runtime DLL path,
-    # only the import library. CPython's DLL naming is standard.
-    if(LLDB_ENABLE_PYTHON_LIMITED_API)
-      if(MINGW)
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "libpython${Python3_VERSION_MAJOR}.dll")
+    # only the import library. CPython's DLL naming is standard, so derive the
+    # name from that unless the user provided one.
+    if(NOT LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME)
+      # MinGW builds of CPython name the DLL libpythonX.Y.dll, but a MinGW
+      # toolchain can also link an MSVC-built CPython (pythonXY.lib), whose DLL
+      # is pythonXY.dll.
+      string(TOLOWER "${Python3_LIBRARIES}" python_import_libs)
+      if(MINGW AND NOT python_import_libs MATCHES
+         "(^|[/\\;])python[0-9]+(_d)?\\.lib(;|$)")
+        set(python_dll_prefix "libpython")
+        set(python_dll_version_separator ".")
       else()
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "python${Python3_VERSION_MAJOR}.dll")
+        set(python_dll_prefix "python")
+        set(python_dll_version_separator "")
       endif()
-    else()
-      if(MINGW)
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "libpython${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}.dll")
-      else()
-        set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
-            "python${Python3_VERSION_MAJOR}${Python3_VERSION_MINOR}.dll")
+      set(python_dll_version "${Python3_VERSION_MAJOR}")
+      if(NOT LLDB_ENABLE_PYTHON_LIMITED_API)
+        string(APPEND python_dll_version
+               "${python_dll_version_separator}${Python3_VERSION_MINOR}")
       endif()
+      set(LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME
+          "${python_dll_prefix}${python_dll_version}.dll")
     endif()
     message(STATUS "LLDB Python runtime DLL: ${LLDB_PYTHON_RUNTIME_LIBRARY_FILENAME} "
                    "(Python3_VERSION=${Python3_VERSION}, "
