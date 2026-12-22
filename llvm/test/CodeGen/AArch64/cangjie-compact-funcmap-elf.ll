@@ -2,6 +2,9 @@
 ; RUN: llc -mtriple=aarch64-linux-gnu -relocation-model=pic -function-sections -filetype=obj %s -o %t
 ; RUN: llvm-readobj -r --section-groups %t | FileCheck %s --check-prefix=OBJ
 ; RUN: llc -mtriple=aarch64-linux-gnu -cj-legacy-funcmap %s -o - | FileCheck %s --check-prefix=V2
+; RUN: llc -mtriple=aarch64-linux-gnu -relocation-model=pic -function-sections %s -o - | FileCheck %s --check-prefix=SIZE
+; RUN: llc -mtriple=aarch64-linux-gnu -cj-legacy-funcmap %s -o - | FileCheck %s --check-prefix=SIZE
+; RUN: llvm-readobj -x cjmeta_methodinfo %t | FileCheck %s --check-prefix=HEX
 
 ; Both words are relative to the same label, even in a shared object.
 ; CHECK:      .section cjmeta_funcmap3,"aR",@progbits
@@ -34,6 +37,29 @@
 ; V2-NEXT: .p2align 3
 ; V2-NEXT: .xword .Lfunc_begin0
 ; V2-NEXT: .xword .Lmethod_desc.exported
+
+; The second descriptor word is codeSize. The runtime drops every function whose
+; size is zero, so it must be the distance between the begin and end labels.
+; SIZE:      .Lmethod_desc.exported:
+; SIZE-NEXT: .word .Lstack_map.exported-.Lmethod_desc.exported
+; SIZE-NOT:  .word 0{{$}}
+; SIZE-NEXT: .word .Lfunc_end0-.Lfunc_begin0{{$}}
+; SIZE:      .Lmethod_desc.local:
+; SIZE-NEXT: .word .Lstack_map.local-.Lmethod_desc.local
+; SIZE-NOT:  .word 0{{$}}
+; SIZE-NEXT: .word .Lfunc_end1-.Lfunc_begin1{{$}}
+; SIZE:      .Lmethod_desc.shared:
+; SIZE-NEXT: .word .Lstack_map.shared-.Lmethod_desc.shared
+; SIZE-NOT:  .word 0{{$}}
+; SIZE-NEXT: .word .Lfunc_end2-.Lfunc_begin2{{$}}
+
+; Each function is shorter than 256 bytes, so only the low byte is non-zero.
+; HEX:      Hex dump of section 'cjmeta_methodinfo':
+; HEX-NEXT: 0x00000000 00000000 {{([1-9a-f][0-9a-f]|0[1-9a-f])000000}}
+; HEX:      Hex dump of section 'cjmeta_methodinfo':
+; HEX-NEXT: 0x00000000 00000000 {{([1-9a-f][0-9a-f]|0[1-9a-f])000000}}
+; HEX:      Hex dump of section 'cjmeta_methodinfo':
+; HEX-NEXT: 0x00000000 00000000 {{([1-9a-f][0-9a-f]|0[1-9a-f])000000}}
 
 $shared = comdat any
 

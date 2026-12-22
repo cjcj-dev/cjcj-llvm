@@ -333,6 +333,13 @@ void CJMetadataInfo::recordCurrentFunc() {
   if (!F.hasCangjieGC())
     return;
 
+  // The runtime drops every function whose descriptor has a zero size. Both
+  // labels exist once the body has been emitted, so a missing one means that
+  // the target's AsmPrinter calls this too early.
+  if (!AP.getFunctionBegin() || !AP.getFunctionEnd())
+    report_fatal_error("Cangjie metadata for function '" + F.getName() +
+                       "' recorded without its begin and end labels");
+
   FuncFlags[AP.CurrentFnSym] = AP.MF->getCJFuncMetaFlags();
 
   // Match AsmPrinter::emitCJMetadataInfo: only the Cangjie format needs
@@ -692,16 +699,12 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
     OS.emitValue(MethodStackMapOffset, 4);
   }
   // Emit Function size.
-  if (LLVM_UNLIKELY(FuncBegin == nullptr || FuncEnd == nullptr)) {
-    // 4: FuncSize size, 4 bytes
-    OS.emitIntValue(0, 4);
-  } else {
-    const MCExpr *FuncSize = MCBinaryExpr::createSub(
-        MCSymbolRefExpr::create(FuncEnd, Context),
-        MCSymbolRefExpr::create(FuncBegin, Context), Context);
-    // 4: FuncSize size, 4 bytes
-    OS.emitValue(FuncSize, 4);
-  }
+  assert(FuncBegin && FuncEnd && "recordCurrentFunc checks both labels");
+  const MCExpr *FuncSize = MCBinaryExpr::createSub(
+      MCSymbolRefExpr::create(FuncEnd, Context),
+      MCSymbolRefExpr::create(FuncBegin, Context), Context);
+  // 4: FuncSize size, 4 bytes
+  OS.emitValue(FuncSize, 4);
   // Emit methodName/directory/filename symbol.
   emitStackTraceInfo(FuncName, DescSymbol);
   // Emit EHTable offset.

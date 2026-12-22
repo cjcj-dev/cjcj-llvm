@@ -307,7 +307,6 @@ public:
     STI = &MF.getSubtarget<AArch64Subtarget>();
 
     SetupMachineFunction(MF);
-    CMI.recordCurrentFunc();
 
     if (STI->isTargetCOFF()) {
       bool Local = MF.getFunction().hasLocalLinkage();
@@ -327,6 +326,9 @@ public:
 
     // Emit the XRay table for this function.
     emitXRayTable();
+
+    // The function end label exists only after the body has been emitted.
+    CMI.recordCurrentFunc();
 
     // We didn't modify anything.
     return false;
