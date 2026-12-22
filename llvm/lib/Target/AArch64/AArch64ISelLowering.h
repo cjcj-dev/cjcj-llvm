@@ -63,6 +63,9 @@ class AArch64Subtarget;
 
 class AArch64TargetLowering : public TargetLowering {
 public:
+  bool shouldKeepCangjieCallDirect(const Value *Callee,
+                                   const Function &Caller) const;
+
   bool isCangjieGetFPStateInstr(unsigned Opcode) const override;
   explicit AArch64TargetLowering(const TargetMachine &TM,
                                  const AArch64Subtarget &STI);

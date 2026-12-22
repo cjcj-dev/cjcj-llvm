@@ -3151,6 +3151,11 @@ bool AArch64FastISel::fastLowerCall(CallLoweringInfo &CLI) {
   if (!Callee && !Symbol)
     return false;
 
+  // Let SelectionDAG preserve the direct call for AsmPrinter.
+  if (Subtarget->getTargetLowering()->shouldKeepCangjieCallDirect(
+          Callee, MF->getFunction()))
+    return false;
+
   // Allow SelectionDAG isel to handle calls to functions like setjmp that need
   // a bti instruction following the call.
   if (CLI.CB && CLI.CB->hasFnAttr(Attribute::ReturnsTwice) &&

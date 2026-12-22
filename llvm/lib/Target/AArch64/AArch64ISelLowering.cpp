@@ -10175,6 +10175,21 @@ static bool shouldLowerTailCallStackArg(const MachineFunction &MF,
   return true;
 }
 
+// Large Mach-O calls normally go through the GOT. Keep the callee symbol
+// visible until AsmPrinter can expand the call and emit its own GOT loads.
+bool AArch64TargetLowering::shouldKeepCangjieCallDirect(
+    const Value *Callee, const Function &Caller) const {
+  if (getTargetMachine().getCodeModel() != CodeModel::Large ||
+      !Subtarget->isTargetMachO())
+    return false;
+  const auto *F = dyn_cast_or_null<Function>(Callee);
+  return F && (F->isCangjieSafepointStub() || F->isCangjieSafePoint() ||
+               F->isCangjieStackCheck() || F->isCangjieThrowException() ||
+               F->isGetCJThreadId() ||
+               F->getName() == "CJ_MRT_PreInitializePackage" ||
+               F->isCangjieNativeStub(Caller));
+}
+
 /// LowerCall - Lower a call to a callseq_start + CALL + callseq_end chain,
 /// and add input and output parameter nodes.
 SDValue
@@ -10738,8 +10753,9 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
         const_cast<Function *>(dyn_cast<Function>(G->getGlobal())),
         CallFrameSizeForCJFFI);
     CalledGlobal = G->getGlobal();
-    OpFlags = Subtarget->classifyGlobalFunctionReference(CalledGlobal,
-                                                         getTargetMachine());
+    if (!shouldKeepCangjieCallDirect(CalledGlobal, MF.getFunction()))
+      OpFlags = Subtarget->classifyGlobalFunctionReference(CalledGlobal,
+                                                           getTargetMachine());
     if (OpFlags & AArch64II::MO_GOT) {
       Callee = DAG.getTargetGlobalAddress(CalledGlobal, DL, PtrVT, 0, OpFlags);
       Callee = DAG.getNode(AArch64ISD::LOADgot, DL, PtrVT, Callee);

@@ -617,25 +617,30 @@ void AArch64AsmPrinter::emitCJReturnPoll() {
   auto *PC = OutContext.createTempSymbol("cj_return_pc");
   OutStreamer->emitLabel(PC);
   SM.recordCJReturnMap(*PC);
-  EmitToStreamer(*OutStreamer, MCInstBuilder(LDRXui)
-      .addReg(X9).addReg(X28)
-      .addImm(getSafepointCheckAddrOffsetInCJTLS() / 8));
+  EmitToStreamer(*OutStreamer,
+                 MCInstBuilder(LDRXui).addReg(X16).addReg(X28).addImm(
+                     getSafepointCheckAddrOffsetInCJTLS() / 8));
+  // SP exceeds the poll word when the poll is armed or the frame crosses
+  // the stack watermark. Testing the low bit alone misses the watermark.
+  EmitToStreamer(
+      *OutStreamer,
+      MCInstBuilder(SUBSXrx64).addReg(XZR).addReg(SP).addReg(X16).addImm(
+          AArch64_AM::getArithExtendImm(AArch64_AM::UXTX, 0)));
 
   if (AArch64FI->useInlineCJSlowPaths()) {
-    EmitToStreamer(*OutStreamer, MCInstBuilder(ANDSXri)
-        .addReg(XZR).addReg(X9)
-        .addImm(AArch64_AM::encodeLogicalImmediate(1, 64)));
     auto *Resume = OutContext.createTempSymbol("cj_return_ok");
-    EmitToStreamer(*OutStreamer, MCInstBuilder(Bcc)
-        .addImm(AArch64CC::EQ)
-        .addExpr(MCSymbolRefExpr::create(Resume, OutContext)));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(Bcc)
+                       .addImm(AArch64CC::LS)
+                       .addExpr(MCSymbolRefExpr::create(Resume, OutContext)));
     emitCJReturnPollSlowPath(PC);
     OutStreamer->emitLabel(Resume);
   } else {
     auto *Slow = OutContext.createTempSymbol("cj_return_slow");
-    EmitToStreamer(*OutStreamer, MCInstBuilder(TBNZW)
-        .addReg(W9).addImm(0)
-        .addExpr(MCSymbolRefExpr::create(Slow, OutContext)));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(Bcc)
+                       .addImm(AArch64CC::HI)
+                       .addExpr(MCSymbolRefExpr::create(Slow, OutContext)));
     CJReturnPolls.emplace_back(PC, Slow);
   }
 }
@@ -668,7 +673,9 @@ void AArch64AsmPrinter::emitCJReturnPollSlowPath(MCSymbol *PC) {
   // parent instruction, which the generic GOT lowering dereferences.
   auto *Handler = GetExternalSymbolSymbol("CJ_MCC_HandleReturnSafepoint");
   const MCExpr *PageE, *OffE;
-  if (getSubtargetInfo().getTargetTriple().isOSBinFormatMachO()) {
+  const bool IsMachO =
+      getSubtargetInfo().getTargetTriple().isOSBinFormatMachO();
+  if (IsMachO) {
     PageE = MCSymbolRefExpr::create(Handler, AArch64::S_MACHO_GOTPAGE, OutContext);
     OffE = MCSymbolRefExpr::create(Handler, AArch64::S_MACHO_GOTPAGEOFF,
                                    OutContext);
@@ -687,7 +694,20 @@ void AArch64AsmPrinter::emitCJReturnPollSlowPath(MCSymbol *PC) {
   if (!FunctionBegin)
     FunctionBegin = CurrentFnSym;
   emitCJPageAddress(X17, FunctionBegin);
-  emitCJPageAddress(X16, PC);
+  // Use one ADR for the nearby return site to match getInstSizeInBytes.
+  EmitToStreamer(*OutStreamer, MCInstBuilder(ADR).addReg(X16).addExpr(
+                                   MCSymbolRefExpr::create(PC, OutContext)));
+  // Mach-O coalescing may leave several __cjfuncmap pairs for one startPC.
+  // The runtime reads this atom's descriptor from x10 to disambiguate them.
+  if (IsMachO) {
+    if (const MDString *Package =
+            AArch64InstrInfo::getCJReturnPollDescriptorPackage(*MF)) {
+      auto *Desc =
+          OutContext.getOrCreateSymbol(".Lmethod_desc." + Package->getString() +
+                                       "." + CurrentFnSym->getName());
+      emitCJPageAddress(X10, Desc);
+    }
+  }
   EmitToStreamer(*OutStreamer, MCInstBuilder(BR).addReg(X9));
 }
 

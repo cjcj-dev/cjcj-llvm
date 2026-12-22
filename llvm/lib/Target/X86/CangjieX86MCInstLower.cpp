@@ -302,11 +302,10 @@ void X86AsmPrinter::emitCJReturnPollStubs() {
               .addReg(0));
     }
     const bool IsCOFF = TT.isOSBinFormatCOFF();
-    const bool IsMachO = TT.isOSBinFormatMachO();
-    auto *Handler = GetExternalSymbolSymbol(
-        IsCOFF ? "__imp_CJ_MCC_HandleReturnSafepoint"
-               : IsMachO ? "_CJ_MCC_HandleReturnSafepoint"
-                         : "CJ_MCC_HandleReturnSafepoint");
+    // GetExternalSymbolSymbol applies the Mach-O '_' prefix itself.
+    auto *Handler =
+        GetExternalSymbolSymbol(IsCOFF ? "__imp_CJ_MCC_HandleReturnSafepoint"
+                                       : "CJ_MCC_HandleReturnSafepoint");
     // Tail-jump through the handler's GOT slot (the COFF __imp_ symbol is
     // already the import slot), as the LLVM 15 Cangjie fork does.
     EmitAndCountInstruction(
@@ -502,15 +501,14 @@ void X86AsmPrinter::emitMetadataAddress() {
     FuncSym = OutContext.getOrCreateSymbol("CJ_MRT_PreInitializePackage");
   } else if (TT.isOSBinFormatMachO()) {
     // movq  __CJMetadataStart@GOTPCREL(%rip), %rax
-    EmitAndCountInstruction(
-        MCInstBuilder(X86::MOV64rm)
-            .addReg(X86::RAX)
-            .addReg(X86::RIP)
-            .addImm(1)
-            .addReg(0)
-            .addExpr(MCSymbolRefExpr::create(
-                MetadataStart, OutContext))
-            .addReg(0));
+    EmitAndCountInstruction(MCInstBuilder(X86::MOV64rm)
+                                .addReg(X86::RAX)
+                                .addReg(X86::RIP)
+                                .addImm(1)
+                                .addReg(0)
+                                .addExpr(MCSymbolRefExpr::create(
+                                    MetadataStart, X86::S_GOTPCREL, OutContext))
+                                .addReg(0));
     // movq (%rax), %rdi
     EmitAndCountInstruction(MCInstBuilder(X86::MOV64rm)
                                 .addReg(X86::RDI)
