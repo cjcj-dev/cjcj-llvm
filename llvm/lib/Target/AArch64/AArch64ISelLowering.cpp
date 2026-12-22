@@ -35446,5 +35446,3 @@ SDValue AArch64TargetLowering::LowerFCANONICALIZE(SDValue Op,
   In = DAG.getNode(AArch64ISD::FMINNM_PRED, DL, ContainerVT, Pg, In, In);
   return convertFromScalableVector(DAG, VT, In);
 }
-
-bool llvm::AArch64TargetLowering::isCangjieGetFPStateInstr(unsigned) const { return false; }

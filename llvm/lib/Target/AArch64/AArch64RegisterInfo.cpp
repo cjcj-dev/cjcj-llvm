@@ -45,8 +45,6 @@ AArch64RegisterInfo::AArch64RegisterInfo(const Triple &TT, unsigned HwMode)
   AArch64_MC::initLLVMToCVRegMapping(this);
 }
 
-MCPhysReg AArch64RegisterInfo::getX8Register() const { return AArch64::X8; }
-
 const std::vector<MCPhysReg>
 AArch64RegisterInfo::getArgRegs(const MachineFunction &) const {
   return {AArch64::X0, AArch64::X1, AArch64::X2, AArch64::X3,

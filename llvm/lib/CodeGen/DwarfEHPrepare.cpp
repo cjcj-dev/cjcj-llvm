@@ -202,7 +202,7 @@ bool DwarfEHPrepare::InsertUnwindResumeCalls() {
   // Cangjie uses token-typed landing pads and lowers their unwind edges in
   // the managed runtime pipeline. DwarfEHPrepare only understands the native
   // aggregate landing-pad ABI.
-  const bool CangjieSrc = F.hasFnAttribute("cangjie");
+  const bool CangjieSrc = F.hasCangjieGC();
   if (isScopedEHPersonality(Pers))
     return false;
 

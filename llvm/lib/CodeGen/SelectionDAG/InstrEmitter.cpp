@@ -1060,8 +1060,7 @@ EmitMachineNode(SDNode *Node, bool IsClone, bool IsCloned,
   if (II.isVariadic())
     assert(NumMIOperands >= II.getNumOperands() &&
            "Too few operands for a variadic node!");
-  else if (!(MF->getFunction().hasCangjieGC() &&
-             TLI->isCangjieGetFPStateInstr(Opc)))
+  else
     assert(NumMIOperands >= II.getNumOperands() &&
            NumMIOperands <=
                II.getNumOperands() + II.implicit_defs().size() + NumImpUses &&

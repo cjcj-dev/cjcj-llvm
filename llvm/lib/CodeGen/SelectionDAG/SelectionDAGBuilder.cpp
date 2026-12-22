@@ -12,7 +12,6 @@
 
 #include "SelectionDAGBuilder.h"
 #include "../CJGCState.h"
-#include "../CJGCState.h"
 #include "SDNodeDbgValue.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -7867,16 +7866,6 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
   case Intrinsic::cj_atomic_swap:
   case Intrinsic::cj_atomic_compare_swap:
     llvm_unreachable("GC failed to lower gcread/gcwrite intrinsics!");
-  case Intrinsic::cj_get_fp_state:
-    Res = DAG.getNode(ISD::GET_FP_STATE, sdl, {MVT::i64, MVT::Other},
-                      {getRoot(), getValue(I.getArgOperand(0))});
-    setValue(&I, Res);
-    return;
-  case Intrinsic::cj_reset_fp_state:
-    Res = DAG.getNode(ISD::RESET_FP_STATE, sdl, MVT::Other, getRoot());
-    setValue(&I, Res);
-    DAG.setRoot(Res.getValue(0));
-    return;
   case Intrinsic::get_rounding:
     Res = DAG.getNode(ISD::GET_ROUNDING, sdl, {MVT::i32, MVT::Other}, getRoot());
     setValue(&I, Res);

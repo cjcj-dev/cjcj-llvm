@@ -222,7 +222,9 @@ void MachineFunction::init() {
 
   setUnsafeStackSize(F, *FrameInfo);
 
-  if (CanRealignSP && F.hasFnAttribute(Attribute::StackAlignment))
+  // Cangjie frames that opt out of realignment keep the default alignment.
+  if (F.hasFnAttribute(Attribute::StackAlignment) &&
+      (CanRealignSP || !F.hasCangjieGC()))
     FrameInfo->ensureMaxAlignment(*F.getFnStackAlign());
 
   ConstantPool = new (Allocator) MachineConstantPool(getDataLayout());

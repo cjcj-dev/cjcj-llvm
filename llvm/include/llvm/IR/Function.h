@@ -1012,7 +1012,6 @@ public:
   bool isCangjieSafePoint() const { return getName() == "CJ_MCC_HandleSafepoint"; }
   bool isCangjieSafepointStub() const { return getName() == "CJ_Safepoint_Stub"; }
   bool isGetCJThreadId() const { return getName() == "GetCJThreadIdForMutexOpt"; }
-  bool isCangjieNewObject() const { return getName() == "CJ_MCC_NewObject"; }
   bool isCangjieNativeStub(const Function &Caller) const {
     return hasFnAttribute("cj2c") ||
            (hasFnAttribute("c2cj") && Caller.hasFnAttribute("cjstub"));

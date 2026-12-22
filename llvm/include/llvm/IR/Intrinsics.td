@@ -1067,8 +1067,6 @@ def int_cj_atomic_compare_swap  : Intrinsic<[llvm_i1_ty],
 
 //===------------------- Cangjie backend Intrinsics ------------------------===//
 //
-def int_cj_get_fp_state         : Intrinsic<[llvm_i64_ty], [llvm_anyint_ty], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
-def int_cj_reset_fp_state       : Intrinsic<[], [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_set_location         : Intrinsic<[], [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_blackhole           : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty], [IntrHasSideEffects]>;
 

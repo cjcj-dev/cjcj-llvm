@@ -1191,10 +1191,6 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     NumBytes = 0;
   }
 
-  // Check stack bounds before subtracting the local frame so CJ_MCC_StackGrowStub
-  // never writes its save area below the stack allocation.
-  MBBI = preCJStackCheck(MF, MBBI, static_cast<int32_t>(MFI.getStackSize()));
-
   if (NumBytes) {
     // Adjust SP after all the callee-save spills.
     if (AFI->getNumAlignedDPRCS2Regs() == 0 &&
