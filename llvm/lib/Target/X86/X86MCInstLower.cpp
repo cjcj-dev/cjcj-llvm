@@ -902,6 +902,7 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
     }
   }
 
+  bool EmitWinEHNop = false;
   if (unsigned PatchBytes = SOpers.getNumPatchBytes()) {
     assert(!IsTailCallStatepoint &&
            "tail call statepoint cannot request patch bytes");
@@ -954,15 +955,19 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
     CallInst.setOpcode(CallOpcode);
     CallInst.addOperand(CallTargetMCOp);
     OutStreamer->emitInstruction(CallInst, getSubtargetInfo());
-    maybeEmitNopAfterCallForWindowsEH(&MI);
+    EmitWinEHNop = !IsTailCallStatepoint;
   }
 
   // Record our statepoint node in the same section used by STACKMAP
-  // and PATCHPOINT
+  // and PATCHPOINT. Emit the label before any Windows EH post-call NOP so the
+  // recorded PC matches the return address pushed by the call instruction.
   auto &Ctx = OutStreamer->getContext();
   MCSymbol *MILabel = Ctx.createTempSymbol();
   OutStreamer->emitLabel(MILabel);
   SM.recordStatepoint(*MILabel, MI);
+
+  if (EmitWinEHNop)
+    maybeEmitNopAfterCallForWindowsEH(&MI);
 }
 
 void X86AsmPrinter::LowerFAULTING_OP(const MachineInstr &FaultingMI,
