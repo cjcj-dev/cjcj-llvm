@@ -54,7 +54,7 @@ class MCSectionWasm final : public MCSection {
                 const MCSymbolWasm *Group, unsigned UniqueID, MCSymbol *Begin)
       : MCSection(Name, K.isText(), /*IsVirtual=*/false, Begin),
         UniqueID(UniqueID), Group(Group),
-        IsWasmData(K.isReadOnly() || K.isWriteable()),
+        IsWasmData(K.isReadOnly() || K.isWriteable() || K.isCJReadOnly()),
         IsMetadata(K.isMetadata()), SegmentFlags(SegmentFlags) {}
 
 public:
