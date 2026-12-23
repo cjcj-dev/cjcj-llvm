@@ -5525,6 +5525,11 @@ void AsmPrinter::emitCangjieStackCheck(const MachineInstr &MI) {
 
 bool AsmPrinter::tryEmitCangjieSpecificCallByMOSym(
     const MachineInstr *MI, const MachineOperand &MOSym, unsigned Opcode) {
+  // Only X86 and AArch64 implement the expansions below. On any other target
+  // the hooks are no-ops, so claiming the call here would silently drop it.
+  const Triple &TT = TM.getTargetTriple();
+  if (!TT.isX86() && !TT.isAArch64())
+    return false;
   if (!MOSym.isGlobal())
     return false;
   const auto *Callee = dyn_cast<const Function>(MOSym.getGlobal());
