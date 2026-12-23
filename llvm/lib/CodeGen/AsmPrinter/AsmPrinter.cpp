@@ -885,8 +885,10 @@ void AsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
   MCSection *TheSection = getObjFileLowering().SectionForGlobal(GV, GVKind, TM);
 
   // If we have a bss global going to a section that supports the
-  // zerofill directive, do so here.
-  if (GVKind.isBSS() && MAI.isMachO() && TheSection->isBssSection()) {
+  // zerofill directive, do so here. Cangjie metadata needs the .LRef. label that
+  // is emitted below, because the metadata tables refer to it.
+  if (GVKind.isBSS() && MAI.isMachO() && TheSection->isBssSection() &&
+      !GV->isCJMeta()) {
     if (Size == 0)
       Size = 1; // zerofill of 0 bytes is undefined.
     emitLinkage(GV, GVSym);

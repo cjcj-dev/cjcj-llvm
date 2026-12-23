@@ -721,6 +721,14 @@ bool GlobalMergeImpl::run(Module &M) {
     if (isMustKeepGlobalVariable(&GV))
       continue;
 
+    // Cangjie metadata is collected from the attributes of each global variable.
+    // Merging would replace the variable with an alias into an untagged struct
+    // and silently drop it, e.g. a static GC root from the root table. Keep this
+    // in sync with isUnmergeableGlobal() in ConstantMerge.cpp.
+    if (GV.hasAttribute("cj-native") || GV.isCJMeta() ||
+        GV.hasAttribute("cjstring_literal") || GV.hasAttribute("cjstring_data"))
+      continue;
+
     // Don't merge tagged globals, as each global should have its own unique
     // memory tag at runtime. TODO(hctim): This can be relaxed: constant globals
     // with compatible alignment and the same contents may be merged as long as
