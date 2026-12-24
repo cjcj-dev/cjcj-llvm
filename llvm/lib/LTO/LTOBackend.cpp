@@ -320,6 +320,8 @@ static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
                               Conf.VerifyEach);
   SI.registerCallbacks(PIC, &MAM);
   PassBuilder PB(TM, Conf.PTO, PGOOpt, &PIC);
+  PB.setLTOExportSummary(ExportSummary);
+  PB.setThinLTOImportSummary(ImportSummary);
 
   RegisterPassPlugins(Conf, PB);
 

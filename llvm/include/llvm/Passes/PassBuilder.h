@@ -649,6 +649,22 @@ public:
     return FS;
   }
 
+  /// Set or get the ThinLTO import summary index exposed by LTOBackend to
+  /// custom post-link pass pipelines registered by plugins.
+  void setThinLTOImportSummary(const ModuleSummaryIndex *Summary) {
+    ThinLTOImportSummary = Summary;
+  }
+  const ModuleSummaryIndex *getThinLTOImportSummary() const {
+    return ThinLTOImportSummary;
+  }
+
+  /// Set or get the regular LTO export summary index exposed by LTOBackend to
+  /// custom post-link pass pipelines registered by plugins.
+  void setLTOExportSummary(ModuleSummaryIndex *Summary) {
+    LTOExportSummary = Summary;
+  }
+  ModuleSummaryIndex *getLTOExportSummary() const { return LTOExportSummary; }
+
   // Invoke the callbacks registered for the various extension points.
   // Custom pipelines should use these to invoke the callbacks registered
   // by TargetMachines and other clients.
@@ -863,6 +879,11 @@ private:
   // Callbacks to parse `filter` parameter in register allocation passes
   SmallVector<std::function<RegAllocFilterFunc(StringRef)>, 2>
       RegClassFilterParsingCallbacks;
+
+  // Per-PassBuilder LTO summary indices populated by LTOBackend before
+  // registering pass plugins and parsing custom LTO pipelines.
+  const ModuleSummaryIndex *ThinLTOImportSummary = nullptr;
+  ModuleSummaryIndex *LTOExportSummary = nullptr;
 };
 
 /// This utility template takes care of adding require<> and invalidate<>

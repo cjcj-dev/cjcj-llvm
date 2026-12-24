@@ -20,10 +20,27 @@ struct TestModulePass : public OptionalPassInfoMixin<TestModulePass> {
 
   static void registerCallbacks(PassBuilder &PB) {
     PB.registerPipelineParsingCallback(
-        [](StringRef Name, ModulePassManager &PM,
-           ArrayRef<PassBuilder::PipelineElement> InnerPipeline) {
+        [&PB](StringRef Name, ModulePassManager &PM,
+              ArrayRef<PassBuilder::PipelineElement> InnerPipeline) {
           if (Name == "plugin-pass") {
             PM.addPass(TestModulePass());
+            return true;
+          }
+          if (Name == "thinlto-summary-plugin") {
+            const ModuleSummaryIndex *ImportSummary =
+                PB.getThinLTOImportSummary();
+            if (!ImportSummary)
+              return false;
+            PM.addPass(PB.buildThinLTODefaultPipeline(OptimizationLevel::O2,
+                                                      ImportSummary));
+            return true;
+          }
+          if (Name == "lto-summary-plugin") {
+            ModuleSummaryIndex *ExportSummary = PB.getLTOExportSummary();
+            if (!ExportSummary)
+              return false;
+            PM.addPass(PB.buildLTODefaultPipeline(OptimizationLevel::O2,
+                                                  ExportSummary));
             return true;
           }
           return false;

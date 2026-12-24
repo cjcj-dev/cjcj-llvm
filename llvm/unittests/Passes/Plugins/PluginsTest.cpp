@@ -10,13 +10,22 @@
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Config/config.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ModuleSummaryIndex.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/LTO/Config.h"
+#include "llvm/LTO/LTOBackend.h"
+#include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Host.h"
 #include "llvm/Testing/Support/Error.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "gtest/gtest.h"
@@ -136,5 +145,123 @@ TEST(PluginsTests, LoadMultiplePlugins) {
     auto *Init = cast<GlobalVariable>(GV)->getInitializer();
     auto *CI = cast<ConstantInt>(Init);
     ASSERT_EQ(CI->getSExtValue(), 28);
+  }
+}
+
+TEST(PluginsTests, LTOBackendPassesSummaryToPlugin) {
+#if !defined(LLVM_ENABLE_PLUGINS)
+  GTEST_SKIP();
+#endif
+
+  InitializeAllTargetInfos();
+  InitializeAllTargets();
+  InitializeAllTargetMCs();
+
+  Triple TT(sys::getDefaultTargetTriple());
+  std::string TargetErr;
+  const Target *TheTarget = TargetRegistry::lookupTarget(TT, TargetErr);
+  if (!TheTarget)
+    GTEST_SKIP() << TargetErr;
+
+  std::unique_ptr<TargetMachine> TM(TheTarget->createTargetMachine(
+      TT, "generic", "", TargetOptions(), Reloc::PIC_));
+  ASSERT_NE(TM, nullptr);
+
+  auto PluginPath = LibPath();
+  ASSERT_NE("", PluginPath);
+  Expected<PassPlugin> Plugin = PassPlugin::Load(PluginPath);
+  ASSERT_TRUE(!!Plugin) << "Plugin path: " << PluginPath;
+
+  // Outside LTOBackend, PassBuilder starts with null summary indices.
+  {
+    PassBuilder PB;
+    Plugin->registerPassBuilderCallbacks(PB);
+    ModulePassManager PM;
+    EXPECT_EQ(PB.getThinLTOImportSummary(), nullptr);
+    EXPECT_EQ(PB.getLTOExportSummary(), nullptr);
+    EXPECT_THAT_ERROR(PB.parsePassPipeline(PM, "thinlto-summary-plugin"),
+                      Failed());
+    EXPECT_THAT_ERROR(PB.parsePassPipeline(PM, "lto-summary-plugin"), Failed());
+  }
+
+  // ThinLTO postlink exposes ImportSummary to the plugin so WholeProgramDevirt
+  // devirtualizes a single-implementation call site.
+  {
+    LLVMContext C;
+    SMDiagnostic Err;
+    std::unique_ptr<Module> M = parseAssemblyString(R"IR(
+declare i1 @llvm.type.test(ptr, metadata)
+declare void @llvm.assume(i1)
+declare i32 @singleimpl1(ptr)
+
+define i32 @caller(ptr %obj) {
+  %vtable = load ptr, ptr %obj
+  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  call void @llvm.assume(i1 %p)
+  %fptr = load ptr, ptr %vtable
+  %res = call i32 %fptr(ptr %obj)
+  ret i32 %res
+}
+)IR",
+                                                    Err, C);
+    ASSERT_NE(M, nullptr);
+    M->setTargetTriple(TT);
+    M->setDataLayout(TM->createDataLayout());
+
+    ModuleSummaryIndex Index(/*HaveGVs=*/false);
+    TypeIdSummary &TIS = Index.getOrInsertTypeIdSummary("typeid1");
+    TIS.WPDRes[0].TheKind = WholeProgramDevirtResolution::SingleImpl;
+    TIS.WPDRes[0].SingleImplName = "singleimpl1";
+
+    lto::Config Conf;
+    Conf.OptLevel = 2;
+    Conf.OptPipeline = "thinlto-summary-plugin";
+    Conf.LoadedPassPlugins.push_back(&*Plugin);
+
+    ASSERT_TRUE(lto::opt(Conf, TM.get(), /*Task=*/0, *M, /*IsThinLTO=*/true,
+                         /*ExportSummary=*/nullptr, /*ImportSummary=*/&Index,
+                         {}, {}));
+
+    Function *Caller = M->getFunction("caller");
+    ASSERT_NE(Caller, nullptr);
+    bool SawDirectCall = false;
+    bool SawIndirectCall = false;
+    for (Instruction &I : instructions(*Caller)) {
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (Function *Callee = CB->getCalledFunction()) {
+          if (Callee->getName() == "singleimpl1")
+            SawDirectCall = true;
+        } else {
+          SawIndirectCall = true;
+        }
+      }
+    }
+    EXPECT_TRUE(SawDirectCall);
+    EXPECT_FALSE(SawIndirectCall);
+  }
+
+  // Regular LTO postlink exposes ExportSummary to the plugin.
+  {
+    LLVMContext C;
+    SMDiagnostic Err;
+    std::unique_ptr<Module> M = parseAssemblyString(R"IR(
+define i32 @f(i32 %x) {
+  ret i32 %x
+}
+)IR",
+                                                    Err, C);
+    ASSERT_NE(M, nullptr);
+    M->setTargetTriple(TT);
+    M->setDataLayout(TM->createDataLayout());
+
+    ModuleSummaryIndex Index(/*HaveGVs=*/false);
+    lto::Config Conf;
+    Conf.OptLevel = 2;
+    Conf.OptPipeline = "lto-summary-plugin";
+    Conf.LoadedPassPlugins.push_back(&*Plugin);
+
+    ASSERT_TRUE(lto::opt(Conf, TM.get(), /*Task=*/0, *M, /*IsThinLTO=*/false,
+                         /*ExportSummary=*/&Index, /*ImportSummary=*/nullptr,
+                         {}, {}));
   }
 }
