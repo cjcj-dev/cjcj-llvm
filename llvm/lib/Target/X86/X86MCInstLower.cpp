@@ -3196,7 +3196,6 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   const MCSymbolRefExpr *SlowExpr = MCSymbolRefExpr::create(LSlow, OutContext);
   unsigned AllocBufferReg = X86::R9;
   unsigned AllocPtrReg = X86::RAX;
-  unsigned LimitReg = X86::R10;
   unsigned TmpReg;
   unsigned ArgReg0;
   unsigned ArgReg1;
@@ -3230,13 +3229,6 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
                            .addReg(0)
                            .addImm(CangjieTLABLayout::TopOffset)
                            .addReg(0);
-  MCInst GetLimit = MCInstBuilder(X86::MOV64rm)
-                        .addReg(LimitReg)
-                        .addReg(AllocBufferReg)
-                        .addImm(1)
-                        .addReg(0)
-                        .addImm(CangjieTLABLayout::EndOffset)
-                        .addReg(0);
   MCInst CalNewAllocPtr = MCInstBuilder(X86::LEA64r)
                               .addReg(TmpReg)
                               .addReg(AllocPtrReg)
@@ -3245,8 +3237,13 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
                               .addImm(0)
                               .addReg(0);
 
-  MCInst CmpNewAllocPtrWithLimit =
-      MCInstBuilder(X86::CMP64rr).addReg(TmpReg).addReg(LimitReg);
+  MCInst CmpNewAllocPtrWithLimit = MCInstBuilder(X86::CMP64rm)
+                                       .addReg(TmpReg)
+                                       .addReg(AllocBufferReg)
+                                       .addImm(1)
+                                       .addReg(0)
+                                       .addImm(CangjieTLABLayout::EndOffset)
+                                       .addReg(0);
 
   MCInst JmpGToLSLow =
       MCInstBuilder(X86::JCC_1).addExpr(SlowExpr).addImm(X86::COND_G);
@@ -3280,7 +3277,6 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   MCInst CallNewArraySlowPath = MCInstBuilder(X86::CALL64pcrel32).addOperand(
       MCInstLowering.LowerMachineOperand(&MI, MOSym));
   EmitAndCountInstruction(GetAllocPtr);
-  EmitAndCountInstruction(GetLimit);
   EmitAndCountInstruction(CalNewAllocPtr);
   EmitAndCountInstruction(CmpNewAllocPtrWithLimit);
   EmitAndCountInstruction(JmpGToLSLow);

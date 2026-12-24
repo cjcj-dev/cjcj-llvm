@@ -489,7 +489,6 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
     MCInst &CallNewObjSlowPath) {
   unsigned AllocBufferReg;
   unsigned AllocPtrReg;
-  unsigned LimitReg;
   unsigned TmpReg;
   unsigned ArgReg0;
   unsigned ArgReg1;
@@ -497,14 +496,12 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
   if (!getSubtargetInfo().getTargetTriple().isOSWindows()) {
     AllocBufferReg = X86::RDX;
     AllocPtrReg = X86::RAX;
-    LimitReg = X86::RCX;
     TmpReg = X86::R8;
     ArgReg0 = X86::RDI;
     ArgReg1 = X86::RSI;
   } else {
     AllocBufferReg = X86::R9;
     AllocPtrReg = X86::RAX;
-    LimitReg = X86::R10;
     TmpReg = X86::R8;
     ArgReg0 = X86::RCX;
     ArgReg1 = X86::RDX;
@@ -525,13 +522,6 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
                            .addReg(0)
                            .addImm(CangjieTLABLayout::TopOffset)
                            .addReg(0);
-  MCInst GetLimit = MCInstBuilder(X86::MOV64rm)
-                        .addReg(LimitReg)
-                        .addReg(AllocBufferReg)
-                        .addImm(1)
-                        .addReg(0)
-                        .addImm(CangjieTLABLayout::EndOffset)
-                        .addReg(0);
   MCInst CalNewAllocPtr = MCInstBuilder(X86::LEA64r)
                               .addReg(TmpReg)
                               .addReg(AllocPtrReg)
@@ -540,8 +530,13 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
                               .addImm(0)
                               .addReg(0);
 
-  MCInst CmpNewAllocPtrWithLimit =
-      MCInstBuilder(X86::CMP64rr).addReg(TmpReg).addReg(LimitReg);
+  MCInst CmpNewAllocPtrWithLimit = MCInstBuilder(X86::CMP64rm)
+                                       .addReg(TmpReg)
+                                       .addReg(AllocBufferReg)
+                                       .addImm(1)
+                                       .addReg(0)
+                                       .addImm(CangjieTLABLayout::EndOffset)
+                                       .addReg(0);
 
   // The fast path is emitted in place of the statepoint call.  A conditional
   // jump directly to CJ_MCC_NewObject would turn the slow path into a tail
@@ -575,7 +570,6 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
                                 .addReg(TmpReg);
 
   EmitAndCountInstruction(GetAllocPtr);
-  EmitAndCountInstruction(GetLimit);
   EmitAndCountInstruction(CalNewAllocPtr);
   EmitAndCountInstruction(CmpNewAllocPtrWithLimit);
   EmitAndCountInstruction(BranchToSlow);

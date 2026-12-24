@@ -93,7 +93,7 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
           SO.getID() == Cangjie::CJStatepointID::Safepoint)
         return 24;
       if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
-        return 48; // 12 instructions for direct TLAB array path
+        return 44; // 11 instructions for direct TLAB array path
       if (SO.getID() == Cangjie::CJStatepointID::StackCheck)
         return 20 + (EnableStackGrow ? 32 : 16) + GotExtra;
     }
@@ -112,7 +112,7 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
     if (MI.getOpcode() == AArch64::TCRETURNdi ||
         MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL)
       return 4;
-    return 44; // 11 instructions for direct TLAB object path
+    return 40; // 10 instructions for direct TLAB object path
   }
   if (CallerFunc.isCangjieSafepointStub() && Callee->isCangjieSafePoint())
     return 24;

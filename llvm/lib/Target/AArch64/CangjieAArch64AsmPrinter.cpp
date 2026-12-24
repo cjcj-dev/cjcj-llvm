@@ -317,11 +317,17 @@ void AArch64AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   return;
 }
 
+// The allocation fast paths load the TLAB top and end with one ldp.
+static_assert(CangjieTLABLayout::EndOffset ==
+                      CangjieTLABLayout::TopOffset + 8 &&
+                  CangjieTLABLayout::TopOffset % 8 == 0 &&
+                  CangjieTLABLayout::TopOffset / 8 < 64,
+              "TLAB top and end must be loadable with one ldp");
+
 // Note: emit specific inst should update inst size info in
 // AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
 //   ldr  x2, [x28, #AllocBufferOffset]        // get Alloc Buffer
-//   ldr  x3, [x2]             // x3 = allocPtr
-//   ldr  x4, [x2, #8]         // x4 = limit
+//   ldp  x3, x4, [x2]         // x3 = allocPtr, x4 = limit
 //   add  x5, x3, x1        // x5 = allocPtr + size
 //   cmp  x5, x4               // allocPtr + size > limit ?
 //   b.gt .LNewObjSlowPath
@@ -343,12 +349,9 @@ void AArch64AsmPrinter::emitMccNewObjectForCopyGC(
   // 8: each imm represents 8 In MCInst.
   MCInst GetAllocBuffer = MCInstBuilder(LDRXui).addReg(X2).addReg(X28).addImm(
       getAllocBufferOffsetInCJTLS() / 8);
-  MCInst GetAllocPtr =
-      MCInstBuilder(LDRXui).addReg(X3).addReg(X2)
+  MCInst GetAllocPtrAndLimit =
+      MCInstBuilder(LDPXi).addReg(X3).addReg(X4).addReg(X2)
           .addImm(CangjieTLABLayout::TopOffset / 8);
-  MCInst GetLimit =
-      MCInstBuilder(LDRXui).addReg(X4).addReg(X2)
-          .addImm(CangjieTLABLayout::EndOffset / 8);
   MCInst CalNewAllocPtr =
       MCInstBuilder(ADDXrs).addReg(X5).addReg(X3).addReg(X1).addImm(0);
   MCInst CmpNewAllocPtrWithLimit =
@@ -365,8 +368,7 @@ void AArch64AsmPrinter::emitMccNewObjectForCopyGC(
   MCInst BranchToFin = MCInstBuilder(B).addExpr(Param.FinExpr);
   OutStreamer->emitLabel(LFast);
   EmitToStreamer(*OutStreamer, GetAllocBuffer);
-  EmitToStreamer(*OutStreamer, GetAllocPtr);
-  EmitToStreamer(*OutStreamer, GetLimit);
+  EmitToStreamer(*OutStreamer, GetAllocPtrAndLimit);
   EmitToStreamer(*OutStreamer, CalNewAllocPtr);
   EmitToStreamer(*OutStreamer, CmpNewAllocPtrWithLimit);
   EmitToStreamer(*OutStreamer, BranchGToLSLow);
@@ -415,8 +417,7 @@ void AArch64AsmPrinter::emitCJThrowException(const MachineInstr *MI,
 // Note: emit specific inst should update inst size info in
 // AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
 //   ldr  x4, [x28, #AllocBufferOffset]  // get Alloc Buffer
-//   ldr  x5, [x4]             // x5 = allocPtr
-//   ldr  x6, [x4, #8]         // x6 = limit
+//   ldp  x5, x6, [x4]         // x5 = allocPtr, x6 = limit
 //   add  x7, x5, x2           // x7 = allocPtr + size
 //   cmp  x7, x6               // allocPtr + size > limit ?
 //   b.gt .LNewArraySlowPath
@@ -442,12 +443,9 @@ void AArch64AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   // 8: each imm represents 8 In MCInst.
   MCInst GetAllocBuffer = MCInstBuilder(LDRXui).addReg(X4).addReg(X28).addImm(
       getAllocBufferOffsetInCJTLS() / 8);
-  MCInst GetAllocPtr =
-      MCInstBuilder(LDRXui).addReg(X5).addReg(X4)
+  MCInst GetAllocPtrAndLimit =
+      MCInstBuilder(LDPXi).addReg(X5).addReg(X6).addReg(X4)
           .addImm(CangjieTLABLayout::TopOffset / 8);
-  MCInst GetLimit =
-      MCInstBuilder(LDRXui).addReg(X6).addReg(X4)
-          .addImm(CangjieTLABLayout::EndOffset / 8);
   MCInst CalNewAllocPtr =
       MCInstBuilder(ADDXrs).addReg(X7).addReg(X5).addReg(X2).addImm(0);
   MCInst CmpNewAllocPtrWithLimit =
@@ -474,8 +472,7 @@ void AArch64AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
       MCInstBuilder(SlowCallOpcode).addOperand(CallSlowPathMCOp);
   OutStreamer->emitLabel(LFast);
   EmitToStreamer(*OutStreamer, GetAllocBuffer);
-  EmitToStreamer(*OutStreamer, GetAllocPtr);
-  EmitToStreamer(*OutStreamer, GetLimit);
+  EmitToStreamer(*OutStreamer, GetAllocPtrAndLimit);
   EmitToStreamer(*OutStreamer, CalNewAllocPtr);
   EmitToStreamer(*OutStreamer, CmpNewAllocPtrWithLimit);
   EmitToStreamer(*OutStreamer, BranchGToLSLow);
