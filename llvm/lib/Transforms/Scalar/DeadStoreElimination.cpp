@@ -1477,6 +1477,21 @@ DSEState::getLocForInst(Instruction *I, bool ConsiderInitializesAttr) {
   return Locations;
 }
 
+static bool mayBeCangjieRootSlot(const Function &F, const Value *Ptr);
+
+/// Cangjie write intrinsics always return, but that alone does not make them
+/// removable. The stack map scans root slots at safepoints that DSE does not
+/// see as reads, so a slot must keep every write that initializes it.
+static bool isRemovableCangjieWrite(const IntrinsicInst &II, const Value *Ptr) {
+  if (II.getIntrinsicID() == Intrinsic::cj_memset) {
+    const auto *IsVolatile = dyn_cast<ConstantInt>(II.getArgOperand(3));
+    if (!IsVolatile || !IsVolatile->isZero())
+      return false;
+  }
+  const Function &F = *II.getFunction();
+  return F.hasCangjieGC() && !mayBeCangjieRootSlot(F, Ptr);
+}
+
 bool DSEState::isRemovable(Instruction *I) {
   assert(getLocForWrite(I) && "Must have analyzable write");
 
@@ -1493,6 +1508,25 @@ bool DSEState::isRemovable(Instruction *I) {
     // by a free.
     if (CB->isLifetimeStartOrEnd())
       return false;
+
+    if (const auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      switch (II->getIntrinsicID()) {
+      default:
+        break;
+      case Intrinsic::cj_memset:
+      case Intrinsic::cj_gcwrite_ref:
+      case Intrinsic::cj_gcwrite_struct:
+      case Intrinsic::cj_gcwrite_static_ref:
+      case Intrinsic::cj_gcwrite_static_struct:
+      case Intrinsic::cj_gcread_struct:
+      case Intrinsic::cj_gcread_static_struct:
+      case Intrinsic::cj_array_copy_ref:
+      case Intrinsic::cj_array_copy_struct:
+        if (!isRemovableCangjieWrite(*II, getLocForWrite(I)->Ptr))
+          return false;
+        break;
+      }
+    }
 
     return CB->use_empty() && CB->willReturn() && CB->doesNotThrow() &&
            !CB->isTerminator();

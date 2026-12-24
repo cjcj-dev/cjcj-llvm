@@ -901,35 +901,35 @@ def int_gcwrite : Intrinsic<[],
 // Optional i32 strength: 0 unknown (also legacy omission), 1 strong, 2 no-keep-alive.
 def int_cj_gcwrite_ref              : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptrgcptr_ty, llvm_vararg_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
+                                                [IntrArgMemOnly, IntrWillReturn, IntrHasSideEffects, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>]>;
 def int_cj_gcwrite_struct           : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyptr_ty, llvm_anyint_ty],
-                                                [IntrArgMemOnly, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<1>>,
+                                                [IntrArgMemOnly, IntrWillReturn, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<1>>,
                                                  NoAlias<ArgIndex<2>>, WriteOnly<ArgIndex<1>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
 def int_cj_gcwrite_static_ref       : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_ptrgcptr_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<1>>]>;
+                                                [IntrArgMemOnly, IntrWillReturn, IntrHasSideEffects, NoCapture<ArgIndex<1>>]>;
 def int_cj_gcwrite_static_struct    : Intrinsic<[],
                                                 [llvm_ptr_ty, llvm_ptr_ty, llvm_anyint_ty],
-                                                [IntrArgMemOnly, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
+                                                [IntrArgMemOnly, IntrWillReturn, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
                                                  NoAlias<ArgIndex<0>>, NoAlias<ArgIndex<1>>, WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<1>>, IntrHasSideEffects]>;
 def int_cj_gcread_ref               : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_gcptr_ty, llvm_gcptrgcptr_ty],
-                                                [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+                                                [IntrReadMem, IntrArgMemOnly, IntrWillReturn, IntrHasSideEffects, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
 def int_cj_gcread_weakref           : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_gcptr_ty, llvm_gcptrgcptr_ty],
-                                                [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+                                                [IntrReadMem, IntrArgMemOnly, IntrWillReturn, IntrHasSideEffects, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
 
 def int_cj_gcread_struct            : Intrinsic<[],
                                                 [llvm_ptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
-                                                [IntrArgMemOnly, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<1>>,
+                                                [IntrArgMemOnly, IntrWillReturn, NoCapture<ArgIndex<1>>, NoCapture<ArgIndex<2>>, NoAlias<ArgIndex<1>>,
                                                  NoAlias<ArgIndex<2>>, WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<2>>, IntrHasSideEffects]>;
 def int_cj_gcread_static_ref        : Intrinsic<[llvm_gcptr_ty],
                                                 [llvm_ptrgcptr_ty],
-                                                [IntrReadMem, IntrArgMemOnly, IntrHasSideEffects, NoCapture<ArgIndex<0>>]>;
+                                                [IntrReadMem, IntrArgMemOnly, IntrWillReturn, IntrHasSideEffects, NoCapture<ArgIndex<0>>]>;
 def int_cj_gcread_static_struct     : Intrinsic<[],
                                                 [llvm_ptr_ty, llvm_ptr_ty, llvm_anyint_ty],
-                                                [IntrArgMemOnly, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
+                                                [IntrArgMemOnly, IntrWillReturn, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
                                                  NoAlias<ArgIndex<0>>, NoAlias<ArgIndex<1>>, WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<1>>, IntrHasSideEffects]>;
 // A concrete, whole-object AS0 copy whose AggType is recursively free of AS1
 // fields.  CJIRVerifier validates the metadata and exact size; Cangjie barrier
@@ -940,10 +940,10 @@ def int_cj_copy_no_ref_struct       : Intrinsic<[],
                                                  WriteOnly<ArgIndex<0>>, ReadOnly<ArgIndex<1>>]>;
 def int_cj_array_copy_ref           : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+                                                [IntrArgMemOnly, IntrWillReturn, IntrHasSideEffects]>;
 def int_cj_array_copy_struct        : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
-                                                [IntrArgMemOnly, IntrHasSideEffects]>;
+                                                [IntrArgMemOnly, IntrWillReturn, IntrHasSideEffects]>;
 def int_cj_copy_struct_field        : Intrinsic<[],
                                                 [llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_gcptr_ty, llvm_anyint_ty],
                                                 [IntrArgMemOnly, IntrHasSideEffects]>;
@@ -978,7 +978,7 @@ def int_cj_get_obj_klass                       : Intrinsic<[llvm_ptr_ty],
                                                            [llvm_gcptr_ty], [IntrHasSideEffects]>;
 def int_cj_memset                              : Intrinsic<[],
                                                            [llvm_anyptr_ty, llvm_i8_ty, llvm_i64_ty, llvm_i1_ty],
-                                                           [IntrArgMemOnly, IntrWriteMem, IntrHasSideEffects,
+                                                           [IntrArgMemOnly, IntrWillReturn, IntrWriteMem, IntrHasSideEffects,
                                                             NoCapture<ArgIndex<0>>, WriteOnly<ArgIndex<0>>]>;
 // Allocation can trigger GC and change weak references in visible memory.
 // This applies to the generic and local allocation variants below as well.
