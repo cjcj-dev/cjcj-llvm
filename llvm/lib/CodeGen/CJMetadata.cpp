@@ -25,12 +25,14 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Statepoint.h"
+#include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCSectionMachO.h"
 #include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/MCSymbolELF.h"
 #include "llvm/Target/TargetMachine.h"
 
 #include <cmath>
@@ -628,15 +630,32 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
         CJLegacyFuncMap ? "__cjfuncmap" : "__cjfuncmap3",
         MachO::S_ATTR_LIVE_SUPPORT, SectionKind::getReadOnly());
   } else if (TT.isOSBinFormatELF()) {
-    unsigned Flags = ELF::SHF_ALLOC | ELF::SHF_GNU_RETAIN;
-    if (CJLegacyFuncMap)
-      Flags |= ELF::SHF_WRITE;
-    else if (!ComdatGroup.empty())
-      Flags |= ELF::SHF_GROUP;
+    unsigned Flags = ELF::SHF_ALLOC;
+    const MCSymbolELF *LinkedToSym = nullptr;
+    if (CJLegacyFuncMap) {
+      Flags |= ELF::SHF_WRITE | ELF::SHF_GNU_RETAIN;
+    } else {
+      if (!ComdatGroup.empty())
+        Flags |= ELF::SHF_GROUP;
+      // Associate each compact V3 entry with its owning function section so
+      // --gc-sections retains entries only for live functions and reclaims
+      // dead functions together with their descriptors and stack maps.
+      // Link to FuncName (CurrentFnSym) rather than FuncBegin: with direct
+      // object emission, temporary labels such as .Lfunc_beginN can be unnamed
+      // and violate MCContext::getELFSection's non-empty LinkedToSym contract.
+      if (FuncName && !FuncName->getName().empty() &&
+          (Context.getAsmInfo().useIntegratedAssembler() ||
+           Context.getAsmInfo().binutilsIsAtLeast(2, 36))) {
+        Flags |= ELF::SHF_LINK_ORDER;
+        LinkedToSym = static_cast<const MCSymbolELF *>(FuncName);
+      } else {
+        Flags |= ELF::SHF_GNU_RETAIN;
+      }
+    }
     FunctionMapSection = Context.getELFSection(
         CJLegacyFuncMap ? "cjmeta_funcmap" : "cjmeta_funcmap3",
         ELF::SHT_PROGBITS, Flags, 0, ComdatGroup, !ComdatGroup.empty(),
-        NextUniqueSecID++, nullptr);
+        NextUniqueSecID++, LinkedToSym);
   } else if (TT.isOSBinFormatCOFF()) {
     StringRef Section = CJLegacyFuncMap ? ".cjfuncmap$m" : ".cjfuncmap3$m";
     unsigned Flags =

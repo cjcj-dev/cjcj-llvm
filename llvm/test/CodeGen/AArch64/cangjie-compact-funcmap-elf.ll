@@ -1,23 +1,44 @@
 ; RUN: llc -mtriple=aarch64-linux-gnu -relocation-model=pic -function-sections %s -o - | FileCheck %s
 ; RUN: llc -mtriple=aarch64-linux-gnu -relocation-model=pic -function-sections -filetype=obj %s -o %t
-; RUN: llvm-readobj -r --section-groups %t | FileCheck %s --check-prefix=OBJ
+; RUN: llvm-readobj -S -r --section-groups %t | FileCheck %s --check-prefix=OBJ
 ; RUN: llc -mtriple=aarch64-linux-gnu -cj-legacy-funcmap %s -o - | FileCheck %s --check-prefix=V2
 ; RUN: llc -mtriple=aarch64-linux-gnu -relocation-model=pic -function-sections %s -o - | FileCheck %s --check-prefix=SIZE
 ; RUN: llc -mtriple=aarch64-linux-gnu -cj-legacy-funcmap %s -o - | FileCheck %s --check-prefix=SIZE
 ; RUN: llvm-readobj -x cjmeta_methodinfo %t | FileCheck %s --check-prefix=HEX
 
 ; Both words are relative to the same label, even in a shared object.
-; CHECK:      .section cjmeta_funcmap3,"aR",@progbits
+; Compact V3 entries use SHF_LINK_ORDER linked to their function begin symbol
+; so --gc-sections drops entries for unreferenced functions.
+; CHECK:      .section cjmeta_funcmap3,"ao",@progbits,exported,unique,
 ; CHECK-NEXT: .p2align 3
 ; CHECK-NEXT: [[BASE:\.Ltmp[0-9]+]]:
 ; CHECK-NEXT: .word .Lfunc_begin0-[[BASE]]
 ; CHECK-NEXT: .word .Lmethod_desc.exported-[[BASE]]
-; CHECK:      .section cjmeta_funcmap3,"aGR",@progbits,shared,comdat
+; CHECK:      .section cjmeta_funcmap3,"aoG",@progbits,shared,shared,comdat,unique,
 ; CHECK-NEXT: .p2align 3
 ; CHECK-NEXT: [[GROUP:\.Ltmp[0-9]+]]:
 ; CHECK-NEXT: .word .Lfunc_begin2-[[GROUP]]
 ; CHECK-NEXT: .word .Lmethod_desc.shared-[[GROUP]]
 
+; OBJ:      Name: cjmeta_funcmap3
+; OBJ:      Flags [
+; OBJ-NEXT:   SHF_ALLOC
+; OBJ-NEXT:   SHF_LINK_ORDER
+; OBJ-NEXT: ]
+; OBJ:      Link: {{[1-9][0-9]*}}
+; OBJ:      Name: cjmeta_funcmap3
+; OBJ:      Flags [
+; OBJ-NEXT:   SHF_ALLOC
+; OBJ-NEXT:   SHF_LINK_ORDER
+; OBJ-NEXT: ]
+; OBJ:      Link: {{[1-9][0-9]*}}
+; OBJ:      Name: cjmeta_funcmap3
+; OBJ:      Flags [
+; OBJ-NEXT:   SHF_ALLOC
+; OBJ-NEXT:   SHF_GROUP
+; OBJ-NEXT:   SHF_LINK_ORDER
+; OBJ-NEXT: ]
+; OBJ:      Link: {{[1-9][0-9]*}}
 ; OBJ:      .relacjmeta_funcmap3 {
 ; OBJ-NEXT: 0x0 R_AARCH64_PREL32 .text.exported 0x0
 ; OBJ-NEXT: 0x4 R_AARCH64_PREL32 cjmeta_methodinfo 0x4
