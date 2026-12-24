@@ -84,7 +84,7 @@ static cl::opt<bool> CJSkipFastPathInMinSize(
     cl::desc("Use compact runtime accessors instead of inline barrier fast paths in minsize functions"));
 static cl::opt<bool> CJSkipFastPathInColdBlocks(
     "cj-skip-fast-path-in-cold-blocks", cl::init(true), cl::Hidden,
-    cl::desc("Use compact runtime accessors instead of inline barrier fast paths in unreachable-terminated cold blocks"));
+    cl::desc("Use compact runtime accessors instead of inline barrier fast paths in cold functions and unreachable-terminated cold blocks"));
 static cl::opt<unsigned> CJNonLoopBarrierThreshold(
     "cj-nonloop-barrier-threshold", cl::init(0), cl::Hidden,
     cl::desc("Use compact runtime accessors for non-loop ref barriers when a function has at least N non-elided non-loop barriers (0 disables)"));
@@ -4770,7 +4770,8 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
         continue;
       if (SkipFastPathForSize ||
           (CJSkipFastPathInColdBlocks &&
-           isa<UnreachableInst>(CI->getParent()->getTerminator()))) {
+           (F.hasFnAttribute(Attribute::Cold) ||
+            isa<UnreachableInst>(CI->getParent()->getTerminator())))) {
         CompactBarriers.insert(CI);
       } else {
         RemainingFastPath.push_back(CI);
