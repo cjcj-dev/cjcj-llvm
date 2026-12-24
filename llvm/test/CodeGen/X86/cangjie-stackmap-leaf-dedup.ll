@@ -3,11 +3,16 @@
 ; RUN: llc -mtriple=x86_64-apple-macosx11 -filetype=obj < %s | llvm-objdump -h - | FileCheck %s --check-prefix=MACH-X86
 ; RUN: llc -mtriple=arm64-apple-macosx11 -filetype=obj < %s | llvm-objdump -h - | FileCheck %s --check-prefix=MACH-ARM
 ; RUN: llc -mtriple=x86_64-pc-windows-msvc -filetype=obj < %s | llvm-objdump -h - | FileCheck %s --check-prefix=COFF
+; RUN: llc -mtriple=x86_64-linux-gnu -function-sections -filetype=obj < %s | llvm-objdump -h - | FileCheck %s --check-prefix=SPLIT
 ; RUN: llc -mtriple=x86_64-linux-gnu -function-sections < %s | FileCheck %s
 ;
-; A single header plus two records with distinct PC expressions.
-; ELF:      cjmeta_stackmap 00000024
-; MACH-X86: __cjstackmap 00000024
+; On x86 the shared leaf header is 3 bytes and each PC-bearing record is 15.
+; SPLIT:         cjmeta_stackmap 00000003
+; SPLIT-COUNT-2: cjmeta_stackmap 0000000f
+; SPLIT-NOT:     cjmeta_stackmap
+;
+; ELF:      cjmeta_stackmap 00000021
+; MACH-X86: __cjstackmap 00000021
 ; MACH-ARM: __cjstackmap 00000029
 ; COFF:     .cjsm$m 00000021
 ;
