@@ -174,6 +174,12 @@ static bool isEligible(InputSection *s) {
   if (s->flags & SHF_LINK_ORDER)
     return false;
 
+  // Folding a function discards its link-order dependents. Identical code
+  // need not have the same Cangjie PC-to-method mapping (or any mapping).
+  for (InputSection *dep : s->dependentSections)
+    if ((dep->flags & SHF_LINK_ORDER) && dep->name == "cjmeta_funcmap3")
+      return false;
+
   // Don't merge synthetic sections as their Data member is not valid and empty.
   // The Data member needs to be valid for ICF as it is used by ICF to determine
   // the equality of section contents.
