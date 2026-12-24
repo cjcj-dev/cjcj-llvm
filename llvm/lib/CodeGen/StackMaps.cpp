@@ -42,12 +42,14 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/TypeSize.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -374,26 +376,43 @@ static int32_t getCJSlotSize(const StackMaps &SM) {
   return SM.isARM() ? 4 : 8;
 }
 
-// cj array element should be pointer type, or primitive type or struct type
+// cj array element should be pointer type, primitive type, struct type or
+// another array. Only GC managed pointers are roots; native pointers are not.
 void StackMaps::processArrayType(ArrayType *AT, int64_t RefOffset,
                                  LocationVec &Locations, unsigned Reg,
                                  const GCStrategy *GS) const {
+  uint64_t Size = AT->getNumElements();
+  if (Size == 0)
+    return;
   const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
   const DataLayout &DL = AP.MF->getDataLayout();
-  uint64_t Size = AT->getNumElements();
   Type *ElementType = AT->getElementType();
   if (isa<PointerType>(ElementType)) {
-    for (unsigned Index = 0; Index < Size; Index++) {
+    if (!GS || !GS->isGCManagedPointer(ElementType).value_or(false))
+      return;
+    for (uint64_t Index = 0; Index < Size; Index++) {
       Locations.emplace_back(StackMaps::Location::Indirect,
                              getCJSlotSize(*this), // size of the register
                              getDwarfRegNum(Reg, TRI),
                              RefOffset + Index * getCJSlotSize(*this));
     }
   } else if (StructType *ArrayStruct = dyn_cast<StructType>(ElementType)) {
-    int64_t DerivedOffset = DL.getStructLayout(ArrayStruct)->getSizeInBytes();
-    for (unsigned Index = 0; Index < Size; Index++) {
+    TypeSize ElemSize = DL.getTypeAllocSize(ElementType);
+    if (ElemSize.isScalable())
+      return;
+    int64_t DerivedOffset = static_cast<int64_t>(ElemSize.getFixedValue());
+    for (uint64_t Index = 0; Index < Size; Index++) {
       processAllocaStructType(ArrayStruct, RefOffset + Index * DerivedOffset,
                               Locations, Reg, GS);
+    }
+  } else if (ArrayType *NestedArray = dyn_cast<ArrayType>(ElementType)) {
+    TypeSize ElemSize = DL.getTypeAllocSize(ElementType);
+    if (ElemSize.isScalable())
+      return;
+    int64_t DerivedOffset = static_cast<int64_t>(ElemSize.getFixedValue());
+    for (uint64_t Index = 0; Index < Size; Index++) {
+      processArrayType(NestedArray, RefOffset + Index * DerivedOffset,
+                       Locations, Reg, GS);
     }
   }
 }
@@ -481,9 +500,12 @@ StackMaps::parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,
     const AllocaInst *Inst = AP.MF->getFrameInfo().getObjectAllocation(FI);
     assert(Inst && "The FI is not alloca inst!");
     const DataLayout &DL = AP.MF->getDataLayout();
-    StructType *ST = dyn_cast<StructType>(Inst->getAllocatedType());
-    assert(DL.getStructLayout(ST)->getSizeInBytes() > Offset &&
-           "The offset cannot be greater than the size of struct.");
+    std::optional<TypeSize> AllocSize = Inst->getAllocationSize(DL);
+    assert(AllocSize && !AllocSize->isScalable() &&
+           AllocSize->getFixedValue() >=
+               static_cast<uint64_t>(Offset) +
+                   static_cast<uint64_t>(getCJSlotSize(*this)) &&
+           "Offset out of alloca bounds");
 #endif
     // 4/8:ptr size
     FOLocations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
@@ -520,6 +542,8 @@ StackMaps::parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
   if (Inst != nullptr) {
     if (auto *ST = dyn_cast<StructType>(Inst->getAllocatedType())) {
       processAllocaStructType(ST, Imm, Locations, Reg, GS);
+    } else if (auto *AT = dyn_cast<ArrayType>(Inst->getAllocatedType())) {
+      processArrayType(AT, Imm, Locations, Reg, GS);
     } else if (auto *PT = dyn_cast<PointerType>(Inst->getAllocatedType())) {
       if (GS && GS->isGCManagedPointer(PT).value_or(false)) {
         // 4/8:ptr size
