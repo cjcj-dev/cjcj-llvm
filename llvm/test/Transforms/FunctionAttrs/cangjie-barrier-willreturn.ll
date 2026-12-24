@@ -56,6 +56,21 @@ define void @calls_opaque(ptr %s) gc "cangjie" {
   ret void
 }
 
+; A volatile cj.memset is not guaranteed to return, like a volatile memset. A
+; flag that is not a constant has to be treated as volatile.
+; ATTRS: define void @volatile_memset({{.*}}) #[[VOLATILE:[0-9]+]] gc "cangjie"
+define void @volatile_memset(ptr %s) gc "cangjie" {
+  call void @llvm.cj.memset.p0(ptr %s, i8 0, i64 16, i1 true)
+  ret void
+}
+
+; ATTRS: define void @maybe_volatile_memset({{.*}}) #[[VOLATILE]] gc "cangjie"
+define void @maybe_volatile_memset(ptr %s, i1 %v) gc "cangjie" {
+  call void @llvm.cj.memset.p0(ptr %s, i8 0, i64 16, i1 %v)
+  ret void
+}
+
 ; ATTRS-DAG: attributes #[[WRITES]] = { {{.*}}willreturn
 ; ATTRS-DAG: attributes #[[RREADS]] = { {{.*}}willreturn
 ; ATTRS-DAG: attributes #[[OPAQUE]] = { nounwind }
+; ATTRS-DAG: attributes #[[VOLATILE]] = { nounwind memory(argmem: write, inaccessiblemem: readwrite) }

@@ -1226,6 +1226,10 @@ bool Instruction::isVolatile() const {
         return cast<ConstantInt>(II->getArgOperand(2))->isOne();
       case Intrinsic::matrix_column_major_store:
         return cast<ConstantInt>(II->getArgOperand(3))->isOne();
+      case Intrinsic::cj_memset:
+        // The flag is not an immarg, so treat an unknown value as volatile.
+        return !isa<ConstantInt>(II->getArgOperand(3)) ||
+               !cast<ConstantInt>(II->getArgOperand(3))->isZero();
       }
     }
     return false;
