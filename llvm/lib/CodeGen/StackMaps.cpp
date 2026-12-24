@@ -1125,6 +1125,43 @@ void StackMaps::recordCJStackMap(const MachineInstr &MI,
   recordStatepoint(*MILabel, MI, RecordAllRefInReg);
 }
 
+void StackMaps::recordCJEmptyStackMap(const MachineInstr &MI) {
+  if (!AP.MF->getFunction().hasCangjieGC())
+    return;
+  MCContext &Ctx = AP.OutStreamer->getContext();
+  MCSymbol *MILabel = Ctx.createTempSymbol();
+  AP.OutStreamer->emitLabel(MILabel);
+
+  CallsiteInfo CSInfo;
+  CSInfo.CSOffsetExpr = MCBinaryExpr::createSub(
+      MCSymbolRefExpr::create(MILabel, Ctx),
+      MCSymbolRefExpr::create(AP.CurrentFnSymForSize, Ctx), Ctx);
+
+  uint32_t Line = 0;
+  if (isStatepointOpcode(MI.getOpcode())) {
+    if (StatepointOpers(&MI).getID() == Cangjie::CJStatepointID::StackCheck &&
+        MI.getMF()->getFunction().getSubprogram() != nullptr) {
+      Line = MI.getMF()->getFunction().getSubprogram()->getLine();
+    }
+  } else if (MI.getNumOperands() > 0 && MI.getOperand(0).isGlobal()) {
+    if (const auto *F = dyn_cast<Function>(MI.getOperand(0).getGlobal())) {
+      if (F->isCangjieStackCheck() &&
+          MI.getMF()->getFunction().getSubprogram() != nullptr) {
+        Line = MI.getMF()->getFunction().getSubprogram()->getLine();
+      }
+    }
+  }
+  CSInfo.LineNumber = Line;
+  if (DILocation *DIL = MI.getDebugLoc().get()) {
+    while (DILocation *InlinedDIL = DIL->getInlinedAt())
+      DIL = InlinedDIL;
+    CSInfo.LineNumber = DIL->getLine();
+  }
+  // Retain the PC row unconditionally even when there are no GC roots and
+  // LineNumber == 0 so runtime stack walking never encounters a missing PC.
+  insertCallsiteInfo(AP.CurrentFnSym, CSInfo);
+}
+
 /// Emit the stackmap header.
 ///
 /// Header {

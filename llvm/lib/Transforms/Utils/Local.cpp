@@ -3328,7 +3328,8 @@ bool llvm::callsGCLeafFunction(const CallBase *Call,
   // Check if the function is specifically marked as a gc leaf function.
   if (Call->hasFnAttr("gc-leaf-function"))
     return true;
-  if (const Function *F = Call->getCalledFunction()) {
+  const Function *F = Call->getCalledFunction();
+  if (F) {
     if (F->hasFnAttribute("gc-leaf-function"))
       return true;
 
@@ -3341,6 +3342,11 @@ bool llvm::callsGCLeafFunction(const CallBase *Call,
              IID != Intrinsic::memmove_element_unordered_atomic;
     }
   }
+
+  // Calls marked "cj2c" lower through CJ_MCC_C2NStub, which enters a
+  // saferegion; do not treat them as GC-leaf via TargetLibraryInfo.
+  if (Call->hasFnAttr("cj2c") || (F && F->hasFnAttribute("cj2c")))
+    return false;
 
   // Lib calls can be materialized by some passes, and won't be
   // marked as 'gc-leaf-function.' All available Libcalls are

@@ -26,6 +26,7 @@
 ; GROW-NEXT:   bl {{_?}}CJ_MCC_StackGrowStub
 ; GROW:        sub sp, sp, #64
 ; THROW-NEXT:  bl {{_?}}CJ_MCC_ThrowStackOverflowError
+; THROW-NEXT:  {{.*}}tmp{{[0-9]+}}:
 ; CHECK-NEXT:  {{.*}}stack.check.end
 
 ; The separate local allocation rounds up to 9008 (= 8192 + 816).
@@ -52,6 +53,7 @@
 ; GROW:        sub sp, sp, #2, lsl #12
 ; GROW-NEXT:   sub sp, sp, #816
 ; THROW-NEXT:  bl {{_?}}CJ_MCC_ThrowStackOverflowError
+; THROW-NEXT:  {{.*}}tmp{{[0-9]+}}:
 ; CHECK-NEXT:  {{.*}}stack.check.end
 
 declare void @CJ_MCC_StackCheck() "cj-stack-check"

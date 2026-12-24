@@ -400,7 +400,7 @@ private:
 
 public:
   // Cangjie hooks (implemented in CangjieAArch64AsmPrinter.cpp).
-  void emitMetadataAddress() override;
+  void emitMetadataAddress(const MachineInstr &MI) override;
   void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *,
                                    const MachineOperand &, unsigned) override;
   void emitGetCJThreadId() override;

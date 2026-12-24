@@ -184,7 +184,7 @@ public:
   void emitCJReturnPoll();
   void emitCJReturnPollStubs();
   int emitCJSafepointInlineCall(unsigned Index) override;
-  void emitMetadataAddress() override;
+  void emitMetadataAddress(const MachineInstr &MI) override;
   void emitInstruction(const MachineInstr *MI) override;
 
   void emitInlineAsmEnd(const MCSubtargetInfo &StartInfo,

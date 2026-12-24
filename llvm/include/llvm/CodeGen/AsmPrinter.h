@@ -674,7 +674,7 @@ public:
 
   virtual int emitCJSafepointInlineCall(unsigned) { return 0; }
 
-  virtual void emitMetadataAddress() {}
+  virtual void emitMetadataAddress(const MachineInstr &) {}
 
   /// Targets should implement this to emit instructions.
   virtual void emitInstruction(const MachineInstr *) {

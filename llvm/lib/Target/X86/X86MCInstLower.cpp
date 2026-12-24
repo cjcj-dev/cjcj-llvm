@@ -3164,7 +3164,11 @@ void X86AsmPrinter::emitMccNewObjectFastPath(const MachineInstr *MI,
       .addOperand(MCInstLowering.LowerMachineOperand(MI, MOSym))
       .addImm(X86::COND_G);
   emitMccNewObjectForCopyGC(CallNewObjSlowPath);
-  SM.recordCJStackMap(*MI);
+  if (isStatepointOpcode(MI->getOpcode()))
+    SM.recordCJStackMap(*MI);
+  else
+    SM.recordCJEmptyStackMap(*MI);
+  maybeEmitNopAfterCallForWindowsEH(MI);
 }
 
 void X86AsmPrinter::emitCJThrowException(const MachineInstr *MI,
@@ -3174,8 +3178,11 @@ void X86AsmPrinter::emitCJThrowException(const MachineInstr *MI,
   MCInst CallThrowException = MCInstBuilder(Opcode).addOperand(
       MCInstLowering.LowerMachineOperand(MI, MOSym));
   EmitAndCountInstruction(CallThrowException);
-  StackMaps::CallsiteInfo CSInfo;
-  SM.updateOrInsertFnInfo(CurrentFnSym, CSInfo);
+  if (isStatepointOpcode(MI->getOpcode()))
+    SM.recordCJStackMap(*MI);
+  else
+    SM.recordCJEmptyStackMap(*MI);
+  maybeEmitNopAfterCallForWindowsEH(MI);
 }
 
 void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
@@ -3285,6 +3292,7 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   EmitAndCountInstruction(CallNewArraySlowPath);
   OutStreamer->emitLabel(LFinish);
   SM.recordCJStackMap(MI);
+  maybeEmitNopAfterCallForWindowsEH(&MI);
 }
 
 void X86AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
@@ -3366,6 +3374,11 @@ void X86AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   SMShadowTracker.emitShadowPadding(*OutStreamer, getSubtargetInfo());
   // Then emit the call
   OutStreamer->emitInstruction(TemInst, getSubtargetInfo());
-  SM.recordCJStackMap(*MI);
+  if (isStatepointOpcode(MI->getOpcode()))
+    SM.recordCJStackMap(*MI);
+  else if (Opcode != X86::JMP_1)
+    SM.recordCJEmptyStackMap(*MI);
+  if (Opcode != X86::JMP_1)
+    maybeEmitNopAfterCallForWindowsEH(MI);
   return;
 }

@@ -208,6 +208,7 @@ int AArch64AsmPrinter::emitStackOverflowCall(const MachineInstr &MI) {
     }
     EmitToStreamer(*OutStreamer, Mov);
     emitCangjieRuntimeCall(Sym);
+    SM.recordCJEmptyStackMap(MI);
     return 3; // 3: instruction nums.
   } else {    // stack grow
     MCInst MovX9 = MCInstBuilder(MOVZXi).addReg(X9).addImm(LeftSize).addImm(0);
@@ -311,8 +312,8 @@ void AArch64AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
          "Opcode should be BL or TCRETURNdi for Cangjie Call Stub");
   emitCangjieRuntimeCall(getSymbol(F), Opcode == AArch64::TCRETURNdi);
   // LowerSTATEPOINT records the map for statepoint stub calls.
-  if (!isStatepointOpcode(MI->getOpcode()))
-    SM.recordCJStackMap(*MI);
+  if (!isStatepointOpcode(MI->getOpcode()) && Opcode != AArch64::TCRETURNdi)
+    SM.recordCJEmptyStackMap(*MI);
   return;
 }
 
@@ -400,15 +401,15 @@ void AArch64AsmPrinter::emitMccNewObjectFastPath(const MachineInstr *MI,
   emitMccNewObjectForCopyGC(Param);
   // LowerSTATEPOINT records the map for statepoint allocations.
   if (!isStatepointOpcode(MI->getOpcode()))
-    SM.recordCJStackMap(*MI);
+    SM.recordCJEmptyStackMap(*MI);
 }
 
 void AArch64AsmPrinter::emitCJThrowException(const MachineInstr *MI,
                                              const MachineOperand &MOSym,
                                              unsigned Opcode) {
   emitCangjieRuntimeCall(getSymbol(MOSym.getGlobal()));
-  StackMaps::CallsiteInfo CSInfo;
-  SM.updateOrInsertFnInfo(CurrentFnSym, CSInfo);
+  if (!isStatepointOpcode(MI->getOpcode()))
+    SM.recordCJEmptyStackMap(*MI);
 }
 
 // Note: emit specific inst should update inst size info in
@@ -517,7 +518,7 @@ void AArch64AsmPrinter::emitGetCJThreadId() {
   return;
 }
 
-void AArch64AsmPrinter::emitMetadataAddress() {
+void AArch64AsmPrinter::emitMetadataAddress(const MachineInstr &MI) {
   const Triple &TT = getSubtargetInfo().getTargetTriple();
   MCSymbol *MetadataStart = OutContext.getOrCreateSymbol("__CJMetadataStart");
   MCContext &Ctx = MF->getContext();
@@ -611,7 +612,11 @@ void AArch64AsmPrinter::emitMetadataAddress() {
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(AArch64::BL)
                        .addExpr(MCSymbolRefExpr::create(FuncSym, Ctx)));
+  } else {
+    return;
   }
+  if (!isStatepointOpcode(MI.getOpcode()))
+    SM.recordCJEmptyStackMap(MI);
 }
 
 void AArch64AsmPrinter::emitCJReturnPoll() {

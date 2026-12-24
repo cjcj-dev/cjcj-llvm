@@ -413,6 +413,10 @@ public:
   /// Generate a stackmap record for a cangjie statepoint instruction.
   void recordCJStackMap(const MachineInstr &MI, bool RecordAllRefInReg = false);
 
+  /// Generate an empty stackmap record for a cangjie call without GC root
+  /// operands, unconditionally retaining its PC row even when LineNumber == 0.
+  void recordCJEmptyStackMap(const MachineInstr &MI);
+
   // A return poll has already removed the frame. Record only the actual ABI
   // result registers; the runtime walks the caller using its original PC.
   void recordCJReturnMap(const MCSymbol &PC);

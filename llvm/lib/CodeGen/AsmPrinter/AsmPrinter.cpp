@@ -5545,7 +5545,7 @@ bool AsmPrinter::tryEmitCangjieSpecificCallByMOSym(
     emitCangjieStackCheck(*MI);
     return true;
   }
-  if (Name == "CJ_MRT_PreInitializePackage") { emitMetadataAddress(); return true; }
+  if (Name == "CJ_MRT_PreInitializePackage") { emitMetadataAddress(*MI); return true; }
   if (Name == "CJ_MCC_ThrowException") { emitCJThrowException(MI, MOSym, Opcode); return true; }
   // The fast path tail-jumps into the Cangjie runtime. At -O0 the unoptimized
   // frame layout leaves that tail jump eight bytes off the ABI alignment.

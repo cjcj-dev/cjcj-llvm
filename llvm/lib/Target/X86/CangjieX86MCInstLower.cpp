@@ -133,8 +133,12 @@ int X86AsmPrinter::emitSOFECall(const MachineInstr &MI) {
   CallInst.addOperand(MCOperand::createExpr(
       MCSymbolRefExpr::create(Sym, Ctx)));
   OutStreamer->emitInstruction(CallInst, getSubtargetInfo());
-  // 2: instruction nums.
-  return 2;
+  SM.recordCJEmptyStackMap(MI);
+  // Keep the noreturn call's return address and stackmap PC strictly inside
+  // [FunctionBegin, FunctionEnd) for Win64 SEH and stackmap PC lookup.
+  OutStreamer->emitInstruction(MCInstBuilder(X86::INT3), getSubtargetInfo());
+  // 3: instruction nums.
+  return 3;
 }
 
 int X86AsmPrinter::emitStackGrow(const MachineInstr &MI) {
@@ -412,10 +416,10 @@ void X86AsmPrinter::emitGetCJThreadId() {
   return;
 }
 
-void X86AsmPrinter::emitMetadataAddress() {
+void X86AsmPrinter::emitMetadataAddress(const MachineInstr &MI) {
   const Triple &TT = getSubtargetInfo().getTargetTriple();
   MCSymbol *MetadataStart = OutContext.getOrCreateSymbol("__CJMetadataStart");
-  MCSymbol *FuncSym;
+  MCSymbol *FuncSym = nullptr;
   if (TT.isOSWindows()) {
     // On Windows, __CJMetadataStart is a uintptr_t global holding the .header
     // VA filled by Section.cpp (matching x86_64_windows/Cjstart.S:15-16).
@@ -467,11 +471,18 @@ void X86AsmPrinter::emitMetadataAddress() {
                                 .addImm(0)
                                 .addReg(0));
     FuncSym = OutContext.getOrCreateSymbol("_CJ_MRT_PreInitializePackage");
+  } else {
+    return;
   }
   // callq CJ_MRT_PreInitializePackage
   EmitAndCountInstruction(
       MCInstBuilder(X86::CALL64pcrel32)
           .addExpr(MCSymbolRefExpr::create(FuncSym, OutContext)));
+  if (isStatepointOpcode(MI.getOpcode()))
+    SM.recordCJStackMap(MI);
+  else
+    SM.recordCJEmptyStackMap(MI);
+  maybeEmitNopAfterCallForWindowsEH(&MI);
 }
 
 void X86AsmPrinter::emitMccNewObjectForCopyGC(
