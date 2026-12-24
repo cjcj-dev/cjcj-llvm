@@ -1213,6 +1213,7 @@ bool llvm::canSinkOrHoistInst(Instruction &I, AAResults *AA, DominatorTree *DT,
   if (auto *II = dyn_cast<IntrinsicInst>(&I))
     if (II->getIntrinsicID() == Intrinsic::cj_gcwrite_ref ||
         II->getIntrinsicID() == Intrinsic::cj_gcread_ref ||
+        II->getIntrinsicID() == Intrinsic::cj_gcread_weakref ||
         II->getIntrinsicID() == Intrinsic::cj_gcwrite_static_ref ||
         II->getIntrinsicID() == Intrinsic::cj_gcread_static_ref)
       return false;
