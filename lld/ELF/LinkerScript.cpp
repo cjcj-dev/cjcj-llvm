@@ -981,18 +981,20 @@ static OutputDesc *addInputSec(Ctx &ctx,
     if (sec->partition != isec->partition)
       continue;
 
-    if (ctx.arg.relocatable && (isec->flags & SHF_LINK_ORDER)) {
-      // Merging two SHF_LINK_ORDER sections with different sh_link fields will
-      // change their semantics, so we only merge them in -r links if they will
-      // end up being linked to the same output section. The casts are fine
-      // because everything in the map was created by the orphan placement code.
+    if (ctx.arg.relocatable &&
+        (isec->flags & (SHF_LINK_ORDER | SHF_GNU_RETAIN))) {
+      // Inspect the first input since the output flags are not yet committed.
+      // Even an empty retained section would otherwise make an unrelated
+      // link-order section a GC root in the final link.
       auto *firstIsec = cast<InputSectionBase>(
           cast<InputSectionDescription>(sec->commands[0])->sectionBases[0]);
-      OutputSection *firstIsecOut =
-          (firstIsec->flags & SHF_LINK_ORDER)
-              ? firstIsec->getLinkOrderDep()->getOutputSection()
-              : nullptr;
-      if (firstIsecOut != isec->getLinkOrderDep()->getOutputSection())
+      if ((firstIsec->flags ^ isec->flags) & SHF_LINK_ORDER)
+        continue;
+
+      // Only merge SHF_LINK_ORDER sections linked to the same output section.
+      if ((isec->flags & SHF_LINK_ORDER) &&
+          firstIsec->getLinkOrderDep()->getOutputSection() !=
+              isec->getLinkOrderDep()->getOutputSection())
         continue;
     }
 
