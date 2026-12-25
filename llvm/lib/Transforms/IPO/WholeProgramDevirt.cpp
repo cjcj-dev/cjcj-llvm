@@ -712,12 +712,14 @@ struct DevirtModule {
                              Constant *Byte, Constant *Bit);
   bool tryVirtualConstProp(MutableArrayRef<VirtualCallTarget> TargetsForSlot,
                            VTableSlotInfo &SlotInfo,
-                           WholeProgramDevirtResolution *Res, VTableSlot Slot);
+                           WholeProgramDevirtResolution *Res, VTableSlot Slot,
+                           bool AllowAddressBasedOpt = true);
 
   void rebuildGlobal(VTableBits &B);
 
   // Apply the summary resolution for Slot to all virtual calls in SlotInfo.
-  void importResolution(VTableSlot Slot, VTableSlotInfo &SlotInfo);
+  void importResolution(VTableSlot Slot, VTableSlotInfo &SlotInfo,
+                        bool AllowAddressBasedOpt = true);
 
   // If we were able to eliminate all unsafe uses for a type checked load,
   // eliminate the associated type tests by replacing them with true.
@@ -1882,7 +1884,8 @@ void DevirtModule::applyVirtualConstProp(CallSiteInfo &CSInfo, StringRef FnName,
 
 bool DevirtModule::tryVirtualConstProp(
     MutableArrayRef<VirtualCallTarget> TargetsForSlot, VTableSlotInfo &SlotInfo,
-    WholeProgramDevirtResolution *Res, VTableSlot Slot) {
+    WholeProgramDevirtResolution *Res, VTableSlot Slot,
+    bool AllowAddressBasedOpt) {
   // TODO: Skip for now if the vtable symbol was an alias to a function,
   // need to evaluate whether it would be correct to analyze the aliasee
   // function for this optimization.
@@ -1938,13 +1941,16 @@ bool DevirtModule::tryVirtualConstProp(
     // example, if the table is `align 1`, we can never guarantee that an i32
     // stored before/after the vtable is 32-bit aligned without changing the
     // alignment of the new global.
-    GlobalVariable *GV = Target.TM->Bits->GV;
-    Align TableAlignment = M.getDataLayout().getValueOrABITypeAlignment(
-        GV->getAlign(), GV->getValueType());
-    if (TypeAlignment > TableAlignment)
-      return false;
+    if (AllowAddressBasedOpt) {
+      GlobalVariable *GV = Target.TM->Bits->GV;
+      Align TableAlignment = M.getDataLayout().getValueOrABITypeAlignment(
+          GV->getAlign(), GV->getValueType());
+      if (TypeAlignment > TableAlignment)
+        return false;
+    }
   }
 
+  bool ModifiedVTable = false;
   for (auto &&CSByConstantArg : SlotInfo.ConstCSInfo) {
     if (!tryEvaluateFunctionsWithArgs(TargetsForSlot, CSByConstantArg.first))
       continue;
@@ -1954,6 +1960,9 @@ bool DevirtModule::tryVirtualConstProp(
       ResByArg = &Res->ResByArg[CSByConstantArg.first];
 
     if (tryUniformRetValOpt(TargetsForSlot, CSByConstantArg.second, ResByArg))
+      continue;
+
+    if (!AllowAddressBasedOpt)
       continue;
 
     if (tryUniqueRetValOpt(BitWidth, TargetsForSlot, CSByConstantArg.second,
@@ -2019,10 +2028,11 @@ bool DevirtModule::tryVirtualConstProp(
     // Rewrite each call to a load from OffsetByte/OffsetBit.
     Constant *ByteConst = ConstantInt::getSigned(Int32Ty, OffsetByte);
     Constant *BitConst = ConstantInt::get(Int8Ty, 1ULL << OffsetBit);
+    ModifiedVTable = true;
     applyVirtualConstProp(CSByConstantArg.second,
                           TargetsForSlot[0].Fn->getName(), ByteConst, BitConst);
   }
-  return true;
+  return ModifiedVTable;
 }
 
 void DevirtModule::rebuildGlobal(VTableBits &B) {
@@ -2244,7 +2254,8 @@ void DevirtModule::scanTypeCheckedLoadUsers(Function *TypeCheckedLoadFunc) {
   }
 }
 
-void DevirtModule::importResolution(VTableSlot Slot, VTableSlotInfo &SlotInfo) {
+void DevirtModule::importResolution(VTableSlot Slot, VTableSlotInfo &SlotInfo,
+                                    bool AllowAddressBasedOpt) {
   auto *TypeId = dyn_cast<MDString>(Slot.TypeID);
   if (!TypeId)
     return;
@@ -2286,6 +2297,8 @@ void DevirtModule::importResolution(VTableSlot Slot, VTableSlotInfo &SlotInfo) {
       applyUniformRetValOpt(CSByConstantArg.second, "", ResByArg.Info);
       break;
     case WholeProgramDevirtResolution::ByArg::UniqueRetVal: {
+      if (!AllowAddressBasedOpt)
+        break;
       Constant *UniqueMemberAddr =
           importGlobal(Slot, CSByConstantArg.first, "unique_member");
       applyUniqueRetValOpt(CSByConstantArg.second, "", ResByArg.Info,
@@ -2293,6 +2306,8 @@ void DevirtModule::importResolution(VTableSlot Slot, VTableSlotInfo &SlotInfo) {
       break;
     }
     case WholeProgramDevirtResolution::ByArg::VirtualConstProp: {
+      if (!AllowAddressBasedOpt)
+        break;
       Constant *Byte = ConstantInt::get(Int32Ty, ResByArg.Byte);
       Constant *Bit = importConstant(Slot, CSByConstantArg.first, "bit", Int8Ty,
                                      ResByArg.Bit);
@@ -2304,7 +2319,8 @@ void DevirtModule::importResolution(VTableSlot Slot, VTableSlotInfo &SlotInfo) {
     }
   }
 
-  if (Res.TheKind == WholeProgramDevirtResolution::BranchFunnel) {
+  if (AllowAddressBasedOpt &&
+      Res.TheKind == WholeProgramDevirtResolution::BranchFunnel) {
     // The type of the function is irrelevant, because it's bitcast at calls
     // anyhow.
     auto *JT = cast<Function>(
@@ -2369,12 +2385,6 @@ bool DevirtModule::mustBeUnreachableFunction(
 }
 
 bool DevirtModule::run() {
-  // Cangjie VMT pointers may refer to runtime-owned copies of function tables.
-  // WPD's address-based resolutions are unsound for those slots.
-  if (any_of(M.globals(), [](const GlobalVariable &GV) {
-        return GV.isCJFunctableTable();
-      }))
-    return false;
   // If only some of the modules were split, we cannot correctly perform
   // this transformation. We already checked for the presense of type tests
   // with partially split modules during the thin link, and would have emitted
@@ -2428,8 +2438,16 @@ bool DevirtModule::run() {
     scanTypeCheckedLoadUsers(TypeCheckedLoadRelativeFunc);
 
   if (ImportSummary) {
-    for (auto &S : CallSlots)
-      importResolution(S.first, S.second);
+    for (auto &S : CallSlots) {
+      const auto &TypeMemberInfos = TypeIdMap[S.first.TypeID];
+      const bool HasCJFuncTable =
+          any_of(TypeMemberInfos, [](const TypeMemberInfo &TMI) {
+            return TMI.Bits && TMI.Bits->GV &&
+                   TMI.Bits->GV->isCJFunctableTable();
+          });
+      importResolution(S.first, S.second,
+                       /*AllowAddressBasedOpt=*/!HasCJFuncTable);
+    }
 
     removeRedundantTypeTests();
 
@@ -2523,10 +2541,22 @@ bool DevirtModule::run() {
       // propagation or branch funneling.
       // TODO: This should eventually be enabled for non-public type tests.
       if (!SingleImplDevirt && !DevirtSpeculatively) {
-        DidVirtualConstProp |=
-            tryVirtualConstProp(TargetsForSlot, S.second, Res, S.first);
+        // Cangjie VMT pointers may refer to runtime-owned copies of function
+        // tables, so address-based resolutions (UniqueRetVal, VirtualConstProp
+        // before/after-table bytes, and BranchFunnel) are unsound for slots
+        // involving CJFuncTable globals. SingleImpl and UniformRetVal depend
+        // only on slot contents and remain sound.
+        const bool HasCJFuncTable = any_of(
+            TargetsForSlot, [](const VirtualCallTarget &T) {
+              return T.TM && T.TM->Bits && T.TM->Bits->GV &&
+                     T.TM->Bits->GV->isCJFunctableTable();
+            });
+        DidVirtualConstProp |= tryVirtualConstProp(
+            TargetsForSlot, S.second, Res, S.first,
+            /*AllowAddressBasedOpt=*/!HasCJFuncTable);
 
-        tryICallBranchFunnel(TargetsForSlot, S.second, Res, S.first);
+        if (!HasCJFuncTable)
+          tryICallBranchFunnel(TargetsForSlot, S.second, Res, S.first);
       }
 
       // Collect functions devirtualized at least for one call site for stats.

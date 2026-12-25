@@ -40,6 +40,11 @@ findCallsAtConstantOffset(SmallVectorImpl<DevirtCallSite> &DevirtCalls,
     if (isa<BitCastInst>(User)) {
       findCallsAtConstantOffset(DevirtCalls, HasNonCallUses, User, Offset, CI,
                                 DT);
+    } else if (auto *VFE = dyn_cast<IntrinsicInst>(User);
+               VFE && VFE->getIntrinsicID() == Intrinsic::cj_vfe_info &&
+               U.getOperandNo() == 0) {
+      findCallsAtConstantOffset(DevirtCalls, HasNonCallUses, VFE, Offset, CI,
+                                DT);
     } else if (auto *CI = dyn_cast<CallInst>(User)) {
       DevirtCalls.push_back({Offset, *CI});
     } else if (auto *II = dyn_cast<InvokeInst>(User)) {
