@@ -1209,6 +1209,48 @@ static Value *getBaseAndOffset(CallInst *Access, APInt &Offset,
   }
 }
 
+// Whether two slots with the same base and a variable offset have the same
+// address. C2 gives up on an offset which is not concrete (ZGC
+// barrierSetC2.cpp:1103-1108). The IR still names the index, so compare the
+// offsets term by term. An address may be computed again for each use, so equal
+// slots need not be the same value.
+//
+// This only holds if one access dominates the other. The base and all indices
+// then dominate the first access as well. None of them can execute again
+// between its last execution and the second access, so equal terms have equal
+// values even if the accesses are in a loop.
+static bool hasSameVariableOffset(Value *SlotA, Value *SlotB,
+                                  const DataLayout &DL) {
+  if (SlotA == SlotB)
+    return true;
+  const unsigned Bits = DL.getIndexTypeSizeInBits(SlotA->getType());
+  if (Bits != DL.getIndexTypeSizeInBits(SlotB->getType()))
+    return false;
+  using VariableTerms = SmallMapVector<Value *, APInt, 4>;
+  auto Decompose = [&](Value *Slot, VariableTerms &Terms, APInt &Offset) {
+    for (;;) {
+      if (auto *GEP = dyn_cast<GEPOperator>(Slot)) {
+        if (!GEP->collectOffset(DL, Bits, Terms, Offset))
+          return false;
+        Slot = GEP->getPointerOperand();
+      } else if (auto *Cast = dyn_cast<BitCastOperator>(Slot)) {
+        Slot = Cast->getOperand(0);
+      } else {
+        return true;
+      }
+    }
+  };
+  VariableTerms TermsA, TermsB;
+  APInt OffsetA(Bits, 0), OffsetB(Bits, 0);
+  if (!Decompose(SlotA, TermsA, OffsetA) || !Decompose(SlotB, TermsB, OffsetB))
+    return false;
+  return OffsetA == OffsetB && TermsA.size() == TermsB.size() &&
+         llvm::all_of(TermsA, [&](const auto &Term) {
+           auto It = TermsB.find(Term.first);
+           return It != TermsB.end() && It->second == Term.second;
+         });
+}
+
 // ZGC barrierSetC2.cpp:1005-1038: classify the allocation separately from
 // the address offset. Cangjie encodes the array kind in its allocation entry,
 // rather than in a Java array CheckCastPP following the allocation phi.
@@ -1411,8 +1453,13 @@ static void elideDominatedBarriers(ArrayRef<CallInst *> Accesses,
         APInt MemOffset;
         bool MemUnknown;
         Value *MemBase = getBaseAndOffset(Mem, MemOffset, MemUnknown);
-        if (!MemBase || AccessUnknown || MemUnknown ||
-            MemBase != AccessBase || MemOffset != AccessOffset)
+        if (!MemBase || MemBase != AccessBase || MemUnknown != AccessUnknown)
+          continue;
+        if (AccessUnknown
+                ? !hasSameVariableOffset(getAccessAddress(Mem),
+                                         getAccessAddress(Access),
+                                         Access->getModule()->getDataLayout())
+                : MemOffset != AccessOffset)
           continue;
       }
       BasicBlock *MemBlock = MemInst->getParent();
