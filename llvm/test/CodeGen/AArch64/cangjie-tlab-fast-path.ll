@@ -25,8 +25,7 @@
 ; CHECK-NEXT:    add x7, x5, x2
 ; CHECK-NEXT:    cmp x7, x6
 ; CHECK-NEXT:    b.gt [[SLOW:.*NewArraySlowPath0]]
-; CHECK-NEXT:    str x0, [x5]
-; CHECK-NEXT:    str x1, [x5, #8]
+; CHECK-NEXT:    stp x0, x1, [x5]
 ; CHECK-NEXT:    str x7, [x4]
 ; CHECK-NEXT:    mov x0, x5
 ; CHECK-NEXT:    b [[FIN:.*NewArrayFin0]]

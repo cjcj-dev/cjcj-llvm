@@ -61,8 +61,21 @@ void X86AsmPrinter::emitStackCmp(const MachineInstr &MI) {
 void X86AsmPrinter::emitCJStackCheck(const MachineInstr &MI) {
   MCContext &Ctx = MF->getContext();
   // stack.check start
-  emitGetCJTLSData(getProtectAddrOffsetInCJTLS());
-  emitStackCmp(MI);
+  if ((MI.peekCJStackSize() >> 31) & 1) {
+    emitGetCJTLSData(getProtectAddrOffsetInCJTLS());
+    emitStackCmp(MI);
+  } else {
+    // Compare RSP directly against the TLS protect address in memory without
+    // clobbering RAX (matching emitCJReturnPoll).
+    MCInst CmpInst = MCInstBuilder(X86::CMP64rm)
+                         .addReg(X86::RSP)
+                         .addReg(X86::R15)
+                         .addImm(1)
+                         .addReg(0)
+                         .addImm(getProtectAddrOffsetInCJTLS())
+                         .addReg(0);
+    OutStreamer->emitInstruction(CmpInst, getSubtargetInfo());
+  }
 
   MCSymbol *StackOverflowSym = Ctx.createTempSymbol("stack.overflow");
   MCInst JmpInst;
@@ -320,17 +333,20 @@ void X86AsmPrinter::emitCJReturnPollStubs() {
 }
 
 void X86AsmPrinter::emitCJSafepointInlineCheck(const MachineInstr &MI) {
-  emitGetCJTLSData(getSafepointCheckAddrOffsetInCJTLS());
-  // create label
+  // On little-endian x86-64, bit 0 of the 64-bit polling word is bit 0 of its
+  // lowest byte. Test it directly in memory (5 bytes, no RAX clobber).
   auto &Ctx = OutStreamer->getContext();
   MCSymbol *MILabel = Ctx.createTempSymbol();
   MCSymbol *MILabel1 = Ctx.createTempSymbol();
   const MCSymbolRefExpr *MILabelExpr =
       MCSymbolRefExpr::create(MILabel, OutContext);
-  MCInst CmpInst;
-  CmpInst.setOpcode(X86::TEST64ri32);
-  CmpInst.addOperand(MCOperand::createReg(X86::RAX));
-  CmpInst.addOperand(MCOperand::createImm(1));
+  MCInst CmpInst = MCInstBuilder(X86::TEST8mi)
+                       .addReg(X86::R15)
+                       .addImm(1)
+                       .addReg(0)
+                       .addImm(getSafepointCheckAddrOffsetInCJTLS())
+                       .addReg(0)
+                       .addImm(1);
   OutStreamer->emitInstruction(CmpInst, getSubtargetInfo());
   MCInst JccInst;
   JccInst.setOpcode(X86::JCC_1);
@@ -348,7 +364,7 @@ void X86AsmPrinter::emitCJSafepointOutlineStub() {
                        ? "_CJ_MCC_HandleSafepoint.CJStubGV"
                        : "CJ_MCC_HandleSafepoint.CJStubGV";
   MCSymbol *StubGV = OutContext.getOrCreateSymbol(Name);
-  MCInst CMP = MCInstBuilder(X86::TEST64mi32)
+  MCInst CMP = MCInstBuilder(X86::TEST8mi)
                    .addReg(X86::R15)
                    .addImm(1)
                    .addReg(0)
@@ -366,7 +382,7 @@ void X86AsmPrinter::emitCJSafepointOutlineStub() {
                    .addReg(0);
   MCInst RET = MCInstBuilder(X86::RET64);
   auto &STI = getSubtargetInfo();
-  //   testq   $1, SafePollingAddrOffsetInCJTLS(%r15)
+  //   testb   $1, SafePollingAddrOffsetInCJTLS(%r15)
   //   jne .Ltmp0
   //   retq
   // .Ltmp0:

@@ -91,9 +91,9 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
     if (CallerFunc.hasCangjieGC()) {
       if (!EnableSafepointOutline &&
           SO.getID() == Cangjie::CJStatepointID::Safepoint)
-        return 24;
+        return 20; // 5 instructions: ldr + tbz + adrp + ldr + blr
       if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
-        return 44; // 11 instructions for direct TLAB array path
+        return 40; // 10 instructions for direct TLAB array path
       if (SO.getID() == Cangjie::CJStatepointID::StackCheck)
         return 20 + (EnableStackGrow ? 32 : 16) + GotExtra;
     }

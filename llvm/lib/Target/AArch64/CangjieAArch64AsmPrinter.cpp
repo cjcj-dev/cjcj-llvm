@@ -414,6 +414,13 @@ void AArch64AsmPrinter::emitCJThrowException(const MachineInstr *MI,
     SM.recordCJEmptyStackMap(*MI);
 }
 
+// The array allocation fast path stores stateword and length with one stp.
+static_assert(CangjieRuntimeLayout::ArrayLengthOffset ==
+                      CangjieRuntimeLayout::ObjectStateWordOffset + 8 &&
+                  CangjieRuntimeLayout::ObjectStateWordOffset % 8 == 0 &&
+                  CangjieRuntimeLayout::ObjectStateWordOffset / 8 < 64,
+              "Array stateword and length must be storable with one stp");
+
 // Note: emit specific inst should update inst size info in
 // AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
 //   ldr  x4, [x28, #AllocBufferOffset]  // get Alloc Buffer
@@ -421,8 +428,7 @@ void AArch64AsmPrinter::emitCJThrowException(const MachineInstr *MI,
 //   add  x7, x5, x2           // x7 = allocPtr + size
 //   cmp  x7, x6               // allocPtr + size > limit ?
 //   b.gt .LNewArraySlowPath
-//   str  x0, [x5]             // allocPtr->KlassInfo = Klass
-//   str  x1, [x5, #8]         // allocPtr->Length = ArrayLength
+//   stp  x0, x1, [x5]         // allocPtr->KlassInfo = Klass; Length = ArrayLength
 //   str  x7, [x4]             // AllocBuffer.tlab.top = allocPtr + size
 //   mov  x0, x5               // ret/arg = allocPtr
 //   b    .LNewArrayFin
@@ -452,11 +458,12 @@ void AArch64AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
       MCInstBuilder(SUBSXrs).addReg(XZR).addReg(X7).addReg(X6).addImm(0);
   MCInst BranchGToLSLow =
       MCInstBuilder(Bcc).addImm(AArch64CC::GT).addExpr(SlowExpr);
-  MCInst SetKlass = MCInstBuilder(STRXui).addReg(X0).addReg(X5)
-      .addImm(CangjieRuntimeLayout::ObjectStateWordOffset / 8);
-  MCInst StoreArrayLength =
-      MCInstBuilder(STRXui).addReg(X1).addReg(X5)
-          .addImm(CangjieRuntimeLayout::ArrayLengthOffset / 8);
+  MCInst SetKlassAndLength =
+      MCInstBuilder(STPXi)
+          .addReg(X0)
+          .addReg(X1)
+          .addReg(X5)
+          .addImm(CangjieRuntimeLayout::ObjectStateWordOffset / 8);
   MCInst StoreNewAllocPtr =
       MCInstBuilder(STRXui).addReg(X7).addReg(X4)
           .addImm(CangjieTLABLayout::TopOffset / 8);
@@ -476,8 +483,7 @@ void AArch64AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   EmitToStreamer(*OutStreamer, CalNewAllocPtr);
   EmitToStreamer(*OutStreamer, CmpNewAllocPtrWithLimit);
   EmitToStreamer(*OutStreamer, BranchGToLSLow);
-  EmitToStreamer(*OutStreamer, SetKlass);
-  EmitToStreamer(*OutStreamer, StoreArrayLength);
+  EmitToStreamer(*OutStreamer, SetKlassAndLength);
   EmitToStreamer(*OutStreamer, StoreNewAllocPtr);
   EmitToStreamer(*OutStreamer, CopyAllocPtrToX0);
   EmitToStreamer(*OutStreamer, BranchToFin);
@@ -710,15 +716,12 @@ void AArch64AsmPrinter::emitCJSafepointInlineCheck(const MachineInstr &MI) {
   emitGetCJTLSData(getSafepointCheckAddrOffsetInCJTLS());
 
   auto &Ctx = OutStreamer->getContext();
-  MCInst Cmp = MCInstBuilder(AArch64::ANDSXri)
-                   .addReg(AArch64::XZR)
-                   .addReg(AArch64::X9)
-                   .addImm(AArch64_AM::encodeLogicalImmediate(1, 64));
-  EmitToStreamer(*OutStreamer, Cmp);
-
   MCSymbol *EndLabel = Ctx.createTempSymbol();
-  MCInst Branch = MCInstBuilder(AArch64::Bcc)
-                      .addImm(AArch64CC::EQ)
+  // EndLabel is 16 bytes ahead (always within TBZ's +-32 KiB range), and TBZ
+  // replaces TST + B.EQ with one instruction without modifying NZCV.
+  MCInst Branch = MCInstBuilder(AArch64::TBZW)
+                      .addReg(AArch64::W9)
+                      .addImm(0)
                       .addExpr(MCSymbolRefExpr::create(EndLabel, Ctx));
   EmitToStreamer(*OutStreamer, Branch);
   emitSafepoint(MI);
