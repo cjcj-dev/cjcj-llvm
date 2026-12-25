@@ -1326,12 +1326,49 @@ static bool isAllocation(CallInst *CI) {
 static bool blockHasSafepoint(BasicBlock::iterator From,
                               BasicBlock::iterator To) {
   return llvm::any_of(make_range(From, To), [](Instruction &I) {
-    return isa<GCStatepointInst>(&I);
+    if (isa<GCStatepointInst>(&I))
+      return true;
+    // A native call which has yet to be wrapped still enters a safe region.
+    auto *CB = dyn_cast<CallBase>(&I);
+    return CB && hasNativeStubTransition(*CB);
   });
 }
 
 static bool blockHasSafepoint(BasicBlock *BB) {
   return blockHasSafepoint(BB->begin(), BB->end());
+}
+
+// Whether a path from the last execution of From to To crosses a safepoint.
+// From must dominate To. ZGC barrierSetC2.cpp:1126-1156 scans whole blocks,
+// which loses little in C2, where a Catch ends the block of a Java call
+// (cfgnode.hpp:679-682). A statepoint does not end an IR block, so scan only
+// the part of each end block which lies between the two instructions.
+static bool hasSafepointBetween(Instruction *From, Instruction *To) {
+  BasicBlock *FromBB = From->getParent();
+  BasicBlock *ToBB = To->getParent();
+  BasicBlock::iterator AfterFrom = std::next(From->getIterator());
+  if (FromBB == ToBB)
+    return blockHasSafepoint(AfterFrom, To->getIterator());
+  if (blockHasSafepoint(ToBB->begin(), To->getIterator()))
+    return true;
+  // ToBB is not marked visited. If it is on a cycle which avoids From, then the
+  // walk reaches it again and scans all of it, including the part after To.
+  SmallVector<BasicBlock *, 16> Stack(predecessors(ToBB));
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  while (!Stack.empty()) {
+    BasicBlock *BB = Stack.pop_back_val();
+    if (!Visited.insert(BB).second)
+      continue;
+    if (BB == FromBB) {
+      if (blockHasSafepoint(AfterFrom, BB->end()))
+        return true;
+      continue;
+    }
+    if (blockHasSafepoint(BB))
+      return true;
+    llvm::append_range(Stack, predecessors(BB));
+  }
+  return false;
 }
 
 // ZGC zBarrierSetC2.cpp:476-478. Atomic writes/RMWs currently use the runtime
@@ -1351,8 +1388,8 @@ static void elideDominatedBarrier(CallInst *Access) {
   Access->setMetadata(BarrierElidedMD, MDNode::get(Access->getContext(), {}));
 }
 
-// ZGC barrierSetC2.cpp:1066-1159. Keep the same-block interval
-// check and the deliberately whole-block predecessor walk as separate arms.
+// ZGC barrierSetC2.cpp:1066-1159. An access needs no barrier if a barrier on
+// the same slot dominates it without a safepoint in between.
 static void elideDominatedBarriers(ArrayRef<CallInst *> Accesses,
                                    ArrayRef<CallInst *> Dominators,
                                    DominatorTree &DT) {
@@ -1379,35 +1416,16 @@ static void elideDominatedBarriers(ArrayRef<CallInst *> Accesses,
           continue;
       }
       BasicBlock *MemBlock = MemInst->getParent();
-      if (MemBlock == AccessBlock) {
-        if (MemInst != Access && MemInst->comesBefore(Access) &&
-            !blockHasSafepoint(std::next(MemInst->getIterator()),
-                              Access->getIterator()))
-          elideDominatedBarrier(Access);
-      } else if (DT.dominates(MemBlock, AccessBlock)) {
-        SmallVector<BasicBlock *, 16> Stack{AccessBlock};
-        SmallPtrSet<BasicBlock *, 16> Visited;
-        bool SafepointFound = blockHasSafepoint(AccessBlock);
-        while (!SafepointFound && !Stack.empty()) {
-          BasicBlock *BB = Stack.pop_back_val();
-          if (!Visited.insert(BB).second)
-            continue;
-          // C2's allocation phi is in the successor of the slow call.
-          // Here the allocation statepoint itself defines that boundary.
-          bool HasSafepoint = Allocation && BB == MemBlock
-                                  ? blockHasSafepoint(std::next(MemInst->getIterator()),
-                                                      BB->end())
-                                  : blockHasSafepoint(BB);
-          if (HasSafepoint) {
-            SafepointFound = true;
-            break;
-          }
-          if (BB == MemBlock)
-            continue;
-          llvm::append_range(Stack, predecessors(BB));
-        }
-        if (!SafepointFound)
-          elideDominatedBarrier(Access);
+      const bool Dominates =
+          MemBlock == AccessBlock
+              ? MemInst != Access && MemInst->comesBefore(Access)
+              : DT.dominates(MemBlock, AccessBlock);
+      // For an allocation, MemInst is the statepoint itself. The interval
+      // starts after it, like C2's allocation phi in the successor of the slow
+      // call.
+      if (Dominates && !hasSafepointBetween(MemInst, Access)) {
+        elideDominatedBarrier(Access);
+        break;
       }
     }
   }
@@ -1447,6 +1465,17 @@ static void analyzeDominatingBarriers(Function &F) {
   SmallVector<CallInst *, 16> Loads, LoadDominators;
   SmallVector<CallInst *, 16> Stores, StoreDominators;
   SmallVector<CallInst *, 16> Atomics, AtomicDominators;
+  // Lowering omits the domain test of an access with a heap slot annotation
+  // (isHeapFieldSlot), so the annotation also permits its elision.
+  auto IsHeapAccess = [&DT](CallInst *CI) {
+    Value *Slot = getAccessAddress(CI);
+    const Intrinsic::ID ID = CI->getIntrinsicID();
+    if ((ID == Intrinsic::cj_gcread_ref || ID == Intrinsic::cj_gcwrite_ref) &&
+        hasHeapSlotMetadata(CI, Slot))
+      return true;
+    return hasProvenHeapDestination(Slot, /*FieldOffsets=*/false,
+                                    CI->getParent(), &DT);
+  };
   for (Instruction &I : instructions(F)) {
     auto *CI = dyn_cast<CallInst>(&I);
     if (!CI)
@@ -1460,16 +1489,14 @@ static void analyzeDominatingBarriers(Function &F) {
     switch (CI->getIntrinsicID()) {
     case Intrinsic::cj_gcread_ref:
     case Intrinsic::cj_atomic_load:
-      if (hasProvenHeapDestination(getAccessAddress(CI), /*FieldOffsets=*/false,
-                                   CI->getParent(), &DT)) {
+      if (IsHeapAccess(CI)) {
         Loads.push_back(CI);
         LoadDominators.push_back(CI);
       }
       break;
     case Intrinsic::cj_gcwrite_ref:
     case Intrinsic::cj_atomic_store:
-      if (hasProvenHeapDestination(getAccessAddress(CI), /*FieldOffsets=*/false,
-                                   CI->getParent(), &DT)) {
+      if (IsHeapAccess(CI)) {
         Stores.push_back(CI);
         LoadDominators.push_back(CI);
         StoreDominators.push_back(CI);
@@ -1481,8 +1508,7 @@ static void analyzeDominatingBarriers(Function &F) {
       break;
     case Intrinsic::cj_atomic_swap:
     case Intrinsic::cj_atomic_compare_swap:
-      if (hasProvenHeapDestination(getAccessAddress(CI), /*FieldOffsets=*/false,
-                                   CI->getParent(), &DT)) {
+      if (IsHeapAccess(CI)) {
         Atomics.push_back(CI);
         LoadDominators.push_back(CI);
         StoreDominators.push_back(CI);
