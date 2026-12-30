@@ -594,7 +594,7 @@ public:
 
     int FI = 0;
     TypeSize MemBytes = TypeSize::getFixed(0);
-    if (TII->isLoadFromStackSlot(MI, FI, MemBytes)) {
+    if (TII->isLoadFromStackSlot(MI, FI, MemBytes) && !MemBytes.isZero()) {
       if (MemBytes == 8 &&
           TRI->getPointerRegClass()->contains(getLoadReg(MI))) {
         Loads.push_back({FI, getLoadStackOffset(MI), getLoadReg(MI),
@@ -706,7 +706,7 @@ public:
 
     int FI = 0;
     TypeSize MemBytes = TypeSize::getFixed(0);
-    if (TII->isStoreToStackSlot(MI, FI, MemBytes)) {
+    if (TII->isStoreToStackSlot(MI, FI, MemBytes) && !MemBytes.isZero()) {
       if (MemBytes == 8) {
         Stores.push_back({FI, getStoreStackOffset(MI), getStoreReg(MI), false});
       }
