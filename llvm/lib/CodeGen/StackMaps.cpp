@@ -1957,7 +1957,7 @@ void DataEncoder::emitCommentForPrologueAndStackMapItemHeader() {
   int CalleeSaveOffsetsSize = 0;
   (Comment << "(0x").write_hex(CalleeSaveReg) << "=" << CalleeSaveReg << ")";
   for (int I = 0, E = PrologueBit2Reg.size(); I < E; ++I) {
-    if (CalleeSaveReg & (1 << I)) {
+    if (CalleeSaveReg & (1u << I)) {
       Comment << ", " << PrologueBit2Reg.at(I);
       CalleeSaveOffsetsSize++;
     }
@@ -2082,7 +2082,7 @@ void DataEncoder::emitCommentForRegsAndSlots() {
     (Comment << "\n\t\t#Idx[" << I << "]: (0x").write_hex(Reg)
         << "=" << Reg << ")";
     for (int J = 0; J < 32; ++J) { // 32: uint32_t
-      if (Reg & (1 << J)) {
+      if (Reg & (1u << J)) {
         Comment << ", " << Bit2RegStr.at(J);
       }
     }

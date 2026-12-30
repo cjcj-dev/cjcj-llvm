@@ -492,20 +492,32 @@ void CJStructTypeGCInfo::getOrInsertArrayTypeGCInfo(
 
 void CJStructTypeGCInfo::fillBMInfo(Type *Ty, BitMapInfo &BMInfo,
                                     uint64_t &CurSize) {
-  if (Ty->isStructTy()) { // it is a value type
-    auto &SubInfo = getOrInsertTypeGCInfo(dyn_cast<StructType>(Ty));
-    BMInfo.HasRef |= SubInfo.BMInfo.HasRef;
-    if (SubInfo.BMInfo.HasRef) {
-      assert(CurSize % PtrSize == 0 && "CurSize must be PtrSize aligned");
-      BMInfo.BMStr.replace(CurSize / PtrSize, SubInfo.BMInfo.BMStr.length(),
-                           SubInfo.BMInfo.BMStr);
+  uint64_t BaseOff = CurSize;
+  if (auto *SubST = dyn_cast<StructType>(Ty)) { // it is a value type
+    // Walk nested fields using the accumulated true outer byte offset so
+    // packed inner structs embedded at unaligned outer offsets (whose leaf
+    // reference fields are still PtrSize-aligned in the outer struct) record
+    // exact offsets, matching CJMetadata.cpp::processAggregateTypeOffsets.
+    const StructLayout *SubSL = DL.getStructLayout(SubST);
+    for (unsigned Idx = 0, E = SubST->getNumElements(); Idx < E; ++Idx) {
+      uint64_t FieldOff = BaseOff + SubSL->getElementOffset(Idx);
+      Type *ElemTy = SubST->getElementType(Idx);
+      if (auto *AT = dyn_cast<ArrayType>(ElemTy)) {
+        getOrInsertArrayTypeGCInfo(AT, BMInfo, FieldOff);
+      } else {
+        fillBMInfo(ElemTy, BMInfo, FieldOff);
+      }
     }
+  } else if (auto *AT = dyn_cast<ArrayType>(Ty)) {
+    uint64_t ElemOff = BaseOff;
+    getOrInsertArrayTypeGCInfo(AT, BMInfo, ElemOff);
   } else if (isReferenceType(Ty)) {
+    assert(BaseOff % PtrSize == 0 && "CurSize must be PtrSize aligned");
     // set 1 for addr pointer
-    BMInfo.BMStr[CurSize / PtrSize] = '1';
+    BMInfo.BMStr[BaseOff / PtrSize] = '1';
     BMInfo.HasRef = true;
   }
-  CurSize += DL.getTypeAllocSize(Ty).getFixedValue();
+  CurSize = BaseOff + DL.getTypeAllocSize(Ty).getFixedValue();
 }
 
 TypeGCInfo &CJStructTypeGCInfo::insertNonArrayTypeGCInfo(StructType *ST) {

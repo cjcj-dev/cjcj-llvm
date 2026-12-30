@@ -97,6 +97,24 @@ bool canAlignStackPtrSlot(const MachineFrameInfo &MFI, int FI,
   return true;
 }
 
+// Map a DWARF register number to the target's pointer-sized physical register.
+// On AArch64, getLLVMRegNum(0..8, false) returns 32-bit W0..W8 whose pointer
+// super-register in GPR64sp is X0..X8.
+static MCPhysReg getPointerRegFromDwarf(const TargetRegisterInfo *TRI,
+                                        unsigned DwarfReg) {
+  std::optional<MCRegister> R = TRI->getLLVMRegNum(DwarfReg, false);
+  if (!R)
+    return 0;
+  const TargetRegisterClass *PointerRC = TRI->getPointerRegClass();
+  if (PointerRC->contains(*R))
+    return R->id();
+  for (MCPhysReg Super : TRI->superregs(*R)) {
+    if (PointerRC->contains(Super))
+      return Super;
+  }
+  return 0;
+}
+
 // Integer argument registers of the Cangjie calling convention, in assignment
 // order. This matches X86RegisterInfo::getArgRegs / AArch64RegisterInfo::
 // getArgRegs of the LLVM 15 fork. The ABI DWARF numbers are mapped through
@@ -119,18 +137,17 @@ static SmallVector<MCPhysReg, 8> getCJArgRegs(const MachineFunction &MF,
     Dwarf = AArch64;
   SmallVector<MCPhysReg, 8> Regs;
   for (unsigned D : Dwarf) {
-    std::optional<MCRegister> R = TRI->getLLVMRegNum(D, false);
+    MCPhysReg R = getPointerRegFromDwarf(TRI, D);
     if (!R)
       return {};
-    Regs.push_back(R->id());
+    Regs.push_back(R);
   }
   return Regs;
 }
 
 // AArch64 passes the sret pointer in x8 (DWARF 8).
 static MCPhysReg getCJSRetReg(const TargetRegisterInfo *TRI) {
-  std::optional<MCRegister> R = TRI->getLLVMRegNum(8, false);
-  return R ? MCPhysReg(R->id()) : MCPhysReg(0);
+  return getPointerRegFromDwarf(TRI, 8);
 }
 
 bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
@@ -156,7 +173,8 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
   const SmallVector<MCPhysReg, 8> Regs = getCJArgRegs(MF, TRI);
   const bool Win64 = TT.isX86() && TT.isArch64Bit() &&
                      MF.getTarget().getMCAsmInfo().usesWindowsCFI();
-  const bool DarwinPCS = TT.isAArch64() && TT.isOSDarwin();
+  const bool DarwinPCS = TT.isAArch64() && TT.isOSDarwin() &&
+                         F.getCallingConv() != CallingConv::CangjieGC;
   unsigned GPR = 0, FPR = 0;
   int64_t StackOffset = Win64 ? 32 : 0;
   bool Precise = true;
