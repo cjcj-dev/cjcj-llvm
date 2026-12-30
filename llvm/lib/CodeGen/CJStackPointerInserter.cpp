@@ -204,6 +204,7 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
     }
     unsigned Slots = divideCeil(DL.getTypeSizeInBits(Ty).getFixedValue(), 64);
     uint64_t Bytes = DarwinPCS ? Size.getFixedValue() : 8;
+    uint64_t StackAlign = TT.isX86() ? 8 : Bytes;
     if (Slots == 2 && TT.isAArch64() && !DarwinPCS)
       GPR = alignTo(GPR, 2);
     if (FP && !Win64) {
@@ -217,13 +218,27 @@ bool parseFuncArgPointers(MachineFunction &MF, FuncArgPointers &AllArgPtrs,
       GPR += Slots;
       continue;
     } else if (Slots == 2) {
-      // X86 assigns the legalized halves separately. AArch64 puts both
-      // halves on a 16-byte boundary when the pair cannot fit in registers.
-      Bytes = TT.isX86() ? 8 * (Slots - (Regs.size() - GPR)) : 16;
-      GPR = Regs.size();
+      if (Win64) {
+        // Win64 assigns the legalized i64 halves separately across remaining
+        // GPRs and 8-byte aligned stack slots.
+        Bytes = 8 * (Slots - (Regs.size() - GPR));
+        GPR = Regs.size();
+      } else if (TT.isX86()) {
+        // SysV x86-64 (CC_X86_64_I128) allocates i128 wholly on a 16-byte
+        // aligned stack slot when fewer than 2 GPRs remain, leaving any last
+        // free GPR (r9) available for subsequent arguments.
+        Bytes = 16;
+        StackAlign = 16;
+      } else {
+        // AArch64 puts both halves on a 16-byte boundary and shadows any
+        // remaining odd GPR (x7) when the pair cannot fit in registers.
+        Bytes = 16;
+        StackAlign = 16;
+        GPR = Regs.size();
+      }
     }
 
-    StackOffset = alignTo(StackOffset, TT.isX86() ? 8 : Bytes);
+    StackOffset = alignTo(StackOffset, StackAlign);
     if (Ty->isPointerTy()) {
       auto FI = findPointerArgFI(MF.getFrameInfo(), StackOffset);
       if (FI && !canAlignStackPtrSlot(MF.getFrameInfo(), *FI, 0)) {

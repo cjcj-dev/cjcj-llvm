@@ -36,6 +36,7 @@
 #include "llvm/IR/CJStructTypeGCInfo.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/MCContext.h"
+#include "llvm/Support/AtomicOrdering.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
@@ -1413,6 +1414,28 @@ static bool hasSafepointBetween(Instruction *From, Instruction *To) {
   return false;
 }
 
+// Decode a C11 AtomicOrderingCABI operand (0=relaxed, 1=consume, 2=acquire,
+// 3=release, 4=acq_rel, 5=seq_cst) for an atomic load. Invalid load orderings
+// (release, acq_rel, or out-of-range values) return std::nullopt so lowering
+// falls back to the runtime slow-path accessor (CJ_MCC_AtomicReadReference).
+static std::optional<AtomicOrdering>
+decodeC11LoadAtomicOrdering(const Value *OrderVal) {
+  const auto *AO = dyn_cast_or_null<ConstantInt>(OrderVal);
+  if (!AO)
+    return std::nullopt;
+  switch (AO->getZExtValue()) {
+  case static_cast<uint64_t>(AtomicOrderingCABI::relaxed):
+    return AtomicOrdering::Monotonic;
+  case static_cast<uint64_t>(AtomicOrderingCABI::consume):
+  case static_cast<uint64_t>(AtomicOrderingCABI::acquire):
+    return AtomicOrdering::Acquire;
+  case static_cast<uint64_t>(AtomicOrderingCABI::seq_cst):
+    return AtomicOrdering::SequentiallyConsistent;
+  default:
+    return std::nullopt;
+  }
+}
+
 // ZGC zBarrierSetC2.cpp:476-478. Atomic writes/RMWs currently use the runtime
 // Access API (A6), with no inline elided consumer. Never attach a dead proof.
 static void elideDominatedBarrier(CallInst *Access) {
@@ -1421,7 +1444,7 @@ static void elideDominatedBarrier(CallInst *Access) {
   case Intrinsic::cj_gcwrite_ref:
     break;
   case Intrinsic::cj_atomic_load:
-    if (isa<ConstantInt>(getAtomicOrder(Access)))
+    if (decodeC11LoadAtomicOrdering(getAtomicOrder(Access)).has_value())
       break;
     return;
   default:
@@ -2855,7 +2878,7 @@ public:
   Function **StoreBarrierMediumSlowHelper = nullptr;
 
   bool readFastPath(CallInst *ReadBarrier, Value *RefFieldPtr, bool HeapSlot,
-                    uint64_t Order = 0) {
+                    std::optional<AtomicOrdering> Order = std::nullopt) {
     setBarrier(ReadBarrier);
     IRBuilder<> Builder(ReadInst);
     // z_x86_64.ad:61-82: an elided heap load still uncolors its loaded value.
@@ -2951,13 +2974,12 @@ public:
   // insert a load from RefFieldPtr:
   //   %val = load i8 addrspace1*, i8 addrspace1* addrspace1* %RefFieldPtr
   LoadInst *loadTaggedPointer(IRBuilder<> &Builder, Value *RefFieldPtr,
-                              uint64_t Order) {
+                              std::optional<AtomicOrdering> Order) {
     LoadInst *Load = Builder.CreateLoad(DstTy, RefFieldPtr);
     Load->setDebugLoc(*Loc);
     Load->setMetadata("cj.colored.value", MDNode::get(C, {}));
     if (Order) {
-      Load->setAtomic(
-          (AtomicOrdering)(Order + (uint64_t)AtomicOrdering::Monotonic));
+      Load->setAtomic(*Order);
     }
     return Load;
   }
@@ -4138,10 +4160,10 @@ bool CJBarrierLowering::lowerFastPathBarriers(
         continue;
       }
       if (ID == Intrinsic::cj_atomic_load) {
-        if (auto AO = dyn_cast<ConstantInt>(getAtomicOrder(CI))) {
+        if (auto Order = decodeC11LoadAtomicOrdering(getAtomicOrder(CI))) {
           ReadsGCState |= !CI->getMetadata(BarrierElidedMD);
           if (RB.readFastPath(CI, CI->getArgOperand(AtomicLoad::Field), false,
-                              AO->getZExtValue()))
+                              Order))
             Elided.push_back(CI);
         }
         continue;
@@ -4829,7 +4851,7 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
         ID == Intrinsic::cj_gcread_static_ref)
       return true;
     if (ID == Intrinsic::cj_atomic_load)
-      return isa<ConstantInt>(getAtomicOrder(CI));
+      return decodeC11LoadAtomicOrdering(getAtomicOrder(CI)).has_value();
     if (ID == Intrinsic::cj_gcwrite_ref)
       return storeStrength(CI) != GCWriteRef::Unknown;
     return false;

@@ -509,37 +509,36 @@ void CJStructTypeGCInfo::fillBMInfo(Type *Ty, BitMapInfo &BMInfo,
 }
 
 TypeGCInfo &CJStructTypeGCInfo::insertNonArrayTypeGCInfo(StructType *ST) {
+  const StructLayout *SL = DL.getStructLayout(ST);
   // init new TypeGCInfo
-  Type2GCInfo[ST].ObjSize =
-      static_cast<uint32_t>(DL.getTypeAllocSize(ST).getFixedValue());
-  auto Itr = Type2GCInfo.find(ST);
-  Itr->second.BMInfo.HasRef = false;
+  TypeGCInfo &Info = Type2GCInfo[ST];
+  Info.ObjSize = static_cast<uint32_t>(SL->getSizeInBytes());
+  Info.BMInfo.HasRef = false;
   // 1 bit represent 1 PtrSize(4 bytes or 8 bytes)
-  Itr->second.BMInfo.BMStr =
-      std::string((Itr->second.ObjSize + PtrSize - 1) / PtrSize, '0');
-  unsigned Idx = 0;
+  Info.BMInfo.BMStr =
+      std::string((Info.ObjSize + PtrSize - 1) / PtrSize, '0');
   uint64_t CurSize = 0;
-  while (Idx < ST->getNumElements()) {
+  for (unsigned Idx = 0, E = ST->getNumElements(); Idx < E; ++Idx) {
     auto *SubType = ST->getElementType(Idx);
-    auto SubAlign = DL.getABITypeAlign(SubType).value();
-    CurSize = (CurSize + SubAlign - 1) & (~(SubAlign - 1));
+    CurSize = SL->getElementOffset(Idx);
 
     if (auto AT = dyn_cast<ArrayType>(SubType)) {
-      getOrInsertArrayTypeGCInfo(AT, Itr->second.BMInfo, CurSize);
+      getOrInsertArrayTypeGCInfo(AT, Info.BMInfo, CurSize);
     } else {
-      fillBMInfo(SubType, Itr->second.BMInfo, CurSize);
+      fillBMInfo(SubType, Info.BMInfo, CurSize);
     }
-    ++Idx;
   }
-  if (!Itr->second.BMInfo.HasRef) {
-    Itr->second.BMInfo.BMStr = std::string();
+  if (!Info.BMInfo.HasRef) {
+    Info.BMInfo.BMStr = std::string();
   }
 
   uint64_t AlignSize = CurSize;
-  auto STAlign = DL.getABITypeAlign(ST).value();
-  AlignSize = (AlignSize + STAlign - 1) & (~(STAlign - 1));
-  assert(CurSize == Itr->second.ObjSize || AlignSize == Itr->second.ObjSize);
-  return Itr->second;
+  if (!ST->isPacked()) {
+    auto STAlign = DL.getABITypeAlign(ST).value();
+    AlignSize = (AlignSize + STAlign - 1) & (~(STAlign - 1));
+  }
+  assert(CurSize == Info.ObjSize || AlignSize == Info.ObjSize);
+  return Info;
 }
 
 Constant *CommonBitmap::insertBitMapU64(const std::string &BMStr,

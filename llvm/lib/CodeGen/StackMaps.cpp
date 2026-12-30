@@ -1629,7 +1629,7 @@ addItemInfo(CompressedInfo &Data, const StackMaps::CallsiteInfo &CSI,
       // other points
       if (CSI.RecordAllRefInReg ||
           Data.CSRegMap.find(Loc.Reg) != Data.CSRegMap.end()) {
-        RegInfo.RegBit |= 1 << Loc.Reg;
+        RegInfo.RegBit |= 1u << Loc.Reg;
       }
     } else {
       BOffsets.push_back(Loc.Offset);
