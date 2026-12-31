@@ -887,7 +887,7 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
       return;
     }
     if (ID == Cangjie::CJStatepointID::StackCheck) {
-      emitCJStackCheck(MI);
+      emitCangjieStackCheck(MI);
       return;
     }
     if (ID == Cangjie::CJStatepointID::NewArrayFast) {
@@ -3207,40 +3207,6 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
     ArgReg1 = X86::RDX;
     ArgReg2 = X86::R8;
   }
-  MCInst AllocBuffer = MCInstBuilder(X86::MOV64rm)
-                           .addReg(AllocBufferReg)
-                           .addReg(X86::R15)
-                           .addImm(1)
-                           .addReg(0)
-                           .addImm(getAllocBufferOffsetInCJTLS())
-                           .addReg(0);
-  EmitAndCountInstruction(AllocBuffer);
-
-  MCInst GetAllocPtr = MCInstBuilder(X86::MOV64rm)
-                           .addReg(AllocPtrReg)
-                           .addReg(AllocBufferReg)
-                           .addImm(1)
-                           .addReg(0)
-                           .addImm(CangjieTLABLayout::TopOffset)
-                           .addReg(0);
-  MCInst CalNewAllocPtr = MCInstBuilder(X86::LEA64r)
-                              .addReg(TmpReg)
-                              .addReg(AllocPtrReg)
-                              .addImm(1)
-                              .addReg(ArgReg2)
-                              .addImm(0)
-                              .addReg(0);
-
-  MCInst CmpNewAllocPtrWithLimit = MCInstBuilder(X86::CMP64rm)
-                                       .addReg(TmpReg)
-                                       .addReg(AllocBufferReg)
-                                       .addImm(1)
-                                       .addReg(0)
-                                       .addImm(CangjieTLABLayout::EndOffset)
-                                       .addReg(0);
-
-  MCInst JmpGToLSLow =
-      MCInstBuilder(X86::JCC_1).addExpr(SlowExpr).addImm(X86::COND_G);
 
   MCInst SetKlass = MCInstBuilder(X86::MOV64mr)
                         .addReg(AllocPtrReg)
@@ -3270,10 +3236,7 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   X86MCInstLower MCInstLowering(*MF, *this);
   MCInst CallNewArraySlowPath = MCInstBuilder(X86::CALL64pcrel32).addOperand(
       MCInstLowering.LowerMachineOperand(&MI, MOSym));
-  EmitAndCountInstruction(GetAllocPtr);
-  EmitAndCountInstruction(CalNewAllocPtr);
-  EmitAndCountInstruction(CmpNewAllocPtrWithLimit);
-  EmitAndCountInstruction(JmpGToLSLow);
+  emitCheckedTLABBump(AllocBufferReg, AllocPtrReg, ArgReg2, TmpReg, SlowExpr);
   EmitAndCountInstruction(SetKlass);
   EmitAndCountInstruction(StoreArrayLength);
   EmitAndCountInstruction(StoreNewAllocPtr);

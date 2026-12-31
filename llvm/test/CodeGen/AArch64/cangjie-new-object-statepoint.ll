@@ -7,7 +7,7 @@
 ; CHECK-LABEL: {{^_?}}alloc:
 ; CHECK-NOT:     CJ_MCC_NewObjectFast
 ; CHECK:         ldr x2, [x28]
-; CHECK:         b.gt [[SLOW:.*LNewObjSlowPath0]]
+; CHECK:         b.hi [[SLOW:.*LNewObjSlowPath0]]
 ; CHECK:       [[SLOW]]:
 ; CHECK-NEXT:    bl {{_?}}CJ_MCC_NewObject{{$}}
 ; CHECK-NEXT:  {{.*}}LNewObjFin0:

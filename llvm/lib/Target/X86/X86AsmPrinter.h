@@ -219,6 +219,8 @@ public:
 private:
   void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *, const MachineOperand &, unsigned) override;
   void extendStackAndInsertFFIInfoForJmp(MCInst &, unsigned);
+  void emitCheckedTLABBump(unsigned BufferReg, unsigned TopReg, unsigned SizeReg,
+                           unsigned NewTopReg, const MCExpr *SlowExpr);
   void emitMccNewObjectForCopyGC(MCInst &);
   void emitMccNewObjectFastPath(const MachineInstr *, const MachineOperand &, unsigned) override;
   void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) override;

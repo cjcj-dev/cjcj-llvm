@@ -2134,10 +2134,6 @@ void DwarfDebug::beginInstruction(const MachineInstr *MI) {
            "Call bundle instructions are out of order");
     return true;
   };
-  auto IsCangjieSafepoint = [](const MachineInstr *I) {
-    return isStatepointOpcode(I->getOpcode()) &&
-           StatepointOpers(I).getID() == Cangjie::CJStatepointID::SafepointStub;
-  };
 
   // When describing calls, we need a label for the call instruction.
   if (!NoDebug && SP->areAllCallsDescribed() &&
@@ -2343,8 +2339,8 @@ findPrologueEndLoc(const MachineFunction *MF) {
   bool IsEmptyPrologue =
       !(F.hasPrologueData() || F.getMetadata(LLVMContext::MD_func_sanitize));
 
-  auto IsCangjieSafepoint = [](const MachineInstr *I) {
-    return isStatepointOpcode(I->getOpcode()) &&
+  auto IsCangjieSafepoint = [&F](const MachineInstr *I) {
+    return isStatepointOpcode(I->getOpcode()) && F.hasCangjieGC() &&
            StatepointOpers(I).getID() == Cangjie::CJStatepointID::SafepointStub;
   };
 

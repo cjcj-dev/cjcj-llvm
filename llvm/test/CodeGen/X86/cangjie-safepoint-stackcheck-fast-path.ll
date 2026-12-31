@@ -1,10 +1,10 @@
-; RUN: llc -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,ELF
-; RUN: llc -mtriple=x86_64-apple-darwin -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,MACHO
-; RUN: llc -mtriple=x86_64-w64-mingw32 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,WIN
+; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,ELF
+; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-apple-darwin -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,MACHO
+; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-w64-mingw32 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,WIN
 ; RUN: llc -mtriple=x86_64-unknown-linux-gnu -cj-safepoint-outline -verify-machineinstrs < %s | FileCheck %s --check-prefix=OUTLINE
-; RUN: llc -mtriple=x86_64-unknown-linux-gnu -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
-; RUN: llc -mtriple=x86_64-apple-darwin -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
-; RUN: llc -mtriple=x86_64-w64-mingw32 -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
+; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-unknown-linux-gnu -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
+; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-apple-darwin -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
+; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-w64-mingw32 -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
 
 ; Stack check compares RSP directly against the TLS protect address without
 ; loading into RAX. Inline safepoint polls test bit 0 directly in memory with

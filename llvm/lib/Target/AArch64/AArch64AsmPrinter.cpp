@@ -1591,7 +1591,7 @@ void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
                    MCInstBuilder(CallOpcode).addOperand(CallTargetMCOp));
   }
 
-  if (EnableSafepointOutline &&
+  if (EnableSafepointOutline && MF->getFunction().hasCangjieGC() &&
       SOpers.getID() == Cangjie::CJStatepointID::SafepointStub) {
     SM.recordCJStackMap(MI, true);
     return;

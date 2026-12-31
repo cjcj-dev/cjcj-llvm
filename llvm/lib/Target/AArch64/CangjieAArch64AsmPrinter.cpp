@@ -135,7 +135,7 @@ void AArch64AsmPrinter::emitSubSP(unsigned Size) {
 // AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
 //   ldr x9, [x28, #ProtectAddr]
 //   subs xzr, sp, x9              # stack.check
-//   b.gt Lstack.check.end
+//   b.hi Lstack.check.end
 //   ...                           # stack.overflow handle
 // .Lstack.check.end:
 void AArch64AsmPrinter::emitCJStackCheck(const MachineInstr &MI) {
@@ -150,7 +150,7 @@ void AArch64AsmPrinter::emitCJStackCheck(const MachineInstr &MI) {
   EmitToStreamer(*OutStreamer, Cmp);
 
   auto BrExpr = MCSymbolRefExpr::create(EndSym, Ctx);
-  MCInst BrInst = MCInstBuilder(Bcc).addImm(AArch64CC::GT).addExpr(BrExpr);
+  MCInst BrInst = MCInstBuilder(Bcc).addImm(AArch64CC::HI).addExpr(BrExpr);
   EmitToStreamer(*OutStreamer, BrInst);
   emitStackOverflowCall(MI);
   OutStreamer->emitLabel(EndSym);
@@ -337,9 +337,10 @@ static_assert(CangjieTLABLayout::EndOffset ==
 // AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
 //   ldr  x2, [x28, #AllocBufferOffset]        // get Alloc Buffer
 //   ldp  x3, x4, [x2]         // x3 = allocPtr, x4 = limit
-//   add  x5, x3, x1        // x5 = allocPtr + size
+//   adds x5, x3, x1        // x5 = allocPtr + size
+//   b.hs .LNewObjSlowPath   // unsigned addition overflow
 //   cmp  x5, x4               // allocPtr + size > limit ?
-//   b.gt .LNewObjSlowPath
+//   b.hi .LNewObjSlowPath
 //   str  x0, [x3]             // allocPtr->KlassInfo = Klass
 //   str  x5, [x2]             // AllocBuffer.tlab.top = allocPtr + size
 //   mov  x0, x3               // ret/arg = allocPtr
@@ -362,11 +363,13 @@ void AArch64AsmPrinter::emitMccNewObjectForCopyGC(
       MCInstBuilder(LDPXi).addReg(X3).addReg(X4).addReg(X2)
           .addImm(CangjieTLABLayout::TopOffset / 8);
   MCInst CalNewAllocPtr =
-      MCInstBuilder(ADDXrs).addReg(X5).addReg(X3).addReg(X1).addImm(0);
+      MCInstBuilder(ADDSXrs).addReg(X5).addReg(X3).addReg(X1).addImm(0);
+  MCInst BranchOnCarry =
+      MCInstBuilder(Bcc).addImm(AArch64CC::HS).addExpr(SlowExpr);
   MCInst CmpNewAllocPtrWithLimit =
       MCInstBuilder(SUBSXrs).addReg(XZR).addReg(X5).addReg(X4).addImm(0);
-  MCInst BranchGToLSLow =
-      MCInstBuilder(Bcc).addImm(AArch64CC::GT).addExpr(SlowExpr);
+  MCInst BranchAboveLimit =
+      MCInstBuilder(Bcc).addImm(AArch64CC::HI).addExpr(SlowExpr);
   MCInst SetKlass = MCInstBuilder(STRXui).addReg(X0).addReg(X3)
       .addImm(CangjieRuntimeLayout::ObjectStateWordOffset / 8);
   MCInst StoreNewAllocPtr =
@@ -379,8 +382,9 @@ void AArch64AsmPrinter::emitMccNewObjectForCopyGC(
   EmitToStreamer(*OutStreamer, GetAllocBuffer);
   EmitToStreamer(*OutStreamer, GetAllocPtrAndLimit);
   EmitToStreamer(*OutStreamer, CalNewAllocPtr);
+  EmitToStreamer(*OutStreamer, BranchOnCarry);
   EmitToStreamer(*OutStreamer, CmpNewAllocPtrWithLimit);
-  EmitToStreamer(*OutStreamer, BranchGToLSLow);
+  EmitToStreamer(*OutStreamer, BranchAboveLimit);
   EmitToStreamer(*OutStreamer, SetKlass);
   EmitToStreamer(*OutStreamer, StoreNewAllocPtr);
   EmitToStreamer(*OutStreamer, CopyAllocPtrToX0);
@@ -434,9 +438,10 @@ static_assert(CangjieRuntimeLayout::ArrayLengthOffset ==
 // AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
 //   ldr  x4, [x28, #AllocBufferOffset]  // get Alloc Buffer
 //   ldp  x5, x6, [x4]         // x5 = allocPtr, x6 = limit
-//   add  x7, x5, x2           // x7 = allocPtr + size
+//   adds x7, x5, x2           // x7 = allocPtr + size
+//   b.hs .LNewArraySlowPath   // unsigned addition overflow
 //   cmp  x7, x6               // allocPtr + size > limit ?
-//   b.gt .LNewArraySlowPath
+//   b.hi .LNewArraySlowPath
 //   stp  x0, x1, [x5]         // allocPtr->KlassInfo = Klass; Length = ArrayLength
 //   str  x7, [x4]             // AllocBuffer.tlab.top = allocPtr + size
 //   mov  x0, x5               // ret/arg = allocPtr
@@ -462,11 +467,13 @@ void AArch64AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
       MCInstBuilder(LDPXi).addReg(X5).addReg(X6).addReg(X4)
           .addImm(CangjieTLABLayout::TopOffset / 8);
   MCInst CalNewAllocPtr =
-      MCInstBuilder(ADDXrs).addReg(X7).addReg(X5).addReg(X2).addImm(0);
+      MCInstBuilder(ADDSXrs).addReg(X7).addReg(X5).addReg(X2).addImm(0);
+  MCInst BranchOnCarry =
+      MCInstBuilder(Bcc).addImm(AArch64CC::HS).addExpr(SlowExpr);
   MCInst CmpNewAllocPtrWithLimit =
       MCInstBuilder(SUBSXrs).addReg(XZR).addReg(X7).addReg(X6).addImm(0);
-  MCInst BranchGToLSLow =
-      MCInstBuilder(Bcc).addImm(AArch64CC::GT).addExpr(SlowExpr);
+  MCInst BranchAboveLimit =
+      MCInstBuilder(Bcc).addImm(AArch64CC::HI).addExpr(SlowExpr);
   MCInst SetKlassAndLength =
       MCInstBuilder(STPXi)
           .addReg(X0)
@@ -490,8 +497,9 @@ void AArch64AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   EmitToStreamer(*OutStreamer, GetAllocBuffer);
   EmitToStreamer(*OutStreamer, GetAllocPtrAndLimit);
   EmitToStreamer(*OutStreamer, CalNewAllocPtr);
+  EmitToStreamer(*OutStreamer, BranchOnCarry);
   EmitToStreamer(*OutStreamer, CmpNewAllocPtrWithLimit);
-  EmitToStreamer(*OutStreamer, BranchGToLSLow);
+  EmitToStreamer(*OutStreamer, BranchAboveLimit);
   EmitToStreamer(*OutStreamer, SetKlassAndLength);
   EmitToStreamer(*OutStreamer, StoreNewAllocPtr);
   EmitToStreamer(*OutStreamer, CopyAllocPtrToX0);

@@ -1,5 +1,5 @@
-; RUN: llc -O2 -mtriple=x86_64-unknown-linux-gnu -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK
-; RUN: llc -O2 -mtriple=x86_64-w64-mingw32 -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,WIN
+; RUN: llc -cangjie-stack-check-size=0 -O2 -mtriple=x86_64-unknown-linux-gnu -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK
+; RUN: llc -cangjie-stack-check-size=0 -O2 -mtriple=x86_64-w64-mingw32 -cj-stack-grow=false %s -o - | FileCheck %s --check-prefixes=CHECK,WIN
 
 ; Verify that every Cangjie runtime/stub call lowering on X86 records a
 ; stackmap row even when no GC roots or debug line info exist, keeps the

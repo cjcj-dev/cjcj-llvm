@@ -621,7 +621,7 @@ bool FixupStatepointCallerSavedImpl::run(MachineFunction &MF) {
     for (MachineInstr &I : BB) {
       if (isStatepointOpcode(I.getOpcode())) {
         StatepointOpers SO(&I);
-        if (!SO.isCJStackCheck())
+        if (!(F.hasCangjieGC() && SO.isCJStackCheck()))
           Statepoints.push_back(&I);
       }
     }

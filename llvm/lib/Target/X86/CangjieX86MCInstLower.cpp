@@ -501,6 +501,44 @@ void X86AsmPrinter::emitMetadataAddress(const MachineInstr &MI) {
   maybeEmitNopAfterCallForWindowsEH(&MI);
 }
 
+// Keep the original top and the runtime call arguments intact. Check carry
+// before the unsigned end comparison overwrites the flags from the addition.
+void X86AsmPrinter::emitCheckedTLABBump(unsigned BufferReg, unsigned TopReg,
+                                        unsigned SizeReg, unsigned NewTopReg,
+                                        const MCExpr *SlowExpr) {
+  EmitAndCountInstruction(MCInstBuilder(X86::MOV64rm)
+                              .addReg(BufferReg)
+                              .addReg(X86::R15)
+                              .addImm(1)
+                              .addReg(0)
+                              .addImm(getAllocBufferOffsetInCJTLS())
+                              .addReg(0));
+  EmitAndCountInstruction(MCInstBuilder(X86::MOV64rm)
+                              .addReg(TopReg)
+                              .addReg(BufferReg)
+                              .addImm(1)
+                              .addReg(0)
+                              .addImm(CangjieTLABLayout::TopOffset)
+                              .addReg(0));
+  EmitAndCountInstruction(
+      MCInstBuilder(X86::MOV64rr).addReg(NewTopReg).addReg(TopReg));
+  EmitAndCountInstruction(MCInstBuilder(X86::ADD64rr)
+                              .addReg(NewTopReg)
+                              .addReg(NewTopReg)
+                              .addReg(SizeReg));
+  EmitAndCountInstruction(
+      MCInstBuilder(X86::JCC_1).addExpr(SlowExpr).addImm(X86::COND_B));
+  EmitAndCountInstruction(MCInstBuilder(X86::CMP64rm)
+                              .addReg(NewTopReg)
+                              .addReg(BufferReg)
+                              .addImm(1)
+                              .addReg(0)
+                              .addImm(CangjieTLABLayout::EndOffset)
+                              .addReg(0));
+  EmitAndCountInstruction(
+      MCInstBuilder(X86::JCC_1).addExpr(SlowExpr).addImm(X86::COND_A));
+}
+
 void X86AsmPrinter::emitMccNewObjectForCopyGC(
     MCInst &CallNewObjSlowPath) {
   unsigned AllocBufferReg;
@@ -522,37 +560,6 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
     ArgReg0 = X86::RCX;
     ArgReg1 = X86::RDX;
   }
-  MCInst AllocBuffer = MCInstBuilder(X86::MOV64rm)
-                           .addReg(AllocBufferReg)
-                           .addReg(X86::R15)
-                           .addImm(1)
-                           .addReg(0)
-                           .addImm(getAllocBufferOffsetInCJTLS())
-                           .addReg(0);
-  EmitAndCountInstruction(AllocBuffer);
-
-  MCInst GetAllocPtr = MCInstBuilder(X86::MOV64rm)
-                           .addReg(AllocPtrReg)
-                           .addReg(AllocBufferReg)
-                           .addImm(1)
-                           .addReg(0)
-                           .addImm(CangjieTLABLayout::TopOffset)
-                           .addReg(0);
-  MCInst CalNewAllocPtr = MCInstBuilder(X86::LEA64r)
-                              .addReg(TmpReg)
-                              .addReg(AllocPtrReg)
-                              .addImm(1)
-                              .addReg(ArgReg1)
-                              .addImm(0)
-                              .addReg(0);
-
-  MCInst CmpNewAllocPtrWithLimit = MCInstBuilder(X86::CMP64rm)
-                                       .addReg(TmpReg)
-                                       .addReg(AllocBufferReg)
-                                       .addImm(1)
-                                       .addReg(0)
-                                       .addImm(CangjieTLABLayout::EndOffset)
-                                       .addReg(0);
 
   // The fast path is emitted in place of the statepoint call.  A conditional
   // jump directly to CJ_MCC_NewObject would turn the slow path into a tail
@@ -563,9 +570,6 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
   MCSymbol *LFinish = OutContext.createTempSymbol("NewObjectFinish", true);
   const MCSymbolRefExpr *SlowExpr = MCSymbolRefExpr::create(LSlow, OutContext);
   const MCSymbolRefExpr *FinishExpr = MCSymbolRefExpr::create(LFinish, OutContext);
-  MCInst BranchToSlow = MCInstBuilder(X86::JCC_1)
-                            .addExpr(SlowExpr)
-                            .addImm(X86::COND_G);
   MCInst BranchToFinish = MCInstBuilder(X86::JMP_1).addExpr(FinishExpr);
   MCInst CallSlow = MCInstBuilder(X86::CALL64pcrel32)
                        .addOperand(CallNewObjSlowPath.getOperand(0));
@@ -585,10 +589,7 @@ void X86AsmPrinter::emitMccNewObjectForCopyGC(
                                 .addReg(0)
                                 .addReg(TmpReg);
 
-  EmitAndCountInstruction(GetAllocPtr);
-  EmitAndCountInstruction(CalNewAllocPtr);
-  EmitAndCountInstruction(CmpNewAllocPtrWithLimit);
-  EmitAndCountInstruction(BranchToSlow);
+  emitCheckedTLABBump(AllocBufferReg, AllocPtrReg, ArgReg1, TmpReg, SlowExpr);
   EmitAndCountInstruction(SetKlass);
   EmitAndCountInstruction(StoreNewAllocPtr);
   EmitAndCountInstruction(BranchToFinish);

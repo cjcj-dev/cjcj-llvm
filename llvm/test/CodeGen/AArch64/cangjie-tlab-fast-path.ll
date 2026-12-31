@@ -8,9 +8,10 @@
 ; CHECK-LABEL: {{^_?}}new_object:
 ; CHECK:         ldr x2, [x28]
 ; CHECK-NEXT:    ldp x3, x4, [x2]
-; CHECK-NEXT:    add x5, x3, x1
+; CHECK-NEXT:    adds x5, x3, x1
+; CHECK-NEXT:    b.hs [[SLOW:.*NewObjSlowPath0]]
 ; CHECK-NEXT:    cmp x5, x4
-; CHECK-NEXT:    b.gt [[SLOW:.*NewObjSlowPath0]]
+; CHECK-NEXT:    b.hi [[SLOW]]
 ; CHECK-NEXT:    str x0, [x3]
 ; CHECK-NEXT:    str x5, [x2]
 ; CHECK-NEXT:    mov x0, x3
@@ -22,9 +23,10 @@
 ; CHECK-LABEL: {{^_?}}new_array:
 ; CHECK:         ldr x4, [x28]
 ; CHECK-NEXT:    ldp x5, x6, [x4]
-; CHECK-NEXT:    add x7, x5, x2
+; CHECK-NEXT:    adds x7, x5, x2
+; CHECK-NEXT:    b.hs [[SLOW:.*NewArraySlowPath0]]
 ; CHECK-NEXT:    cmp x7, x6
-; CHECK-NEXT:    b.gt [[SLOW:.*NewArraySlowPath0]]
+; CHECK-NEXT:    b.hi [[SLOW]]
 ; CHECK-NEXT:    stp x0, x1, [x5]
 ; CHECK-NEXT:    str x7, [x4]
 ; CHECK-NEXT:    mov x0, x5

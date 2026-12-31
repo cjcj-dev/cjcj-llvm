@@ -2,19 +2,21 @@
 ; RUN: llc -mtriple=x86_64-apple-darwin -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,SYSV
 ; RUN: llc -mtriple=x86_64-w64-mingw32 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,WIN
 
-; The new TLAB top is compared with the end in memory. The slow path keeps its
-; call and return address.
+; Both carry and an unsigned top above the end take the same slow path
+; before any stores. Preserve the original arguments for the runtime call.
 
 ; CHECK-LABEL: {{^_?}}new_object:
 ; SYSV:          movq (%r15), %rdx
 ; SYSV-NEXT:     movq (%rdx), %rax
-; SYSV-NEXT:     leaq (%rax,%rsi), %r8
-; SYSV-NEXT:     cmpq 8(%rdx), %r8
 ; WIN:           movq {{.*}}(%r15), %r9
 ; WIN-NEXT:      movq (%r9), %rax
-; WIN-NEXT:      leaq (%rax,%rdx), %r8
+; CHECK-NEXT:    movq %rax, %r8
+; SYSV-NEXT:     addq %rsi, %r8
+; WIN-NEXT:      addq %rdx, %r8
+; CHECK-NEXT:    jb [[SLOW:.*NewObjectSlowPath0]]
+; SYSV-NEXT:     cmpq 8(%rdx), %r8
 ; WIN-NEXT:      cmpq 8(%r9), %r8
-; CHECK-NEXT:    jg [[SLOW:.*NewObjectSlowPath0]]
+; CHECK-NEXT:    ja [[SLOW]]
 ; SYSV-NEXT:     movq %rdi, (%rax)
 ; SYSV-NEXT:     movq %r8, (%rdx)
 ; WIN-NEXT:      movq %rcx, (%rax)
@@ -27,11 +29,14 @@
 ; CHECK-LABEL: {{^_?}}new_array:
 ; CHECK:         movq {{.*}}(%r15), %r9
 ; CHECK-NEXT:    movq (%r9), %rax
-; SYSV-NEXT:     leaq (%rax,%rdx), %r8
+; SYSV-NEXT:     movq %rax, %r8
+; SYSV-NEXT:     addq %rdx, %r8
+; WIN-NEXT:      movq %rax, %r11
+; WIN-NEXT:      addq %r8, %r11
+; CHECK-NEXT:    jb [[SLOW:.*NewArraySlowPath0]]
 ; SYSV-NEXT:     cmpq 8(%r9), %r8
-; WIN-NEXT:      leaq (%rax,%r8), %r11
 ; WIN-NEXT:      cmpq 8(%r9), %r11
-; CHECK-NEXT:    jg [[SLOW:.*NewArraySlowPath0]]
+; CHECK-NEXT:    ja [[SLOW]]
 ; SYSV-NEXT:     movq %rdi, (%rax)
 ; SYSV-NEXT:     movq %rsi, 8(%rax)
 ; SYSV-NEXT:     movq %r8, (%r9)

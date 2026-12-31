@@ -1,11 +1,11 @@
-; RUN: llc -O2 -verify-machineinstrs -mtriple=x86_64-unknown-linux-gnu < %s | FileCheck %s --check-prefixes=CHECK,SYSV
-; RUN: llc -O2 -verify-machineinstrs -mtriple=x86_64-unknown-linux-gnu -code-model=large < %s | FileCheck %s --check-prefixes=CHECK,SYSV
-; RUN: llc -O2 -verify-machineinstrs -mtriple=x86_64-apple-darwin < %s | FileCheck %s --check-prefixes=CHECK,SYSV
-; RUN: llc -O2 -verify-machineinstrs -mtriple=x86_64-apple-darwin -code-model=large < %s | FileCheck %s --check-prefixes=CHECK,SYSV
-; RUN: llc -O2 -verify-machineinstrs -mtriple=x86_64-w64-mingw32 < %s | FileCheck %s
-; RUN: llc -O2 -verify-machineinstrs -mtriple=x86_64-w64-mingw32 -code-model=large < %s | FileCheck %s
+; RUN: llc -cangjie-stack-check-size=0 -O2 -verify-machineinstrs -mtriple=x86_64-unknown-linux-gnu < %s | FileCheck %s --check-prefixes=CHECK,SYSV
+; RUN: llc -cangjie-stack-check-size=0 -O2 -verify-machineinstrs -mtriple=x86_64-unknown-linux-gnu -code-model=large < %s | FileCheck %s --check-prefixes=CHECK,SYSV
+; RUN: llc -cangjie-stack-check-size=0 -O2 -verify-machineinstrs -mtriple=x86_64-apple-darwin < %s | FileCheck %s --check-prefixes=CHECK,SYSV
+; RUN: llc -cangjie-stack-check-size=0 -O2 -verify-machineinstrs -mtriple=x86_64-apple-darwin -code-model=large < %s | FileCheck %s --check-prefixes=CHECK,SYSV
+; RUN: llc -cangjie-stack-check-size=0 -O2 -verify-machineinstrs -mtriple=x86_64-w64-mingw32 < %s | FileCheck %s
+; RUN: llc -cangjie-stack-check-size=0 -O2 -verify-machineinstrs -mtriple=x86_64-w64-mingw32 -code-model=large < %s | FileCheck %s
 
-; The inline stack check overwrites RAX and always runs in the entry prologue.
+; Force the stack check even for small frames to test prologue clobbers.
 
 declare void @CJ_MCC_StackCheck() "cj-stack-check"
 declare token @llvm.cj.gc.statepoint(i64 immarg, i32 immarg, ptr, i32 immarg, i32 immarg, ...)

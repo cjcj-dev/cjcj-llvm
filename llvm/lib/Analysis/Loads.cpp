@@ -24,6 +24,7 @@
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/SafepointIRVerifier.h"
 
 using namespace llvm;
 
@@ -595,6 +596,17 @@ static bool areNonOverlapSameBaseLoadAndStore(const Value *LoadPtr,
 static Value *getAvailableLoadStore(Instruction *Inst, const Value *Ptr,
                                     Type *AccessTy, bool AtLeastAtomic,
                                     const DataLayout &DL, bool *IsLoadCSE) {
+  // As in VNCoercion, an integer cannot track a moving Cangjie reference
+  // across a safepoint. Null is safe to forward in either direction.
+  auto WouldCoerceGCRef = [&](Value *V) {
+    Type *Ty = V->getType();
+    if (Ty == AccessTy || !Inst->getFunction()->hasCangjieGC())
+      return false;
+    if (auto *C = dyn_cast<Constant>(V); C && C->isNullValue())
+      return false;
+    return containsGCPtrType(Ty) || containsGCPtrType(AccessTy);
+  };
+
   // If this is a load of Ptr, the loaded value is available.
   // (This is true even if the load is volatile or atomic, although
   // those cases are unlikely.)
@@ -608,7 +620,8 @@ static Value *getAvailableLoadStore(Instruction *Inst, const Value *Ptr,
     if (!AreEquivalentAddressValues(LoadPtr, Ptr))
       return nullptr;
 
-    if (CastInst::isBitOrNoopPointerCastable(LI->getType(), AccessTy, DL)) {
+    if (!WouldCoerceGCRef(LI) &&
+        CastInst::isBitOrNoopPointerCastable(LI->getType(), AccessTy, DL)) {
       if (IsLoadCSE)
         *IsLoadCSE = true;
       return LI;
@@ -632,6 +645,8 @@ static Value *getAvailableLoadStore(Instruction *Inst, const Value *Ptr,
       *IsLoadCSE = false;
 
     Value *Val = SI->getValueOperand();
+    if (WouldCoerceGCRef(Val))
+      return nullptr;
     if (CastInst::isBitOrNoopPointerCastable(Val->getType(), AccessTy, DL))
       return Val;
 
@@ -677,7 +692,8 @@ static Value *getAvailableLoadStore(Instruction *Inst, const Value *Ptr,
     APInt Splat = LoadSize >= 8 ? APInt::getSplat(LoadSize, Val->getValue())
                                 : Val->getValue().trunc(LoadSize);
     ConstantInt *SplatC = ConstantInt::get(MSI->getContext(), Splat);
-    if (CastInst::isBitOrNoopPointerCastable(SplatC->getType(), AccessTy, DL))
+    if (!WouldCoerceGCRef(SplatC) &&
+        CastInst::isBitOrNoopPointerCastable(SplatC->getType(), AccessTy, DL))
       return SplatC;
 
     return nullptr;

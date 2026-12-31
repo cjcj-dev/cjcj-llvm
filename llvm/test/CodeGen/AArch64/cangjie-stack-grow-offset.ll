@@ -19,7 +19,7 @@
 ; MACHO-NEXT:  stp x20, x19, [sp, #80]
 ; MACHO-NEXT:  stp x29, x30, [sp, #96]
 ; MACHO-NEXT:  add x29, sp, #96
-; CHECK:       b.gt
+; CHECK:       b.hi
 ; CHECK-NEXT:  add sp, sp, #64
 ; OTHER-NEXT:  mov [[ARG]], #32
 ; MACHO-NEXT:  mov [[ARG]], #48
@@ -45,7 +45,7 @@
 ; ELF-NEXT:    sub sp, sp, #816
 ; MACHO:       sub sp, sp, #2, lsl #12
 ; MACHO-NEXT:  sub sp, sp, #816
-; CHECK:       b.gt
+; CHECK:       b.hi
 ; CHECK-NEXT:  add sp, sp, #2, lsl #12
 ; CHECK-NEXT:  add sp, sp, #816
 ; CHECK-NEXT:  mov [[ARG]], #48

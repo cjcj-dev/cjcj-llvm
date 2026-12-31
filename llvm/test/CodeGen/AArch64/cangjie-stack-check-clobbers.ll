@@ -63,7 +63,7 @@ entry:
 define void @return_address(ptr %p) gc "cangjie" {
 ; CHECK-LABEL: return_address:
 ; CHECK:       stp x29, x30,
-; CHECK:       {{b.gt|blr|bl}}
+; CHECK:       b.hi
 ; CHECK:       stack.check.end
 ; CHECK-NOT:   mov {{x[0-9]+}}, x30
 ; CHECK:       ldr [[RA:x[0-9]+]], [x29, #8]

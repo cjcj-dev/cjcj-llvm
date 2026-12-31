@@ -5472,17 +5472,20 @@ AnalysisKey AsmPrinterAnalysis::Key;
 } // namespace llvm
 
 namespace llvm {
-// When the allocated space is less than the threshold and the call
-// functions are non-stack-overflow function, we do not need to check
-// for stack out-of-bounds.
-static bool isNonStackOverflowFunc(MachineFunction &MF, unsigned FrameSize) {
-  if (FrameSize > CangjieStackCheckSize)
+// Only elide the check for small frames with known stack-safe calls.
+static bool isNonStackOverflowFunc(const MachineFunction &MF) {
+  // peekCJStackSize describes stack recovery. On AArch64 it excludes
+  // callee saves, which still count towards the frame size limit.
+  if (MF.getFrameInfo().getStackSize() > CangjieStackCheckSize)
     return false;
 
-  for (MachineBasicBlock &BB : MF) {
-    for (MachineInstr &MI : BB) {
-      if (!isStatepointOpcode(MI.getOpcode()))
+  for (const MachineBasicBlock &BB : MF) {
+    for (const MachineInstr &MI : BB) {
+      if (!isStatepointOpcode(MI.getOpcode())) {
+        if (MI.isCall())
+          return false;
         continue;
+      }
 
       StatepointOpers SO(&MI);
       uint64_t ID = SO.getID();
@@ -5518,8 +5521,7 @@ const Function *AsmPrinter::tryGetCangjieStubCallNativeFunc(
 }
 
 void AsmPrinter::emitCangjieStackCheck(const MachineInstr &MI) {
-  unsigned FrameSize = MI.peekCJStackSize() & 0x7fffffff;
-  if (!isNonStackOverflowFunc(*MF, FrameSize))
+  if (!isNonStackOverflowFunc(*MF))
     emitCJStackCheck(MI);
 }
 
