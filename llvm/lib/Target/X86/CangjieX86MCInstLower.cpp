@@ -192,14 +192,16 @@ int X86AsmPrinter::emitStackGrow(const MachineInstr &MI) {
     NeedAlign = true;
   }
 
+  // Stack size to unwind around the call. This is -8 when nothing below the
+  // callee saves can be released and SP still has to be aligned down.
+  const int64_t UnwindSize = FrameSize - AllocaSize;
   if (!IsWindowsAndNoRecoverd) {
-    NumBytes = FrameSize - AllocaSize; // will unwind stack size
-    if (NumBytes > 0) {
+    if (UnwindSize != 0) {
       MCInst Add;
       Add.setOpcode(X86::ADD64ri32);
       Add.addOperand(MCOperand::createReg(X86::RSP));
       Add.addOperand(MCOperand::createReg(X86::RSP));
-      Add.addOperand(MCOperand::createImm(NumBytes));
+      Add.addOperand(MCOperand::createImm(UnwindSize));
       Add.addOperand(MCOperand::createImm(0));
       OutStreamer->emitInstruction(Add, getSubtargetInfo());
     }
@@ -230,12 +232,12 @@ int X86AsmPrinter::emitStackGrow(const MachineInstr &MI) {
 
   // Restore the SP status after stack expansion.
   if (!IsWindowsAndNoRecoverd) {
-    if (NumBytes > 0) {
+    if (UnwindSize != 0) {
       MCInst Sub;
       Sub.setOpcode(X86::SUB64ri32);
       Sub.addOperand(MCOperand::createReg(X86::RSP));
       Sub.addOperand(MCOperand::createReg(X86::RSP));
-      Sub.addOperand(MCOperand::createImm(NumBytes));
+      Sub.addOperand(MCOperand::createImm(UnwindSize));
       Sub.addOperand(MCOperand::createImm(0));
       OutStreamer->emitInstruction(Sub, getSubtargetInfo());
     }

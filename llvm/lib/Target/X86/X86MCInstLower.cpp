@@ -3248,6 +3248,21 @@ void X86AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   maybeEmitNopAfterCallForWindowsEH(&MI);
 }
 
+// The stubs copy this many bytes of stack arguments. Both PUSH64i32 and
+// MOV64mi32 sign-extend their immediate, so the size must fit in 31 bits.
+static unsigned getCallFrameSizeForCJFFI(const Function &Callee) {
+  const MDNode *Metadata = Callee.getMetadata("CallFrameSizeForCJFFI");
+  const auto *Size =
+      Metadata && Metadata->getNumOperands() > 0
+          ? mdconst::dyn_extract_or_null<ConstantInt>(Metadata->getOperand(0))
+          : nullptr;
+  if (!Size)
+    report_fatal_error("FFI Func must have CallFrameSizeForCJFFI meta!");
+  if (Size->getValue().ugt(INT32_MAX))
+    report_fatal_error("CallFrameSizeForCJFFI is too large");
+  return Size->getZExtValue();
+}
+
 void X86AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
                                                 const Function *F,
                                                 const MachineOperand &MOSym,
@@ -3263,15 +3278,7 @@ void X86AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
                               OutStreamer->getContext());
   // push called-addr and CallFrameSize to stack. This operation extends
   // the sp of the caller by 16 bytes and will be fixed in MCC_XXXStub
-  MDNode *Metadata = OriCalled->getMetadata("CallFrameSizeForCJFFI");
-  assert(Metadata && "FFI Func must have CallFrameSizeForCJFFI meta!");
-  unsigned CallFrameSize = 0;
-  if (Metadata && Metadata->getNumOperands() > 0)
-    CallFrameSize = dyn_cast<ConstantInt>(
-                        dyn_cast<ConstantAsMetadata>(
-                            Metadata->getOperand(0).get())
-                            ->getValue())
-                        ->getSExtValue();
+  unsigned CallFrameSize = getCallFrameSizeForCJFFI(*OriCalled);
   // Selection stays in the existing direct-call emitter: the callee GV,
   // 16-byte argument header, stackmap and canonical runtime frame are unchanged.
   if (Opcode == X86::CALL64pcrel32 && CallFrameSize == 0 &&

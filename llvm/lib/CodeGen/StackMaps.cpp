@@ -1559,6 +1559,9 @@ static void setPrologueInfo(CompressedInfo &Data,
       report_fatal_error(
           "Cangjie stackmap cannot encode a callee-saved register");
     Data.CalleeSavedReg |= It->second;
+    if (CS.second % Data.SlotSize != 0)
+      report_fatal_error(
+          "Cangjie stackmap callee-saved offset should be slot aligned");
     int Offset = CS.second / Data.SlotSize;
     Offset = (Offset > 0) ? Offset : -Offset;
     Data.CalleeSavedOffsets.emplace_back(Offset);

@@ -290,6 +290,22 @@ void AArch64AsmPrinter::extendStackAndInsertFFIInfoForJmp(
   Stp.addOperand(MCOperand::createImm(-2));
   EmitToStreamer(*OutStreamer, Stp);
 }
+
+// The stubs copy this many bytes of stack arguments. It is materialized with
+// MOVZ and MOVK, so it must fit in 32 bits.
+static unsigned getCallFrameSizeForCJFFI(const Function &Callee) {
+  const MDNode *Metadata = Callee.getMetadata("CallFrameSizeForCJFFI");
+  const auto *Size =
+      Metadata && Metadata->getNumOperands() > 0
+          ? mdconst::dyn_extract_or_null<ConstantInt>(Metadata->getOperand(0))
+          : nullptr;
+  if (!Size)
+    report_fatal_error("FFI Func must have CallFrameSizeForCJFFI meta!");
+  if (Size->getValue().ugt(UINT32_MAX))
+    report_fatal_error("CallFrameSizeForCJFFI is too large");
+  return Size->getZExtValue();
+}
+
 // Note: emit specific inst should update inst size info in
 // AArch64InstrInfo::getInstSizeInBytes for AArch64 at the same time
 void AArch64AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
@@ -305,14 +321,7 @@ void AArch64AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
   const auto *OriCalled = dyn_cast<Function>(MOSym.getGlobal());
   // push callee-addr and CallFrameSize to stack. This operation extends
   // the sp of the caller by 16 bytes and will be fixed in MCC_XXXStub
-  MDNode *Metadata = OriCalled->getMetadata("CallFrameSizeForCJFFI");
-  assert(Metadata != nullptr &&
-         "FFI Func must have CallFrameSizeForCJFFI meta!");
-  unsigned CallFrameSize =
-      dyn_cast<ConstantInt>(
-          dyn_cast<ConstantAsMetadata>(Metadata->getOperand(0).get())
-              ->getValue())
-          ->getZExtValue();
+  unsigned CallFrameSize = getCallFrameSizeForCJFFI(*OriCalled);
   // MCC_XXXStub expect the end of caller stack is like:
   // |  callee-addr                        |
   // |  param-stack-size (16 bytes align)  |

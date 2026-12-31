@@ -464,12 +464,10 @@ void CJMetadataInfo::splitStr(std::string &Str,
       NumStr += Str[CurIdx];
       ++CurIdx;
     }
-    uint32_t IdentifyLen = atoi(NumStr.c_str());
-    if (IdentifyLen == 0) {
-      CompressedCode.push_back(addMangledStr(NumStr));
-      continue;
-    }
-    if (IdentifyLen > StrLen - CurIdx) {
+    // A digit run that does not fit in 32 bits cannot be a length prefix.
+    uint32_t IdentifyLen = 0;
+    if (StringRef(NumStr).getAsInteger(10, IdentifyLen) || IdentifyLen == 0 ||
+        IdentifyLen > StrLen - CurIdx) {
       CompressedCode.push_back(addMangledStr(NumStr));
       continue;
     }
