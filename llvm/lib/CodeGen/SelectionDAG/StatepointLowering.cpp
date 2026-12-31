@@ -463,9 +463,12 @@ lowerStructFieldsValue(SmallVector<FieldInfo, 16> &Fields,
     SDValue PtrSD = Builder.getValue(P.first);
     assert(AllocaPtrsIndexMap.count(PtrSD) && "struct not found in index map");
     const DataLayout &DL = Builder.DAG.getDataLayout();
-    APInt Offsets(DL.getIndexSizeInBits(0), P.second, true);
-    auto VT =
+    MVT VT =
         Builder.DAG.getTarget().getTargetTriple().isARM() ? MVT::i32 : MVT::i64;
+    // The operand can be wider than a pointer index on 32-bit targets. Keep the
+    // -1 whole-alloca marker sign-extended.
+    APInt Offsets = APInt(DL.getIndexSizeInBits(0), P.second, true)
+                        .sextOrTrunc(VT.getSizeInBits());
     Ops.push_back(
         Builder.DAG.getTargetConstant(AllocaPtrsIndexMap[PtrSD], L, VT));
     Ops.push_back(Builder.DAG.getTargetConstant(Offsets, L, VT));
@@ -1366,7 +1369,10 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
       I.getActualReturnType()->isEmptyTy()) {
     // The return value is not needed, just generate a poison value.
     // Note: This covers the void return case.
-    setValue(&I, DAG.getIntPtrConstant(-1, getCurSDLoc()));
+    setValue(&I, DAG.getSignedConstant(
+                       -1, getCurSDLoc(),
+                       DAG.getTargetLoweringInfo().getPointerTy(
+                           DAG.getDataLayout())));
     return;
   }
 
