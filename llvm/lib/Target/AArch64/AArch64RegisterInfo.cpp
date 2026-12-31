@@ -295,7 +295,9 @@ AArch64RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
   if (CC == CallingConv::AnyReg)
     return SCS ? CSR_AArch64_AllRegs_SCS_RegMask : CSR_AArch64_AllRegs_RegMask;
   if (CC == CallingConv::CangjieGC)
-    return CSR_AArch64_CangjieGC_RegMask;
+    return MF.getSubtarget<AArch64Subtarget>().isTargetWindows()
+               ? CSR_Win_AArch64_AAPCS_RegMask
+               : CSR_AArch64_CangjieGC_RegMask;
 
   // All the following calling conventions are handled differently on Darwin.
   if (MF.getSubtarget<AArch64Subtarget>().isTargetDarwin()) {

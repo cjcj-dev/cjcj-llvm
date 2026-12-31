@@ -125,8 +125,17 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
   }
   if (Callee->isCangjieThrowException())
     return 4 + GotExtra;
-  if (Callee->isCangjieNativeStub(CallerFunc))
-    return 24 + GotExtra;
+  if (Callee->isCangjieNativeStub(CallerFunc)) {
+    unsigned MovkExtra = 0;
+    if (MDNode *Metadata = Callee->getMetadata("CallFrameSizeForCJFFI")) {
+      if (auto *CAM =
+              dyn_cast<ConstantAsMetadata>(Metadata->getOperand(0).get()))
+        if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue()))
+          if (CI->getZExtValue() > 0xffff)
+            MovkExtra = 4;
+    }
+    return 24 + MovkExtra + GotExtra;
+  }
   if (Callee->isGetCJThreadId())
     return 12;
   return 0;

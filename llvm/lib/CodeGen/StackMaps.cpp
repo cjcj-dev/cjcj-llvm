@@ -376,8 +376,28 @@ static int32_t getCJSlotSize(const StackMaps &SM) {
   return SM.isARM() ? 4 : 8;
 }
 
-// cj array element should be pointer type, primitive type, struct type or
-// another array. Only GC managed pointers are roots; native pointers are not.
+void StackMaps::processVectorType(VectorType *VT, int64_t RefOffset,
+                                  LocationVec &Locations, unsigned Reg,
+                                  const GCStrategy *GS) const {
+  auto *PT = dyn_cast<PointerType>(VT->getElementType());
+  if (!PT || !GS || !GS->isGCManagedPointer(PT).value_or(false))
+    return;
+  auto *FVT = dyn_cast<FixedVectorType>(VT);
+  if (!FVT)
+    report_fatal_error(
+        "Scalable vector of GC pointers is unsupported in Cangjie stackmap");
+  const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
+  int32_t SlotSize = getCJSlotSize(*this);
+  for (unsigned Index = 0, E = FVT->getNumElements(); Index < E; ++Index) {
+    Locations.emplace_back(StackMaps::Location::Indirect, SlotSize,
+                           getDwarfRegNum(Reg, TRI),
+                           RefOffset + static_cast<int64_t>(Index) * SlotSize);
+  }
+}
+
+// cj array element should be pointer type, primitive type, struct type,
+// vector type or another array. Only GC managed pointers are roots; native
+// pointers are not.
 void StackMaps::processArrayType(ArrayType *AT, int64_t RefOffset,
                                  LocationVec &Locations, unsigned Reg,
                                  const GCStrategy *GS) const {
@@ -414,6 +434,19 @@ void StackMaps::processArrayType(ArrayType *AT, int64_t RefOffset,
       processArrayType(NestedArray, RefOffset + Index * DerivedOffset,
                        Locations, Reg, GS);
     }
+  } else if (VectorType *VecTy = dyn_cast<VectorType>(ElementType)) {
+    auto *PT = dyn_cast<PointerType>(VecTy->getElementType());
+    if (!PT || !GS || !GS->isGCManagedPointer(PT).value_or(false))
+      return;
+    TypeSize ElemSize = DL.getTypeAllocSize(ElementType);
+    if (ElemSize.isScalable())
+      report_fatal_error(
+          "Scalable vector of GC pointers is unsupported in Cangjie stackmap");
+    int64_t DerivedOffset = static_cast<int64_t>(ElemSize.getFixedValue());
+    for (uint64_t Index = 0; Index < Size; Index++) {
+      processVectorType(VecTy, RefOffset + Index * DerivedOffset, Locations,
+                        Reg, GS);
+    }
   }
 }
 
@@ -435,13 +468,15 @@ void StackMaps::processAllocaStructType(StructType *ST, int64_t RefOffset,
       processAllocaStructType(EST, Offset, Locations, Reg, GS);
     } else if (ArrayType *AT = dyn_cast<ArrayType>(ST->getElementType(i))) {
       processArrayType(AT, Offset, Locations, Reg, GS);
+    } else if (VectorType *VT = dyn_cast<VectorType>(ST->getElementType(i))) {
+      processVectorType(VT, Offset, Locations, Reg, GS);
     }
   }
 }
 
 MachineInstr::const_mop_iterator
 StackMaps::parseImmOperand(MachineInstr::const_mop_iterator MOI,
-                           CallsiteInfo &CSInfo, bool IsResult) const {
+                           CallsiteInfo &CSInfo, bool RecordRefPair) const {
   const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
   assert(MOI->isImm() && "MOI is not a Imm when parseImmOperand!");
   switch (MOI->getImm()) {
@@ -466,7 +501,7 @@ StackMaps::parseImmOperand(MachineInstr::const_mop_iterator MOI,
     int64_t Imm = (++MOI)->getImm();
     CSInfo.Locations.emplace_back(StackMaps::Location::Indirect, Size,
                                   getDwarfRegNum(Reg, TRI), Imm);
-    if (!IsResult) {
+    if (RecordRefPair && AP.MF->getFunction().hasCangjieGC()) {
       CSInfo.RefPairs.emplace_back(CSInfo.Locations.back());
     }
     break;
@@ -540,15 +575,39 @@ StackMaps::parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
   // add FI in FOLocation
   const AllocaInst *Inst = AP.MF->getFrameInfo().getObjectAllocation(FI);
   if (Inst != nullptr) {
-    if (auto *ST = dyn_cast<StructType>(Inst->getAllocatedType())) {
-      processAllocaStructType(ST, Imm, Locations, Reg, GS);
-    } else if (auto *AT = dyn_cast<ArrayType>(Inst->getAllocatedType())) {
-      processArrayType(AT, Imm, Locations, Reg, GS);
-    } else if (auto *PT = dyn_cast<PointerType>(Inst->getAllocatedType())) {
-      if (GS && GS->isGCManagedPointer(PT).value_or(false)) {
-        // 4/8:ptr size
-        Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
-                               getDwarfRegNum(Reg, TRI), Imm);
+    const DataLayout &DL = AP.MF->getDataLayout();
+    Type *AllocTy = Inst->getAllocatedType();
+    uint64_t ArrayCount = 1;
+    if (Inst->isArrayAllocation()) {
+      if (const auto *CI = dyn_cast<ConstantInt>(Inst->getArraySize())) {
+        ArrayCount = CI->getZExtValue();
+      } else {
+        report_fatal_error(
+            "Dynamic array alloca is unsupported in Cangjie GC stackmap");
+      }
+    }
+    int64_t Stride = 0;
+    if (ArrayCount > 1) {
+      TypeSize ElemSize = DL.getTypeAllocSize(AllocTy);
+      if (ElemSize.isScalable())
+        return ++MOI;
+      Stride = static_cast<int64_t>(ElemSize.getFixedValue());
+    }
+    for (uint64_t Idx = 0; Idx < ArrayCount; ++Idx) {
+      int64_t ElemOffset = Imm + static_cast<int64_t>(Idx) * Stride;
+      if (auto *ST = dyn_cast<StructType>(AllocTy)) {
+        processAllocaStructType(ST, ElemOffset, Locations, Reg, GS);
+      } else if (auto *AT = dyn_cast<ArrayType>(AllocTy)) {
+        processArrayType(AT, ElemOffset, Locations, Reg, GS);
+      } else if (auto *VT = dyn_cast<VectorType>(AllocTy)) {
+        processVectorType(VT, ElemOffset, Locations, Reg, GS);
+      } else if (auto *PT = dyn_cast<PointerType>(AllocTy)) {
+        if (GS && GS->isGCManagedPointer(PT).value_or(false)) {
+          // 4/8:ptr size
+          Locations.emplace_back(StackMaps::Location::Indirect,
+                                 getCJSlotSize(*this),
+                                 getDwarfRegNum(Reg, TRI), ElemOffset);
+        }
       }
     }
   } else {
@@ -590,7 +649,7 @@ StackMaps::parseStackPtrOperand(MachineInstr::const_mop_iterator MOI,
 MachineInstr::const_mop_iterator
 StackMaps::parseRegOperand(MachineInstr::const_mop_iterator MOI,
                            CallsiteInfo &CSInfo, LocationVec &Locations,
-                           bool IsResult) const {
+                           bool RecordRefPair) const {
   const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
   assert(MOI->isReg() && "MOI is not a Reg when parseRegOperand!");
   // Skip implicit registers (this includes our scratch registers)
@@ -620,7 +679,7 @@ StackMaps::parseRegOperand(MachineInstr::const_mop_iterator MOI,
   Locations.emplace_back(Location::Register, TRI->getSpillSize(*RC),
                          DwarfRegNum, Offset);
 
-  if (!IsResult && AP.MF->getFunction().hasCangjieGC()) {
+  if (RecordRefPair && AP.MF->getFunction().hasCangjieGC()) {
     if (DwarfRegNum > MaxRegIdx) {
       report_fatal_error("ref reg don't support float regNum!");
     }
@@ -631,16 +690,16 @@ StackMaps::parseRegOperand(MachineInstr::const_mop_iterator MOI,
 
 MachineInstr::const_mop_iterator
 StackMaps::parseOperand(MachineInstr::const_mop_iterator MOI,
-                        CallsiteInfo &CSInfo, bool IsResult) {
+                        CallsiteInfo &CSInfo, bool RecordRefPair) {
   if (MOI->isImm()) {
-    return parseImmOperand(MOI, CSInfo, IsResult);
+    return parseImmOperand(MOI, CSInfo, RecordRefPair);
   }
   // The physical register number will ultimately be encoded as a DWARF regno.
   // The stack map also records the size of a spill slot that can hold the
   // register content. (The runtime can track the actual size of the data type
   // if it needs to.)
   if (MOI->isReg()) {
-    return parseRegOperand(MOI, CSInfo, CSInfo.Locations, IsResult);
+    return parseRegOperand(MOI, CSInfo, CSInfo.Locations, RecordRefPair);
   }
 
   if (MOI->isRegLiveOut())
@@ -787,6 +846,7 @@ StackMaps::FunctionInfo &StackMaps::getOrInsertFnInfo(const MCSymbol *FnSym) {
     if (!AP.MF->getFunction().hasCangjieGC()) {
       FunctionInfo &Info = FnInfos[FnSym];
       Info.StackSize = FrameSize;
+      Info.Fn = &AP.MF->getFunction();
       return Info;
     }
     // Use frame pointer offset instead of frame size on win64 in cangjie.
@@ -811,7 +871,8 @@ StackMaps::FunctionInfo &StackMaps::getOrInsertFnInfo(const MCSymbol *FnSym) {
       CSReg2Stack[RegNo] =
           TFI->getFrameIndexRefForCJ(*AP.MF, CS.getFrameIdx(), Reg).getFixed();
     }
-    FnInfos.insert(std::make_pair(FnSym, FunctionInfo(FrameSize, CSReg2Stack)));
+    FnInfos.insert(std::make_pair(
+        FnSym, FunctionInfo(FrameSize, CSReg2Stack, &AP.MF->getFunction())));
     Itr = FnInfos.find(FnSym);
   }
 
@@ -842,7 +903,8 @@ MachineInstr::const_mop_iterator
 StackMaps::parseCangjieStackOpers(MachineInstr::const_mop_iterator MOI,
                                   CallsiteInfo &CSInfo) const {
   if (MOI->isReg()) {
-    MOI = parseRegOperand(MOI, CSInfo, CSInfo.StackLocations, true);
+    MOI = parseRegOperand(MOI, CSInfo, CSInfo.StackLocations,
+                          /*RecordRefPair=*/false);
   } else if (MOI->isImm()) {
     MOI = parseStackPtrOperand(MOI, CSInfo.StackLocations);
   } else {
@@ -871,13 +933,22 @@ void StackMaps::parseCangjieStatepointOpers(
     (void)NumStructPairs;
     LLVM_DEBUG(dbgs() << "NumStructPairs = " << NumStructPairs << "\n");
 
+    SmallVector<bool, 8> VisitedAllocas(AllocaIndices.size(), false);
     for (auto &P : StructPairs) {
       assert(P.first < AllocaIndices.size() && "struct ptr index not found");
+      VisitedAllocas[P.first] = true;
       unsigned StructIdx = AllocaIndices[P.first];
       if (P.second == -1) {
         parseAllocaOperand(MOB + StructIdx, CSInfo.FOLocations);
       } else {
         parseStructArgsOperand(MOB + StructIdx, CSInfo.FOLocations, P.second);
+      }
+    }
+    for (unsigned I = 0, E = AllocaIndices.size(); I < E; ++I) {
+      if (!VisitedAllocas[I]) {
+        auto OpIt = MOB + AllocaIndices[I];
+        if (OpIt->isImm() && OpIt->getImm() == StackMaps::DirectMemRefOp)
+          parseAllocaOperand(OpIt, CSInfo.FOLocations);
       }
     }
   }
@@ -902,9 +973,9 @@ void StackMaps::parseStatepointOpers(const MachineInstr &MI,
     if (It->isReg() && It->isImplicit()) { MOE = It; break; }
   }
   StatepointOpers SO(&MI);
-  MOI = parseOperand(MOI, CSInfo, false); // CC
-  MOI = parseOperand(MOI, CSInfo, false); // Flags
-  MOI = parseOperand(MOI, CSInfo, false); // Num Deopts
+  MOI = parseOperand(MOI, CSInfo, /*RecordRefPair=*/false); // CC
+  MOI = parseOperand(MOI, CSInfo, /*RecordRefPair=*/false); // Flags
+  MOI = parseOperand(MOI, CSInfo, /*RecordRefPair=*/false); // Num Deopts
 
   // Record Deopt Args.
   unsigned NumDeoptArgs = CSInfo.Locations.back().Offset;
@@ -912,7 +983,7 @@ void StackMaps::parseStatepointOpers(const MachineInstr &MI,
   assert(NumDeoptArgs == SO.getNumDeoptArgs());
 
   while (NumDeoptArgs--)
-    MOI = parseOperand(MOI, CSInfo, false);
+    MOI = parseOperand(MOI, CSInfo, /*RecordRefPair=*/false);
 
   // Record gc base/derived pairs
   assert(MOI->isImm() && MOI->getImm() == StackMaps::ConstantOp);
@@ -946,8 +1017,8 @@ void StackMaps::parseStatepointOpers(const MachineInstr &MI,
       unsigned DerivedIdx = GCPtrIndices[P.second];
       LLVM_DEBUG(dbgs() << "Base : " << BaseIdx << " Derived : " << DerivedIdx
                         << "\n");
-      parseOperand(MOB + BaseIdx, CSInfo, false);
-      parseOperand(MOB + DerivedIdx, CSInfo, false);
+      parseOperand(MOB + BaseIdx, CSInfo, /*RecordRefPair=*/true);
+      parseOperand(MOB + DerivedIdx, CSInfo, /*RecordRefPair=*/true);
     }
 
     MOI = MOB + GCPtrIdx;
@@ -974,7 +1045,7 @@ void StackMaps::parseStatepointOpers(const MachineInstr &MI,
     parseCangjieStatepointOpers(MI, SO, CSInfo, NumAllocas, GCPtrIndices);
   } else {
     while (NumAllocas--) {
-      MOI = parseOperand(MOI, CSInfo, false);
+      MOI = parseOperand(MOI, CSInfo, /*RecordRefPair=*/false);
       assert(MOI < MOE);
     }
   }
@@ -989,7 +1060,7 @@ void StackMaps::recordStackMapOpers(const MCSymbol &MILabel,
   CSInfo.RecordAllRefInReg = RecordAllRef;
   if (RecordResult) {
     assert(PatchPointOpers(&MI).hasDef() && "Stackmap has no return value.");
-    parseOperand(MI.operands_begin(), CSInfo, true);
+    parseOperand(MI.operands_begin(), CSInfo, /*RecordRefPair=*/false);
   }
 
   // Parse operands.
@@ -997,7 +1068,8 @@ void StackMaps::recordStackMapOpers(const MCSymbol &MILabel,
     parseStatepointOpers(MI, OpersInfo.MOI, OpersInfo.MOE, CSInfo);
   else
     while (OpersInfo.MOI != OpersInfo.MOE)
-      OpersInfo.MOI = parseOperand(OpersInfo.MOI, CSInfo, false);
+      OpersInfo.MOI =
+          parseOperand(OpersInfo.MOI, CSInfo, /*RecordRefPair=*/false);
 
   // Move large constants into the constant pool.
   for (auto &Loc : CSInfo.Locations) {
@@ -1449,7 +1521,7 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
     }
 
     if (PerFuncELF) {
-      const Function *F = M->getFunction(FR.first->getName());
+      const Function *F = FR.second.Fn;
       MCSection *StackMapSec = nullptr;
       if (F && F->hasComdat()) {
         StringRef Group = F->getComdat()->getName();

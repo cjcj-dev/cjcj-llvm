@@ -828,12 +828,17 @@ lowerStatepointMetaArgs(SmallVectorImpl<SDValue> &Ops,
     }
   };
 
-  for (Value *V : SI.GCLives)
-    processAlloca(Builder.getValue(V));
-
-  for (Value *V : SI.GCArgs) {
-    SDValue PtrSD = Builder.getValue(V);
-    processAlloca(PtrSD);
+  if (MF.getFunction().hasCangjieGC()) {
+    for (Value *V : SI.GCLives) {
+      SDValue PtrSD = Builder.getValue(V);
+      if (isa<FrameIndexSDNode>(PtrSD)) {
+        recordAllocaPtr(V);
+        Fields.push_back(std::make_pair(V, -1));
+      }
+    }
+  } else {
+    for (Value *V : SI.GCLives)
+      processAlloca(Builder.getValue(V));
   }
 
   for (SDValue SDV : AllocaPtrs) {
@@ -1326,7 +1331,6 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
   }
 
   SI.GCLives = ArrayRef<const Use>(I.gc_live_begin(), I.gc_live_end());
-  SI.GCArgs = SI.GCLives;
   SI.StructArgs = ArrayRef<const Use>(I.struct_args_begin(),
                                       I.struct_args_end());
   SI.StatepointInstr = &I;

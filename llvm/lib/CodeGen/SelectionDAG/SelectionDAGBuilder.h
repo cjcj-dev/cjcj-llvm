@@ -466,7 +466,6 @@ public:
 
     /// The full list of gc-live arguments to the gc.statepoint being lowered.
     ArrayRef<const Use> GCLives;
-    ArrayRef<const Use> GCArgs;
 
     ArrayRef<const Use> StructArgs;
 

@@ -23,6 +23,8 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/Support/ErrorHandling.h"
+#include <limits>
 
 using namespace llvm;
 
@@ -452,8 +454,10 @@ TypeGCInfo &CJStructTypeGCInfo::insertArrayTypeGCInfo(StructType *ST) {
 
   auto ElemType = AT->getArrayElementType();
   // set size to element's size
-  Type2GCInfo[ST].ObjSize =
-      static_cast<uint32_t>(DL.getTypeAllocSize(ElemType).getFixedValue());
+  uint64_t ElemSize = DL.getTypeAllocSize(ElemType).getFixedValue();
+  if (ElemSize > std::numeric_limits<uint32_t>::max())
+    report_fatal_error("Cangjie GC array element size exceeds 32-bit limit");
+  Type2GCInfo[ST].ObjSize = static_cast<uint32_t>(ElemSize);
   auto Itr = Type2GCInfo.find(ST);
   Itr->second.ElementType = ElemType;
   StructType *ElemST = nullptr;
@@ -464,6 +468,9 @@ TypeGCInfo &CJStructTypeGCInfo::insertArrayTypeGCInfo(StructType *ST) {
     SmallVector<Type *, 8> Elements(NumElements,
                                     ElemType->getArrayElementType());
     ElemST = StructType::get(M.getContext(), Elements);
+  } else if (auto *VT = dyn_cast<VectorType>(ElemType)) {
+    if (isReferenceType(VT->getElementType()))
+      ElemST = StructType::get(M.getContext(), ArrayRef<Type *>(ElemType));
   }
   // structArray' BitMap is element struct's BitMap
   if (ElemST != nullptr) {
@@ -475,15 +482,29 @@ TypeGCInfo &CJStructTypeGCInfo::insertArrayTypeGCInfo(StructType *ST) {
   return Itr->second;
 }
 
+static bool containsReferenceType(Type *Ty) {
+  if (Ty->isPointerTy())
+    return Ty->getPointerAddressSpace() == 1;
+  if (auto *ST = dyn_cast<StructType>(Ty))
+    return llvm::any_of(ST->elements(), containsReferenceType);
+  if (auto *AT = dyn_cast<ArrayType>(Ty))
+    return containsReferenceType(AT->getElementType());
+  if (auto *VT = dyn_cast<VectorType>(Ty))
+    return containsReferenceType(VT->getElementType());
+  return false;
+}
+
 void CJStructTypeGCInfo::getOrInsertArrayTypeGCInfo(
     ArrayType *AT, BitMapInfo &BMInfo, uint64_t &CurSize) {
-  auto NumElements = AT->getArrayNumElements();
-  auto ET = AT->getArrayElementType();
-  unsigned Idx = 0;
-  while (Idx < NumElements) {
-    Idx++;
+  uint64_t NumElements = AT->getArrayNumElements();
+  Type *ET = AT->getArrayElementType();
+  if (!containsReferenceType(ET)) {
+    CurSize += NumElements * DL.getTypeAllocSize(ET).getFixedValue();
+    return;
+  }
+  for (uint64_t Idx = 0; Idx < NumElements; ++Idx) {
     if (ET->isArrayTy()) {
-      getOrInsertArrayTypeGCInfo(dyn_cast<ArrayType>(ET), BMInfo, CurSize);
+      getOrInsertArrayTypeGCInfo(cast<ArrayType>(ET), BMInfo, CurSize);
       continue;
     }
     fillBMInfo(ET, BMInfo, CurSize);
@@ -511,8 +532,28 @@ void CJStructTypeGCInfo::fillBMInfo(Type *Ty, BitMapInfo &BMInfo,
   } else if (auto *AT = dyn_cast<ArrayType>(Ty)) {
     uint64_t ElemOff = BaseOff;
     getOrInsertArrayTypeGCInfo(AT, BMInfo, ElemOff);
+  } else if (auto *VT = dyn_cast<VectorType>(Ty)) {
+    Type *ElemTy = VT->getElementType();
+    if (isReferenceType(ElemTy)) {
+      auto *FVT = dyn_cast<FixedVectorType>(VT);
+      if (!FVT)
+        report_fatal_error(
+            "Scalable vector of GC pointers is unsupported in Cangjie GC "
+            "layout");
+      uint64_t ElemSize = DL.getTypeAllocSize(ElemTy).getFixedValue();
+      for (unsigned Idx = 0, E = FVT->getNumElements(); Idx < E; ++Idx) {
+        uint64_t LaneOff = BaseOff + Idx * ElemSize;
+        if (LaneOff % PtrSize != 0)
+          report_fatal_error(
+              "Cangjie GC reference field offset must be pointer-size aligned");
+        BMInfo.BMStr[LaneOff / PtrSize] = '1';
+        BMInfo.HasRef = true;
+      }
+    }
   } else if (isReferenceType(Ty)) {
-    assert(BaseOff % PtrSize == 0 && "CurSize must be PtrSize aligned");
+    if (BaseOff % PtrSize != 0)
+      report_fatal_error(
+          "Cangjie GC reference field offset must be pointer-size aligned");
     // set 1 for addr pointer
     BMInfo.BMStr[BaseOff / PtrSize] = '1';
     BMInfo.HasRef = true;
@@ -524,11 +565,15 @@ TypeGCInfo &CJStructTypeGCInfo::insertNonArrayTypeGCInfo(StructType *ST) {
   const StructLayout *SL = DL.getStructLayout(ST);
   // init new TypeGCInfo
   TypeGCInfo &Info = Type2GCInfo[ST];
-  Info.ObjSize = static_cast<uint32_t>(SL->getSizeInBytes());
+  uint64_t SizeInBytes = SL->getSizeInBytes();
+  if (SizeInBytes > std::numeric_limits<uint32_t>::max())
+    report_fatal_error("Cangjie GC struct size exceeds 32-bit limit");
+  Info.ObjSize = static_cast<uint32_t>(SizeInBytes);
   Info.BMInfo.HasRef = false;
   // 1 bit represent 1 PtrSize(4 bytes or 8 bytes)
-  Info.BMInfo.BMStr =
-      std::string((Info.ObjSize + PtrSize - 1) / PtrSize, '0');
+  uint64_t NumSlots =
+      (SizeInBytes + static_cast<uint64_t>(PtrSize) - 1) / PtrSize;
+  Info.BMInfo.BMStr = std::string(NumSlots, '0');
   uint64_t CurSize = 0;
   for (unsigned Idx = 0, E = ST->getNumElements(); Idx < E; ++Idx) {
     auto *SubType = ST->getElementType(Idx);

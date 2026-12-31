@@ -128,8 +128,13 @@ void processAggregateTypeOffsets(Type *Ty, SmallVectorImpl<uint64_t> &Refs,
                                  const DataLayout &DL, const GCStrategy *GS,
                                  uint64_t BaseOff) {
   if (auto *PT = dyn_cast<PointerType>(Ty)) {
-    if (*GS->isGCManagedPointer(PT))
+    if (*GS->isGCManagedPointer(PT)) {
+      unsigned PtrSize = DL.getPointerSize();
+      if (BaseOff % PtrSize != 0)
+        report_fatal_error(
+            "Cangjie GC global root offset must be pointer-size aligned");
       Refs.push_back(BaseOff);
+    }
     return;
   }
 
@@ -147,6 +152,29 @@ void processAggregateTypeOffsets(Type *Ty, SmallVectorImpl<uint64_t> &Refs,
     for (uint64_t I = 0; I < AT->getNumElements(); ++I)
       processAggregateTypeOffsets(ElementType, Refs, DL, GS,
                                   BaseOff + I * ElementSize);
+    return;
+  }
+
+  if (auto *VT = dyn_cast<VectorType>(Ty)) {
+    Type *ElementType = VT->getElementType();
+    if (auto *PT = dyn_cast<PointerType>(ElementType)) {
+      if (*GS->isGCManagedPointer(PT)) {
+        auto *FVT = dyn_cast<FixedVectorType>(VT);
+        if (!FVT)
+          report_fatal_error(
+              "Scalable vector of GC pointers is unsupported in Cangjie GC "
+              "global roots");
+        unsigned PtrSize = DL.getPointerSize();
+        uint64_t ElementSize = DL.getTypeAllocSize(ElementType).getFixedValue();
+        for (unsigned I = 0, E = FVT->getNumElements(); I < E; ++I) {
+          uint64_t Off = BaseOff + I * ElementSize;
+          if (Off % PtrSize != 0)
+            report_fatal_error(
+                "Cangjie GC global root offset must be pointer-size aligned");
+          Refs.push_back(Off);
+        }
+      }
+    }
   }
 }
 
@@ -300,7 +328,8 @@ void CJMetadataInfo::recordGlobalVariable(const GlobalVariable *GV) {
   }
 
   // also stack map use.
-  if (GV->getValueType()->isAggregateType()) {
+  if (GV->getValueType()->isAggregateType() ||
+      GV->getValueType()->isVectorTy()) {
     // 8: Initial size of RefOffsets.
     SmallVector<uint64_t, 8> RefOffsets;
     processAggregateTypeOffsets(GV->getValueType(), RefOffsets,
@@ -937,7 +966,8 @@ void CJMetadataInfo::emitStaticGenericTI() {
 }
 
 void CJMetadataInfo::emitGlobalInitFuncTable() {
-  if (InitMethodTable.empty() && MethodTable.empty())
+  if (InitMethodTable.empty() && MethodTable.empty() &&
+      ComdatMethodTable.empty())
     return;
 
   OS.switchSection(TD[GlobalInitFuncIdx].TableSection);
@@ -970,6 +1000,9 @@ void CJMetadataInfo::emitGlobalInitFuncTable() {
 
   for (auto &Method : MethodTable)
     EmitData(std::get<0>(Method), std::get<1>(Method));
+
+  for (auto &Method : ComdatMethodTable)
+    EmitData(std::get<0>(Method), std::get<0>(Method));
 
   OS.addBlankLine();
 }

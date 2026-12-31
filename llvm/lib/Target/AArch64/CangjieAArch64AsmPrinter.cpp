@@ -268,9 +268,18 @@ void AArch64AsmPrinter::extendStackAndInsertFFIInfoForJmp(
   MCInst Mov;
   Mov.setOpcode(AArch64::MOVZXi);
   Mov.addOperand(MCOperand::createReg(AArch64::X10));
-  Mov.addOperand(MCOperand::createImm(CallFrameSize));
+  Mov.addOperand(MCOperand::createImm(CallFrameSize & 0xffff));
   Mov.addOperand(MCOperand::createImm(0));
   EmitToStreamer(*OutStreamer, Mov);
+  if (unsigned Hi = (CallFrameSize >> 16) & 0xffff) {
+    MCInst Movk;
+    Movk.setOpcode(AArch64::MOVKXi);
+    Movk.addOperand(MCOperand::createReg(AArch64::X10));
+    Movk.addOperand(MCOperand::createReg(AArch64::X10));
+    Movk.addOperand(MCOperand::createImm(Hi));
+    Movk.addOperand(MCOperand::createImm(16));
+    EmitToStreamer(*OutStreamer, Movk);
+  }
 
   MCInst Stp;
   Stp.setOpcode(AArch64::STPXpre);
@@ -303,7 +312,7 @@ void AArch64AsmPrinter::emitCangjieCallStubInstImpl(const MachineInstr *MI,
       dyn_cast<ConstantInt>(
           dyn_cast<ConstantAsMetadata>(Metadata->getOperand(0).get())
               ->getValue())
-          ->getSExtValue();
+          ->getZExtValue();
   // MCC_XXXStub expect the end of caller stack is like:
   // |  callee-addr                        |
   // |  param-stack-size (16 bytes align)  |

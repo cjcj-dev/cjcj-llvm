@@ -360,11 +360,13 @@ public:
   struct FunctionInfo {
     uint64_t StackSize = 0;
     uint64_t RecordCount = 0;
+    const Function *Fn = nullptr;
     std::map<unsigned, int> CSReg2Stack; // <reg, stackOffset>
 
     FunctionInfo() = default;
-    FunctionInfo(uint64_t StackSize, std::map<unsigned, int> &Info)
-        : StackSize(StackSize), CSReg2Stack(Info) {}
+    FunctionInfo(uint64_t StackSize, std::map<unsigned, int> &Info,
+                 const Function *Fn = nullptr)
+        : StackSize(StackSize), Fn(Fn), CSReg2Stack(Info) {}
   };
 
   struct CallsiteInfo {
@@ -456,6 +458,10 @@ private:
   FunctionInfo &getOrInsertFnInfo(const MCSymbol *FnSym);
   void insertCallsiteInfo(const MCSymbol *FnSym, CallsiteInfo &CallInfo);
 
+  void processVectorType(VectorType *VT, int64_t RefOffset,
+                         LocationVec &Locations, unsigned Reg,
+                         const GCStrategy *GS) const;
+
   void processArrayType(ArrayType *ST, int64_t RefOffset,
                         LocationVec &Locations, unsigned Reg,
                         const GCStrategy *GS) const;
@@ -466,15 +472,15 @@ private:
 
   MachineInstr::const_mop_iterator
   parseOperand(MachineInstr::const_mop_iterator MOI, CallsiteInfo &CSInfo,
-               bool IsResult);
+               bool RecordRefPair);
 
   MachineInstr::const_mop_iterator
   parseImmOperand(MachineInstr::const_mop_iterator MOI, CallsiteInfo &CSInfo,
-                  bool IsResult) const;
+                  bool RecordRefPair) const;
 
   MachineInstr::const_mop_iterator
   parseRegOperand(MachineInstr::const_mop_iterator MOI, CallsiteInfo &CSInfo,
-                  LocationVec &Locations, bool IsResult) const;
+                  LocationVec &Locations, bool RecordRefPair) const;
 
   MachineInstr::const_mop_iterator
   parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,

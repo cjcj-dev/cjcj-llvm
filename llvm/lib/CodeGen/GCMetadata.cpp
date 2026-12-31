@@ -108,6 +108,7 @@ GCFunctionInfo &GCModuleInfo::getFunctionInfo(const Function &F) {
 void GCModuleInfo::clear() {
   Functions.clear();
   FInfoMap.clear();
+  GCStrategyMap.clear();
   GCStrategyList.clear();
 }
 
