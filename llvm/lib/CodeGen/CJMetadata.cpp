@@ -358,11 +358,11 @@ void CJMetadataInfo::recordCurrentFunc() {
   } else if (F.hasFnAttribute("cjinit")) {
     InitMethodTable.push_back(
         std::make_tuple(AP.CurrentFnSym, AP.getFunctionBegin(),
-                        AP.getFunctionEnd(), AP.MF->getFunctionNumber()));
+                        AP.getFunctionEnd(), AP.MF->getFunctionNumber(), &F));
   } else {
     MethodTable.push_back(
         std::make_tuple(AP.CurrentFnSym, AP.getFunctionBegin(),
-                        AP.getFunctionEnd(), AP.MF->getFunctionNumber()));
+                        AP.getFunctionEnd(), AP.MF->getFunctionNumber(), &F));
   }
 }
 
@@ -489,15 +489,9 @@ std::string ulebEncode(std::vector<std::uint64_t> &Strs) {
   return StrCode;
 }
 
-void CJMetadataInfo::emitStackTraceInfo(const MCSymbol *FuncSym,
+void CJMetadataInfo::emitStackTraceInfo(const Function *Func,
+                                        const MCSymbol *FuncSym,
                                         const MCSymbol *DescSym) {
-  Function *Func = nullptr;
-  if (IsMachO) {
-    // 1: FuncSym name is _xxx in macos, so begin from 1 to get xxx.
-    Func = M->getFunction(FuncSym->getName().substr(1));
-  } else {
-    Func = M->getFunction(FuncSym->getName());
-  }
   unsigned StrSize = 4; // string offset size, 4 bytes
   if (NoStackTraceInfo || !Func) {
     OS.emitIntValue(0, StrSize);
@@ -602,23 +596,17 @@ static void setMachOMethodLinkage(MCStreamer &OS, MCSymbol *Label,
     OS.emitSymbolAttribute(Label, MCSA_WeakDefinition);
 }
 
-void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
+void CJMetadataInfo::emitDatas(const Function *F, const MCSymbol *FuncName,
                                const MCSymbol *FuncBegin,
                                const MCSymbol *FuncEnd, unsigned FuncNumber,
                                StringRef ComdatGroup) {
   StringRef Name = FuncName->getName();
-  const Function *F = nullptr;
   MCSymbol *DescSymbol;
   if (IsMachO) {
     if (!M->getModuleFlag("Cangjie_PACKAGE_ID"))
       report_fatal_error("There is not cangjie package id in module!");
-    if (Name.starts_with("_"))
-      F = M->getFunction(Name.drop_front());
-    if (!F) // Verbatim IR names bypass the Mach-O global prefix.
-      F = M->getFunction(("\1" + Name).str());
     DescSymbol = AP.getCJMachOMethodDescriptor(*FuncName);
   } else {
-    F = M->getFunction(Name);
     DescSymbol = Context.getOrCreateSymbol(".Lmethod_desc." + Name);
   }
   const bool NamedAtoms = IsMachO && F && !F->hasLocalLinkage();
@@ -725,7 +713,7 @@ void CJMetadataInfo::emitDatas(const MCSymbol *FuncName,
   // 4: FuncSize size, 4 bytes
   OS.emitValue(FuncSize, 4);
   // Emit methodName/directory/filename symbol.
-  emitStackTraceInfo(FuncName, DescSymbol);
+  emitStackTraceInfo(F, FuncName, DescSymbol);
   // Emit EHTable offset.
   // Because the front is 64-bit aligned, it must be placed behind
   // the emitstacktraceinfo.
@@ -759,7 +747,7 @@ void CJMetadataInfo::emitMethodInfoTable() {
 
   const bool PerFuncELF =
       TT.isOSBinFormatELF() && AP.TM.getFunctionSections();
-  auto EmitNonComdatMethod = [&](const auto &Method) {
+  auto EmitNonComdatMethod = [&](const MethodEntry &Method) {
     const MCSymbol *FuncSym = std::get<0>(Method);
     if (PerFuncELF) {
       MCSection *MethodSec = Context.getELFSection(
@@ -769,7 +757,7 @@ void CJMetadataInfo::emitMethodInfoTable() {
       OS.emitValueToAlignment(Align(4));
     }
     // 0: FuncName symbol, 1 : FuncBegin symbol
-    emitDatas(FuncSym, std::get<1>(Method),
+    emitDatas(std::get<4>(Method), FuncSym, std::get<1>(Method),
               // 2: FuncEnd symbol, 3: funcNumber
               std::get<2>(Method), std::get<3>(Method));
   };
@@ -809,8 +797,8 @@ void CJMetadataInfo::emitMethodInfoTable() {
     OS.switchSection(CJComdatMethodInfoSection);
     if (PerFuncELF)
       OS.emitValueToAlignment(Align(4));
-    emitDatas(std::get<0>(Method), std::get<1>(Method), std::get<2>(Method),
-              std::get<3>(Method), std::get<4>(Method)->getComdat()->getName());
+    emitDatas(F, std::get<0>(Method), std::get<1>(Method), std::get<2>(Method),
+              std::get<3>(Method), F->getComdat()->getName());
   }
 }
 

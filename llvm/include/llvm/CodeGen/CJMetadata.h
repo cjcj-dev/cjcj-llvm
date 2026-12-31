@@ -84,13 +84,14 @@ public:
 
 private:
   void init();
-  void emitDatas(const MCSymbol *FuncName, const MCSymbol *FuncBegin,
-                 const MCSymbol *FuncEnd, unsigned FuncNumber,
-                 StringRef ComdatGroup = StringRef());
+  void emitDatas(const Function *F, const MCSymbol *FuncName,
+                 const MCSymbol *FuncBegin, const MCSymbol *FuncEnd,
+                 unsigned FuncNumber, StringRef ComdatGroup = StringRef());
   void emitSDKVersion();
   void emitMethodInfoTable();
   void emitGlobalInitFuncTable();
-  void emitStackTraceInfo(const MCSymbol *FuncSym, const MCSymbol *DescSym);
+  void emitStackTraceInfo(const Function *Func, const MCSymbol *FuncSym,
+                          const MCSymbol *DescSym);
   void emitEHTableOffset(unsigned FuncNumber);
   void emitStringPoolDictTable();
   void emitStringPoolTable();
@@ -133,19 +134,12 @@ private:
   const Triple &TT;
   bool IsMachO = TT.isOSBinFormatMachO();
   TableDesc TD[CJMetadataMax];
-  // <FuncName, FuncBegin symbol, FuncEndSymbol>
-  SmallVector<std::tuple<const MCSymbol *, const MCSymbol *, const MCSymbol *,
-                         unsigned>,
-              100>
-      MethodTable;
-  SmallVector<std::tuple<const MCSymbol *, const MCSymbol *, const MCSymbol *,
-                         unsigned>,
-              100>
-      InitMethodTable;
-  SmallVector<std::tuple<const MCSymbol *, const MCSymbol *, const MCSymbol *,
-                         unsigned, const Function *>,
-              100>
-      ComdatMethodTable;
+  // <FuncName, FuncBegin symbol, FuncEndSymbol, FuncNumber, Function>
+  using MethodEntry = std::tuple<const MCSymbol *, const MCSymbol *,
+                                 const MCSymbol *, unsigned, const Function *>;
+  SmallVector<MethodEntry, 100> MethodTable;
+  SmallVector<MethodEntry, 100> InitMethodTable;
+  SmallVector<MethodEntry, 100> ComdatMethodTable;
   SmallVector<const MCExpr *, 100> GCRootTable;
   SmallVector<const GlobalVariable *, 100> InternalTITable;
   SmallVector<const GlobalVariable *, 100> ExternalTITable;
