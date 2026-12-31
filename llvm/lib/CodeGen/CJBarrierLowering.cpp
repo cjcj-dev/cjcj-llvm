@@ -52,9 +52,11 @@
 using namespace llvm;
 using namespace cangjie;
 namespace {
-constexpr unsigned CIT_TYPE = 1;
-constexpr unsigned CIT_SIZE = 4;
-constexpr unsigned CIT_SUPER = 10;
+constexpr unsigned CIT_TYPE = CangjieRuntimeLayout::TypeInfo::typeIndex;
+constexpr unsigned CIT_SIZE = CangjieRuntimeLayout::TypeInfo::instanceSizeIndex;
+// The superclass, or the component type of an array.
+constexpr unsigned CIT_SUPER =
+    CangjieRuntimeLayout::TypeInfo::superTypeInfoIndex;
 constexpr int TK_CLASS = 0;
 constexpr int TK_GENERIC = -1;
 constexpr int TK_GENERIC_CUSTOM = -2;
@@ -1329,8 +1331,9 @@ static uint64_t getArrayAllocationBytes(const GCStatepointInst *SP) {
   if (!ElementBytes)
     return 0;
   auto *Length = dyn_cast<ConstantInt>((SP->actual_arg_begin() + 1)->get());
-  // MArray consists of the type pointer and the pointer-sized MIndex length.
-  const uint64_t HeaderBytes = 2 * DL.getPointerSize(1);
+  // The length is an i64 at offset 8 on 32-bit targets as well, so the header
+  // size does not depend on the pointer size.
+  const uint64_t HeaderBytes = CangjieRuntimeLayout::ArrayHeaderSize;
   if (!Length || Length->isNegative() ||
       Length->getValue().ugt((UINT64_MAX - HeaderBytes) / ElementBytes))
     return 0;
@@ -1521,8 +1524,9 @@ static bool isAllocationSlotStore(CallInst *Access) {
     return false;
   const DataLayout &DL = Access->getModule()->getDataLayout();
   const uint64_t SlotBytes = DL.getPointerSize(1);
-  const uint64_t HeaderBytes =
-      isArrayAllocation(Alloc) ? 2 * SlotBytes : SlotBytes;
+  const uint64_t HeaderBytes = isArrayAllocation(Alloc)
+                                   ? CangjieRuntimeLayout::ArrayHeaderSize
+                                   : CangjieRuntimeLayout::ObjectHeaderSize;
   const uint64_t Bytes = getAllocatedObjectBytes(Alloc);
   return Bytes >= HeaderBytes + SlotBytes && !Offset.isNegative() &&
          Offset.uge(HeaderBytes) && Offset.ule(Bytes - SlotBytes);
