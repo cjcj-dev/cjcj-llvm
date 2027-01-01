@@ -1544,7 +1544,9 @@ void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
       emitCangjieStackCheck(MI);
       return;
     }
-    if (ID == Cangjie::CJStatepointID::NewArrayFast) {
+    const DataLayout &DL = MF->getDataLayout();
+    if (ID == Cangjie::CJStatepointID::NewArrayFast &&
+        DL.getPointerSizeInBits(0) == 64 && DL.getPointerSizeInBits(1) == 64) {
       emitCJNewArrayFastPath(MI, CallTarget);
       return;
     }
@@ -3484,6 +3486,10 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   case AArch64::CJ_GET_THREAD_ID:
     emitGetCJThreadId(*MI);
+    return;
+
+  case AArch64::CJ_GET_THREAD_GC_DATA:
+    emitGetCJThreadGCData(*MI);
     return;
 
   case AArch64::SEH_StackAlloc:

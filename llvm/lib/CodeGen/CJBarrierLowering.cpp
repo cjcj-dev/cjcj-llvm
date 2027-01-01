@@ -18,6 +18,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/CangjieRuntimeLayout.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/IR/CFG.h"
@@ -101,17 +102,17 @@ extern cl::opt<bool> EnableSafepointOutline;
 
 namespace {
 constexpr StringRef SafepointStub = "CJ_Safepoint_Stub";
-// Runtime P04 publishes every ZGC reservation (ZMaxVirtualReservations=100).
-// This table is the P01 slot-domain ABI; query only the live entries.
+// The runtime publishes every ZGC virtual reservation (ZMaxVirtualReservations=100).
+// This table defines the heap-slot-domain ABI; query only the live entries.
 constexpr unsigned kCjHeapRangeCap = 100;
 
 // ZGC non-nmethod barriers use the current thread, never patched nmethod masks.
-// Fixed 64-bit target ABI from runtime/src/Heap/z/zThreadLocalDataABI.hpp
-// (runtime #944, f51bbe7e8e75830dcc0c5f69d1f48ec01e5d86c4). The runtime
-// statically asserts these offsets against its actual layouts. Do not use the
-// compiler host's layout: both x86_64 and AArch64 targets use this table.
-// Unlike HotSpot's Thread, an M:N carrier points to the logical thread's inline
-// GC data. Preserve that one indirection (ZGC zThreadLocalData.hpp:115-133).
+// Fixed 64-bit target ABI matching runtime/src/Heap/z/zThreadLocalDataABI.hpp,
+// where the runtime statically asserts these offsets against its layouts.
+// Do not use the compiler host's layout: both x86_64 and AArch64 targets use
+// this table. Unlike HotSpot's Thread, an M:N carrier points to the logical
+// thread's inline GC data. Preserve that one indirection
+// (ZGC zThreadLocalData.hpp:115-133).
 namespace ThreadGCDataABI {
 constexpr uint64_t GCDataPointer = 96;
 constexpr uint64_t LoadBadMask = 8;
@@ -186,34 +187,18 @@ static void modelGCStateAtCalls(Function &F) {
   }
 }
 
-static Value *loadThreadGCData(IRBuilder<> &B, Module *M, Value *Slot) {
-  const Triple TT(M->getTargetTriple());
-  // The carrier register can change at a managed call. Describe the hidden
-  // TLS read to IR AA (readonly, *not* readnone or argmemonly). At ISel an
-  // indirect memory input also gives INLINEASM a chain and the mayLoad flag:
-  // a call-site attribute alone does not describe memory to the scheduler.
-  // Use the already-addressable barrier slot as a conservative memory input.
-  Type *Byte = B.getInt8Ty();
-  Value *Address = B.CreateBitCast(
-      Slot, Byte->getPointerTo(Slot->getType()->getPointerAddressSpace()));
-  FunctionType *Ty = FunctionType::get(
-      PointerType::get(B.getInt8Ty(), 0), {B.getInt64Ty(), Address->getType()}, false);
-  const char *Asm = TT.isX86() ? "movq ${1:c}(%r15), $0"
-                              : "ldr $0, [x28, $1]";
-  auto *Read = B.CreateCall(InlineAsm::get(Ty, Asm, "=r,i,*m", false),
-                            {B.getInt64(ThreadGCDataABI::GCDataPointer), Address},
-                            "cj.gcdata");
-  Read->addParamAttr(1, Attribute::get(B.getContext(), Attribute::ElementType, Byte));
-  Read->setOnlyReadsMemory();
-  Read->setDoesNotThrow();
-  Read->addFnAttr(Attribute::WillReturn);
-  return Read;
+static Value *loadThreadGCData(IRBuilder<> &B, Module *M) {
+  // The carrier register can change at a managed call or native transition.
+  // Use the explicit target-lowered intrinsic (lowered to a pseudo with real
+  // R15/X28 use, mayLoad, and hasSideEffects) rather than proxy inline asm.
+  return B.CreateIntrinsic(Intrinsic::cj_get_thread_gc_data, {}, {}, nullptr,
+                           "cj.gcdata");
 }
 
 // ZGC zAddress.hpp: all 64-bit targets use a fixed 16-bit metadata shift
 // (ZAddressOffsetBits <= 44, addr << 16 < 2^60). Fail-closed ABI seal
-// g_cjFixedLoadShift16 ensures L2 objects never silently link against a
-// pre-L2 runtime whose shift varies across remap phases.
+// g_cjFixedLoadShift16 prevents fixed-shift objects from linking against an
+// older runtime whose shift varies across remap phases.
 constexpr uint64_t ZPointerFixedAddressShift = 16;
 
 static bool useFixedLoadShift(const Module *M) {
@@ -264,7 +249,7 @@ static unsigned storeStrength(const CallInst *CI) {
   return GCWriteRef::Unknown;
 }
 
-// P01/P04 slot-domain test: exists i < g_cjHeapRangeCount with
+// Heap slot-domain test: exists i < g_cjHeapRangeCount with
 // g_cjHeapRangeStart[i] <= Place < g_cjHeapRangeEnd[i].
 //
 // The runtime publisher (runtime/src/Heap/z/zAddress.cpp
@@ -715,8 +700,9 @@ private:
 
 // ZBarrierSet::barrier_needed (zBarrierSet.cpp:230-244): the storage
 // contract, not the collection phase, determines whether a barrier is needed.
-// Preserve P01's proof for plain stack/value storage. Delegates to the shared
-// isCJPlainStorage provenance check (excluding GlobalValue / null / undef / AS1).
+// Preserve the slot-domain proof for plain stack/value storage. Delegates to
+// the shared isCJPlainStorage provenance check (excluding GlobalValue / null /
+// undef / AS1).
 static bool isPlainStorage(Value *Dst) {
   return isCJPlainStorage(Dst);
 }
@@ -800,7 +786,7 @@ static uint64_t getAllocatedObjectBytes(Value *Ptr) {
 
 // A GEP without inbounds makes no in-object promise. A constant field offset
 // below the allocated size of a proven object start still addresses that
-// object, so the reserved-range test would hit (runtime P04 publishes every
+// object, so the reserved-range test would hit (the runtime publishes every
 // ZGC reservation). Offsets are accumulated modulo the index width, as the
 // address is.
 static bool isAllocatedObjectField(GEPOperator *GEP) {
@@ -1699,6 +1685,7 @@ static bool isSafeEpochIntrinsic(const CallBase *CB) {
   switch (ID) {
   case Intrinsic::experimental_gc_result:
   case Intrinsic::experimental_gc_relocate:
+  case Intrinsic::cj_get_thread_gc_data:
   case Intrinsic::dbg_declare:
   case Intrinsic::dbg_value:
   case Intrinsic::dbg_label:
@@ -2980,7 +2967,7 @@ public:
                           Instruction *&GCDataLoad, Instruction *&MaskLoad) {
     Type *I64 = Type::getInt64Ty(C);
     const bool Weak = ReadInst->getIntrinsicID() == Intrinsic::cj_gcread_weakref;
-    Value *GCData = loadThreadGCData(Builder, M, Slot);
+    Value *GCData = loadThreadGCData(Builder, M);
     GCDataLoad = cast<Instruction>(GCData);
     Value *Mask = loadThreadMask(Builder, GCData,
                                  Weak ? ThreadGCDataABI::MarkBadMask
@@ -3120,7 +3107,7 @@ public:
     Type *I64 = B.getInt64Ty();
     // z_x86_64.ad:84-99: route before constructing checks or registering stubs.
     if (CI->getMetadata(BarrierElidedMD)) {
-      Value *Data = loadThreadGCData(B, M, Place);
+      Value *Data = loadThreadGCData(B, M);
       Value *Good = storeGood(B, Data);
       Value *Colored = color(B, NewVal, Good);
       Value *WordPtr = B.CreateBitCast(Place,
@@ -3186,7 +3173,7 @@ public:
     }
 
     B.SetInsertPoint(Fast);
-    Value *Data = loadThreadGCData(B, M, Place);
+    Value *Data = loadThreadGCData(B, M);
     Value *WordPtr = B.CreateBitCast(Place,
         PointerType::get(I64, Place->getType()->getPointerAddressSpace()));
     Instruction *StoreBadMask =
@@ -3214,7 +3201,7 @@ public:
     }
     // Only this edge has called out. Never feed the pre-call carrier into the
     // coloring operation after a potential change of mutator.
-    Value *Reloaded = loadThreadGCData(B, M, Place);
+    Value *Reloaded = loadThreadGCData(B, M);
     B.CreateBr(Store);
 
     B.SetInsertPoint(Store);
@@ -3580,9 +3567,8 @@ static void hoistCallFreeLoopsGCEpoch(
 
     // 1. Emit initial ThreadGCData* and needed mask loads in Preheader.
     IRBuilder<> PreB(PreBr);
-    Value *NullSlot = ConstantPointerNull::get(PointerType::get(PreB.getInt8Ty(), 0));
     Value *InitVals[ES_Count] = {};
-    InitVals[ES_GCData] = loadThreadGCData(PreB, M, NullSlot);
+    InitVals[ES_GCData] = loadThreadGCData(PreB, M);
     InitVals[ES_GCData]->setName("cj.gcdata.loop.init");
     Tracker.KnownGCDataLoads.insert(cast<Instruction>(InitVals[ES_GCData]));
 
@@ -3609,7 +3595,7 @@ static void hoistCallFreeLoopsGCEpoch(
       Value *SlowGC = Tracker.SlowBlockGCReload.lookup(SlowBB);
       if (!SlowGC) {
         IRBuilder<> SlowB(InsertBefore);
-        SlowGC = loadThreadGCData(SlowB, M, NullSlot);
+        SlowGC = loadThreadGCData(SlowB, M);
         SlowGC->setName("cj.gcdata.slow");
         Tracker.KnownGCDataLoads.insert(cast<Instruction>(SlowGC));
       }
@@ -3732,8 +3718,6 @@ static void cacheGCEpoch(
     Function &F, BarrierEpochTracker &Tracker,
     const SmallPtrSetImpl<BasicBlock *> &HoistedLoopBlocks) {
   Module *M = F.getParent();
-  LLVMContext &C = M->getContext();
-  Value *NullSlot = ConstantPointerNull::get(PointerType::get(Type::getInt8Ty(C), 0));
 
   const size_t N = Tracker.Records.size();
   size_t I = 0;
@@ -3826,7 +3810,7 @@ static void cacheGCEpoch(
 
         for (BasicBlock *SlowBB : Rec.SlowBBs) {
           IRBuilder<> SlowB(SlowBB->getTerminator());
-          Value *SlowGC = loadThreadGCData(SlowB, M, NullSlot);
+          Value *SlowGC = loadThreadGCData(SlowB, M);
           SlowGC->setName("cj.gcdata.slow");
           Tracker.KnownGCDataLoads.insert(cast<Instruction>(SlowGC));
           if (KeepBits & (1u << ES_GCData))
@@ -3958,7 +3942,7 @@ static void cacheGCEpoch(
         // merge at storeDone.
         Value *AccVals[ES_Count] = {};
         IRBuilder<> AccB(StoreAccessorBB->getTerminator());
-        Value *AccGC = loadThreadGCData(AccB, M, NullSlot);
+        Value *AccGC = loadThreadGCData(AccB, M);
         AccGC->setName("cj.gcdata.slow");
         Tracker.KnownGCDataLoads.insert(cast<Instruction>(AccGC));
         AccVals[ES_GCData] = AccGC;
@@ -4059,7 +4043,7 @@ static bool ensureSafepointSlot(Module &M) {
               SP->getID() == Cangjie::CJStatepointID::Safepoint);
     auto *CB = dyn_cast<CallBase>(U);
     return CB && CB->getCalledFunction() == Handler &&
-           CB->getFunction()->isCangjieSafepointStub();
+           isCangjieSafepointOutlineCall(*CB->getFunction(), *Handler);
   });
   if (!Needed)
     return false;

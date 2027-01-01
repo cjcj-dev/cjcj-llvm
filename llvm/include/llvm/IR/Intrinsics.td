@@ -1033,6 +1033,10 @@ def int_cj_get_thread_number                   : Intrinsic<[llvm_anyint_ty],
 // a target pseudo that reads the Cangjie TLS register; it never calls out.
 def int_cj_get_thread_id                       : Intrinsic<[llvm_i64_ty], [],
                                                            [IntrReadMem, IntrNoCallback, IntrNoFree, IntrNoSync, IntrWillReturn]>;
+// Pointer to the current Cangjie thread's inline GC state, loaded through the
+// reserved carrier TLS register (R15 on x86-64, X28 on AArch64).
+def int_cj_get_thread_gc_data                  : Intrinsic<[llvm_ptr_ty], [],
+                                                           [IntrReadMem, IntrNoCallback, IntrNoFree, IntrNoSync, IntrWillReturn]>;
 def int_cj_get_blocking_thread_number          : Intrinsic<[llvm_anyint_ty],
                                                            [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_get_native_thread_number            : Intrinsic<[llvm_anyint_ty],

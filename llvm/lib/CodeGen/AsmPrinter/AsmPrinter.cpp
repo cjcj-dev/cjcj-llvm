@@ -38,6 +38,7 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/BinaryFormat/ELF.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/AsmPrinterAnalysis.h"
 #include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
 #include "llvm/CodeGen/GCMetadata.h"
@@ -5527,10 +5528,11 @@ void AsmPrinter::emitCangjieStackCheck(const MachineInstr &MI) {
 
 bool AsmPrinter::tryEmitCangjieSpecificCallByMOSym(
     const MachineInstr *MI, const MachineOperand &MOSym, unsigned Opcode) {
-  // Only X86 and AArch64 implement the expansions below. On any other target
-  // the hooks are no-ops, so claiming the call here would silently drop it.
+  // Only 64-bit X86 and AArch64 implement the expansions below. On any other
+  // target (including 32-bit x86) the hooks are no-ops or 64-bit-only, so
+  // claiming the call here would corrupt or silently drop it.
   const Triple &TT = TM.getTargetTriple();
-  if (!TT.isX86() && !TT.isAArch64())
+  if (!isCangjieSupportedCallLoweringTarget(TT))
     return false;
   if (!MOSym.isGlobal())
     return false;
@@ -5538,22 +5540,36 @@ bool AsmPrinter::tryEmitCangjieSpecificCallByMOSym(
   if (!Callee)
     return false;
   auto &Caller = MI->getMF()->getFunction();
-  StringRef Name = Callee->getName();
-  if (Caller.isCangjieSafepointStub() && Callee->isCangjieSafePoint()) {
+  const bool IsTailCall =
+      MI->isReturn() || MI->getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL;
+  if (isCangjieSafepointOutlineCall(Caller, *Callee)) {
+    if (!Callee->getParent()->getGlobalVariable(
+            "CJ_MCC_HandleSafepoint.CJStubGV", true))
+      return false;
     emitCJSafepointOutlineStub();
     return true;
   }
-  if (Callee->isCangjieStackCheck()) {
+  if (isCangjieStackCheckCall(Caller, *Callee)) {
     emitCangjieStackCheck(*MI);
     return true;
   }
-  if (Name == "CJ_MRT_PreInitializePackage") { emitMetadataAddress(*MI); return true; }
-  if (Name == "CJ_MCC_ThrowException") { emitCJThrowException(MI, MOSym, Opcode); return true; }
-  // The fast path tail-jumps into the Cangjie runtime. At -O0 the unoptimized
-  // frame layout leaves that tail jump eight bytes off the ABI alignment.
-  if (Name == "CJ_MCC_NewObject" && EnableCJNewObjFast &&
-      MF->getTarget().getOptLevel() != CodeGenOptLevel::None) {
-    emitMccNewObjectFastPath(MI, MOSym, Opcode); return true;
+  if (!IsTailCall && isCangjiePreInitPackageCall(Caller, *Callee)) {
+    emitMetadataAddress(*MI);
+    return true;
+  }
+  if (isCangjieThrowExceptionCall(Caller, *Callee) &&
+      (!IsTailCall || TT.isAArch64())) {
+    emitCJThrowException(MI, MOSym, Opcode);
+    return true;
+  }
+  // The fast path emits an inline TLAB bump followed by a non-tail slow call.
+  // At -O0 the unoptimized frame layout does not match the fast-path assumptions,
+  // and tail calls must use ordinary tail-call lowering.
+  if (!IsTailCall && EnableCJNewObjFast &&
+      MF->getTarget().getOptLevel() != CodeGenOptLevel::None &&
+      isCangjieNewObjectFastPathCall(Caller, *Callee)) {
+    emitMccNewObjectFastPath(MI, MOSym, Opcode);
+    return true;
   }
   if (Callee->isVarArg())
     return false;
@@ -5561,7 +5577,8 @@ bool AsmPrinter::tryEmitCangjieSpecificCallByMOSym(
     if (!Callee->getParent()->getGlobalVariable(
             (Callee->getName() + ".CJStubGV").str(), true))
       return false;
-    emitCangjieCallStubInstImpl(MI, Native, MOSym, Opcode); return true;
+    emitCangjieCallStubInstImpl(MI, Native, MOSym, Opcode);
+    return true;
   }
   return false;
 }
@@ -5584,6 +5601,8 @@ int64_t llvm::AsmPrinter::getAllocBufferOffsetInCJTLS() const {
   return CangjieTLABLayout::BufferOffset;
 }
 int64_t llvm::AsmPrinter::getCJThreadOffsetInCJTLS() const { return 16; }
+// Pointer to the logical thread's inline GC data (ZGC zThreadLocalData).
+int64_t llvm::AsmPrinter::getThreadGCDataOffsetInCJTLS() const { return 96; }
 // Stack limit checked by the prologue stack check.
 int64_t llvm::AsmPrinter::getProtectAddrOffsetInCJTLS() const { return 40; }
 // Stack watermark checked by the return poll.

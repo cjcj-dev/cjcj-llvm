@@ -304,6 +304,7 @@ protected:
   int64_t getProtectAddrOffsetInCJTLS() const;
   int64_t getSafepointCheckAddrOffsetInCJTLS() const;
   int64_t getCJThreadOffsetInCJTLS() const;
+  int64_t getThreadGCDataOffsetInCJTLS() const;
 
   /// Create the DwarfDebug handler. Targets can override this to provide
   /// custom debug information handling.

@@ -415,8 +415,9 @@ void AArch64AsmPrinter::emitMccNewObjectFastPath(const MachineInstr *MI,
 void AArch64AsmPrinter::emitCJThrowException(const MachineInstr *MI,
                                              const MachineOperand &MOSym,
                                              unsigned Opcode) {
-  emitCangjieRuntimeCall(getSymbol(MOSym.getGlobal()));
-  if (!isStatepointOpcode(MI->getOpcode()))
+  const bool IsTailCall = Opcode == AArch64::TCRETURNdi;
+  emitCangjieRuntimeCall(getSymbol(MOSym.getGlobal()), IsTailCall);
+  if (!IsTailCall && !isStatepointOpcode(MI->getOpcode()))
     SM.recordCJEmptyStackMap(*MI);
 }
 
@@ -525,6 +526,17 @@ void AArch64AsmPrinter::emitGetCJThreadId(const MachineInstr &MI) {
                      .addExpr(MCSymbolRefExpr::create(Done, OutContext)));
   EmitLoad(Dst, CangjieRuntimeLayout::ThreadIdAArch64Offset);
   OutStreamer->emitLabel(Done);
+}
+
+void AArch64AsmPrinter::emitGetCJThreadGCData(const MachineInstr &MI) {
+  const Register Dst = MI.getOperand(0).getReg();
+  // LDRXui offsets are in units of eight bytes.
+  EmitToStreamer(*OutStreamer,
+                 MCInstBuilder(AArch64::LDRXui)
+                     .addReg(Dst)
+                     .addReg(AArch64::X28)
+                     .addImm(getThreadGCDataOffsetInCJTLS() / 8)
+                     .addImm(0));
 }
 
 void AArch64AsmPrinter::emitMetadataAddress(const MachineInstr &MI) {

@@ -6156,6 +6156,12 @@ bool AArch64InstructionSelector::selectIntrinsicWithSideEffects(
   switch (IntrinID) {
   default:
     return false;
+  case Intrinsic::cj_get_thread_gc_data: {
+    auto NewI = MIB.buildInstr(AArch64::CJ_GET_THREAD_GC_DATA,
+                               {I.getOperand(0).getReg()}, {});
+    constrainSelectedInstRegOperands(*NewI, TII, TRI, RBI);
+    break;
+  }
   case Intrinsic::aarch64_ldxp:
   case Intrinsic::aarch64_ldaxp: {
     auto NewI = MIB.buildInstr(

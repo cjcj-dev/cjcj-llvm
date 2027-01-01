@@ -14,6 +14,7 @@
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -72,8 +73,12 @@ void WinException::beginFunction(const MachineFunction *MF) {
 
   shouldEmitMoves = Asm->needsSEHMoves() && MF->hasWinCFI();
 
-  if (F.isCangjieSafepointStub())
-    shouldEmitMoves = true;
+  if (F.isCangjieSafepointStub() && F.hasFnAttribute(Attribute::Naked)) {
+    const Function *Handler =
+        F.getParent()->getFunction("CJ_MCC_HandleSafepoint");
+    if (Handler && isCangjieSafepointOutlineCall(F, *Handler))
+      shouldEmitMoves = true;
+  }
 
   const TargetLoweringObjectFile &TLOF = Asm->getObjFileLowering();
   unsigned PerEncoding = TLOF.getPersonalityEncoding();

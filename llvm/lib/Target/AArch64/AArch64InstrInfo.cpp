@@ -25,6 +25,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
 #include "llvm/CodeGen/CJMetadata.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -92,10 +93,12 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
     // The IDs are only meaningful in Cangjie GC functions. Calls are expanded
     // by name in any caller, e.g. a "cjstub" wrapper without a GC.
     if (CallerFunc.hasCangjieGC()) {
+      const DataLayout &DL = MF->getDataLayout();
       if (!EnableSafepointOutline &&
           SO.getID() == Cangjie::CJStatepointID::Safepoint)
         return 20; // 5 instructions: ldr + tbz + adrp + ldr + blr
-      if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
+      if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast &&
+          DL.getPointerSizeInBits(0) == 64 && DL.getPointerSizeInBits(1) == 64)
         return 44; // 11 instructions for direct TLAB array path
       if (SO.getID() == Cangjie::CJStatepointID::StackCheck)
         return StackCheckSize + (EnableStackGrow ? 32 : 16);
@@ -111,24 +114,24 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
   const auto *Callee = dyn_cast<const Function>(MOSym->getGlobal());
   if (!Callee)
     return 0;
-  if (Callee->isCangjieStackCheck())
+  const bool IsTailCall =
+      MI.isReturn() || MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL;
+  if (isCangjieStackCheckCall(CallerFunc, *Callee))
     return StackCheckSize;
-  if (Callee->getName() == "CJ_MCC_NewObject") {
-    if (MI.getOpcode() == AArch64::TCRETURNdi ||
-        MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL)
-      return 4;
+  if (!IsTailCall && isCangjieNewObjectFastPathCall(CallerFunc, *Callee))
     return 44; // 11 instructions for direct TLAB object path
-  }
-  if (CallerFunc.isCangjieSafepointStub() && Callee->isCangjieSafePoint())
+  if (isCangjieSafepointOutlineCall(CallerFunc, *Callee) &&
+      Callee->getParent()->getGlobalVariable("CJ_MCC_HandleSafepoint.CJStubGV",
+                                             true))
     return 24;
-  if (Callee->getName() == "CJ_MRT_PreInitializePackage") {
+  if (!IsTailCall && isCangjiePreInitPackageCall(CallerFunc, *Callee)) {
     if (TT.isOSBinFormatMachO())
       return 16 + GotExtra;
     if (TT.isOSWindows())
       return 16;
     return 12;
   }
-  if (Callee->isCangjieThrowException())
+  if (isCangjieThrowExceptionCall(CallerFunc, *Callee))
     return 4 + GotExtra;
   if (Callee->isCangjieNativeStub(CallerFunc)) {
     unsigned MovkExtra = 0;

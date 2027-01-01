@@ -436,6 +436,16 @@ void X86AsmPrinter::emitGetCJThreadId(const MachineInstr &MI) {
   OutStreamer->emitLabel(Done);
 }
 
+void X86AsmPrinter::emitGetCJThreadGCData(const MachineInstr &MI) {
+  EmitAndCountInstruction(MCInstBuilder(X86::MOV64rm)
+                              .addReg(MI.getOperand(0).getReg())
+                              .addReg(X86::R15)
+                              .addImm(1)
+                              .addReg(0)
+                              .addImm(getThreadGCDataOffsetInCJTLS())
+                              .addReg(0));
+}
+
 void X86AsmPrinter::emitMetadataAddress(const MachineInstr &MI) {
   const Triple &TT = getSubtargetInfo().getTargetTriple();
   MCSymbol *MetadataStart = OutContext.getOrCreateSymbol("__CJMetadataStart");

@@ -404,6 +404,7 @@ public:
   void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *,
                                    const MachineOperand &, unsigned) override;
   void emitGetCJThreadId(const MachineInstr &MI);
+  void emitGetCJThreadGCData(const MachineInstr &MI);
   void emitMccNewObjectFastPath(const MachineInstr *, const MachineOperand &,
                                 unsigned) override;
   void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) override;

@@ -530,12 +530,89 @@ static bool nextRealType(SmallVectorImpl<Type *> &SubTypes,
 }
 
 
-bool llvm::isCangjieInlineCheck(const Function &Caller, const Function &Callee) {
-  if (!Callee.isCangjieStackCheck() &&
-      !(Callee.isCangjieSafePoint() && Caller.isCangjieSafepointStub()))
-    return false;
-  const Triple &TT = Caller.getParent()->getTargetTriple();
+bool llvm::isCangjieSupportedCallLoweringTarget(const Triple &TT) {
   return TT.getArch() == Triple::x86_64 || TT.isAArch64();
+}
+
+bool llvm::isCangjieStackCheckCall(const Function &Caller,
+                                   const Function &Callee) {
+  if (!Caller.hasCangjieGC() || !Callee.isCangjieStackCheck())
+    return false;
+  if (Callee.isVarArg() || !Callee.getReturnType()->isVoidTy() ||
+      !Callee.arg_empty())
+    return false;
+  return isCangjieSupportedCallLoweringTarget(
+      Caller.getParent()->getTargetTriple());
+}
+
+bool llvm::isCangjieSafepointOutlineCall(const Function &Caller,
+                                         const Function &Callee) {
+  if (!Caller.isCangjieSafepointStub() || !Callee.isCangjieSafePoint())
+    return false;
+  if (Callee.isVarArg() || !Callee.getReturnType()->isVoidTy() ||
+      !Callee.arg_empty())
+    return false;
+  const Module *M = Caller.getParent();
+  if (!isCangjieSupportedCallLoweringTarget(M->getTargetTriple()))
+    return false;
+  return Caller.hasFnAttribute(Attribute::Naked) || Caller.hasCangjieGC() ||
+         M->getModuleFlag("Cangjie_PACKAGE_ID") != nullptr;
+}
+
+bool llvm::isCangjiePreInitPackageCall(const Function &Caller,
+                                       const Function &Callee) {
+  if (!Caller.hasCangjieGC() ||
+      Callee.getName() != "CJ_MRT_PreInitializePackage")
+    return false;
+  if (Callee.isVarArg() || !Callee.getReturnType()->isVoidTy() ||
+      Callee.arg_size() != 1)
+    return false;
+  auto *ArgPtr = dyn_cast<PointerType>(Callee.getArg(0)->getType());
+  if (!ArgPtr || ArgPtr->getAddressSpace() != 0)
+    return false;
+  const Module *M = Caller.getParent();
+  const Triple &TT = M->getTargetTriple();
+  if (!isCangjieSupportedCallLoweringTarget(TT))
+    return false;
+  if (M->getDataLayout().getPointerSizeInBits(0) != 64)
+    return false;
+  return TT.isOSLinux() || TT.isOSWindows() || TT.isOSBinFormatMachO();
+}
+
+bool llvm::isCangjieThrowExceptionCall(const Function &Caller,
+                                       const Function &Callee) {
+  if (!Caller.hasCangjieGC() || !Callee.isCangjieThrowException())
+    return false;
+  if (Callee.isVarArg() || !Callee.getReturnType()->isVoidTy() ||
+      Callee.arg_size() != 1 || !Callee.getArg(0)->getType()->isPointerTy())
+    return false;
+  return isCangjieSupportedCallLoweringTarget(
+      Caller.getParent()->getTargetTriple());
+}
+
+bool llvm::isCangjieNewObjectFastPathCall(const Function &Caller,
+                                          const Function &Callee) {
+  if (!Caller.hasCangjieGC() || Callee.getName() != "CJ_MCC_NewObject")
+    return false;
+  if (Callee.isVarArg() || Callee.arg_size() != 2)
+    return false;
+  auto *RetPtr = dyn_cast<PointerType>(Callee.getReturnType());
+  auto *Arg0Ptr = dyn_cast<PointerType>(Callee.getArg(0)->getType());
+  Type *Arg1Ty = Callee.getArg(1)->getType();
+  if (!RetPtr || RetPtr->getAddressSpace() != 1 || !Arg0Ptr ||
+      Arg0Ptr->getAddressSpace() != 0 ||
+      (!Arg1Ty->isIntegerTy(32) && !Arg1Ty->isIntegerTy(64)))
+    return false;
+  const Module *M = Caller.getParent();
+  if (!isCangjieSupportedCallLoweringTarget(M->getTargetTriple()))
+    return false;
+  const DataLayout &DL = M->getDataLayout();
+  return DL.getPointerSizeInBits(0) == 64 && DL.getPointerSizeInBits(1) == 64;
+}
+
+bool llvm::isCangjieInlineCheck(const Function &Caller, const Function &Callee) {
+  return isCangjieStackCheckCall(Caller, Callee) ||
+         isCangjieSafepointOutlineCall(Caller, Callee);
 }
 
 /// Test if the given instruction is in a position to be optimized
@@ -546,10 +623,11 @@ bool llvm::isCangjieInlineCheck(const Function &Caller, const Function &Callee) 
 /// This function only tests target-independent requirements.
 bool llvm::isInTailCallPosition(const CallBase &Call, const TargetMachine &TM,
                                 bool ReturnsFirstArg) {
-  // A Cangjie stack check falls through to the caller's epilogue. It cannot
-  // replace the return, even when it is the last operation in the block.
+  // Inline Cangjie checks and package pre-initialization emit non-tail call
+  // sequences that fall through to the caller's epilogue.
   if (const Function *F = Call.getCalledFunction();
-      F && isCangjieInlineCheck(*Call.getFunction(), *F))
+      F && (isCangjieInlineCheck(*Call.getFunction(), *F) ||
+            isCangjiePreInitPackageCall(*Call.getFunction(), *F)))
     return false;
 
   const BasicBlock *ExitBB = Call.getParent();

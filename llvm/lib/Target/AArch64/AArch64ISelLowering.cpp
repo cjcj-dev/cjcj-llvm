@@ -10187,9 +10187,10 @@ bool AArch64TargetLowering::shouldKeepCangjieCallDirect(
   if (getTargetMachine().getCodeModel() != CodeModel::Large ||
       !Subtarget->isTargetMachO())
     return false;
-  return F->isCangjieSafepointStub() || F->isCangjieSafePoint() ||
-         F->isCangjieThrowException() ||
-         F->getName() == "CJ_MRT_PreInitializePackage" ||
+  return (Caller.hasCangjieGC() &&
+          (F->isCangjieSafepointStub() || F->isCangjieSafePoint())) ||
+         isCangjieThrowExceptionCall(Caller, *F) ||
+         isCangjiePreInitPackageCall(Caller, *F) ||
          F->isCangjieNativeStub(Caller);
 }
 

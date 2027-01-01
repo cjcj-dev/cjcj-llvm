@@ -5807,10 +5807,18 @@ let isTerminator = 1, hasSideEffects = 1, isBarrier = 1, hasCtrlDep = 1,
 // Load the current Cangjie thread id through the reserved TLS register X28.
 // AArch64AsmPrinter expands it to ldr, cbz, ldr. The side effect keeps it ordered
 // with TLS reloads.
-let mayLoad = 1, hasSideEffects = 1, Size = 12 in
+let mayLoad = 1, hasSideEffects = 1, Uses = [X28], Size = 12 in
 def CJ_GET_THREAD_ID : Pseudo<(outs GPR64common:$dst), (ins),
                               [(set GPR64common:$dst, (int_cj_get_thread_id))]>,
                        Sched<[WriteLD]>;
+
+// Load the current Cangjie thread's inline GC data pointer through the
+// reserved TLS register X28. AArch64AsmPrinter expands it to a single ldr.
+// hasSideEffects keeps it ordered across safepoints and native transitions.
+let mayLoad = 1, hasSideEffects = 1, Uses = [X28], Size = 4 in
+def CJ_GET_THREAD_GC_DATA : Pseudo<(outs GPR64common:$dst), (ins),
+                                   [(set GPR64common:$dst, (int_cj_get_thread_gc_data))]>,
+                            Sched<[WriteLD]>;
 
 // Pseudo instructions for homogeneous prolog/epilog
 let isPseudo = 1 in {

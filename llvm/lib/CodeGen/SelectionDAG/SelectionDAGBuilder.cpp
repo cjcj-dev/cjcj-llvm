@@ -2246,9 +2246,16 @@ void SelectionDAGBuilder::visitRet(const ReturnInst &I) {
   SmallVector<ISD::OutputArg, 8> Outs;
   SmallVector<SDValue, 8> OutVals;
 
-  // Skip dead return instruction.
-  if (I.getParent()->getParent()->isCangjieSafepointStub())
-    return;
+  // Skip the synthetic dead return in the naked outlined Cangjie safepoint
+  // stub, whose inline expansion already emits its own return.
+  const Function *CurFn = I.getParent()->getParent();
+  if (CurFn->isCangjieSafepointStub() &&
+      CurFn->hasFnAttribute(Attribute::Naked)) {
+    const Function *Handler =
+        CurFn->getParent()->getFunction("CJ_MCC_HandleSafepoint");
+    if (Handler && isCangjieSafepointOutlineCall(*CurFn, *Handler))
+      return;
+  }
 
   // Calls to @llvm.experimental.deoptimize don't generate a return value, so
   // lower

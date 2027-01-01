@@ -867,7 +867,7 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
       MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL;
   // Lower call target and choose correct opcode
   const MachineOperand &CallTarget = SOpers.getCallTarget();
-  if (MF->getFunction().hasCangjieGC()) {
+  if (Subtarget->is64Bit() && MF->getFunction().hasCangjieGC()) {
     uint64_t ID = SOpers.getID();
     // `call CJ_MCC_HandleSafepoint` in cangjie function.
     if (!EnableSafepointOutline && ID == Cangjie::CJStatepointID::Safepoint) {
@@ -878,7 +878,9 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
       emitCangjieStackCheck(MI);
       return;
     }
-    if (ID == Cangjie::CJStatepointID::NewArrayFast) {
+    const DataLayout &DL = MF->getDataLayout();
+    if (ID == Cangjie::CJStatepointID::NewArrayFast &&
+        DL.getPointerSizeInBits(0) == 64 && DL.getPointerSizeInBits(1) == 64) {
       emitCJNewArrayFastPath(MI, CallTarget);
       return;
     }
@@ -2776,6 +2778,10 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   case X86::CJ_GET_THREAD_ID:
     emitGetCJThreadId(*MI);
+    return;
+
+  case X86::CJ_GET_THREAD_GC_DATA:
+    emitGetCJThreadGCData(*MI);
     return;
 
   case X86::SEH_PushReg:

@@ -230,8 +230,10 @@ public:
       return false;
 
     // The stack check has to stay a statepoint callee, so it cannot be an
-    // intrinsic. It is expanded inline and its name never becomes a symbol.
-    if (F->isCangjieStackCheck())
+    // intrinsic. Only the verified Cangjie stack check declaration is expanded
+    // inline without emitting a symbol.
+    if (F->isCangjieStackCheck() && F->hasFnAttribute("cj-stack-check") &&
+        !F->isVarArg() && F->getReturnType()->isVoidTy() && F->arg_empty())
       return false;
 
     if (F->hasLocalLinkage() || !F->hasName())

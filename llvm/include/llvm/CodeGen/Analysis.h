@@ -27,6 +27,7 @@ class MachineFunction;
 class TargetLoweringBase;
 class TargetLowering;
 class TargetMachine;
+class Triple;
 struct EVT;
 
 /// Compute the linearized index of a member in a nested
@@ -115,6 +116,23 @@ LLVM_ABI ISD::CondCode getICmpCondCode(ICmpInst::Predicate Pred);
 /// getICmpCondCode - Return the LLVM IR integer condition code
 /// corresponding to the given ISD integer condition code.
 LLVM_ABI ICmpInst::Predicate getICmpCondCode(ISD::CondCode Pred);
+
+/// Does this target implement the 64-bit Cangjie AsmPrinter call expansions?
+LLVM_ABI bool isCangjieSupportedCallLoweringTarget(const Triple &TT);
+
+/// Verified Cangjie call-lowering contracts shared by ISel, branch relaxation,
+/// tail-call eligibility, and AsmPrinter. Ordinary unmanaged calls with the
+/// same spelling or an incompatible prototype do not match.
+LLVM_ABI bool isCangjieStackCheckCall(const Function &Caller,
+                                      const Function &Callee);
+LLVM_ABI bool isCangjieSafepointOutlineCall(const Function &Caller,
+                                            const Function &Callee);
+LLVM_ABI bool isCangjiePreInitPackageCall(const Function &Caller,
+                                          const Function &Callee);
+LLVM_ABI bool isCangjieThrowExceptionCall(const Function &Caller,
+                                          const Function &Callee);
+LLVM_ABI bool isCangjieNewObjectFastPathCall(const Function &Caller,
+                                             const Function &Callee);
 
 /// Does AsmPrinter expand this direct call into an inline Cangjie check?
 LLVM_ABI bool isCangjieInlineCheck(const Function &Caller,

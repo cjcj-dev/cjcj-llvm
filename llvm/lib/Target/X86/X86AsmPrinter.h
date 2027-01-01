@@ -227,6 +227,7 @@ private:
   void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) override;
   void emitCJThrowException(const MachineInstr *, const MachineOperand &, unsigned) override;
   void emitGetCJThreadId(const MachineInstr &MI);
+  void emitGetCJThreadGCData(const MachineInstr &MI);
 
 public:
   std::function<ProfileSummaryInfo *(Module &)> GetPSI;
