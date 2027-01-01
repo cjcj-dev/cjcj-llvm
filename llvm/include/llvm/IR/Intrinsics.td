@@ -1029,6 +1029,10 @@ def int_cj_dump_heap_data                      : Intrinsic<[llvm_i1_ty],
                                                            [llvm_i32_ty], [IntrHasSideEffects]>;
 def int_cj_get_thread_number                   : Intrinsic<[llvm_anyint_ty],
                                                            [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
+// Id of the current Cangjie thread, or 0 when the carrier runs none. Selected to
+// a target pseudo that reads the Cangjie TLS register; it never calls out.
+def int_cj_get_thread_id                       : Intrinsic<[llvm_i64_ty], [],
+                                                           [IntrReadMem, IntrNoCallback, IntrNoFree, IntrNoSync, IntrWillReturn]>;
 def int_cj_get_blocking_thread_number          : Intrinsic<[llvm_anyint_ty],
                                                            [], [IntrInaccessibleMemOnly, IntrHasSideEffects]>;
 def int_cj_get_native_thread_number            : Intrinsic<[llvm_anyint_ty],

@@ -36,7 +36,7 @@ declare void @CJ_MCC_HandleSafepoint()
 declare void @CJ_Safepoint_Stub()
 declare void @CJ_MCC_StackCheck()
 declare void @CJ_MCC_ThrowException(ptr addrspace(1))
-declare i64 @GetCJThreadIdForMutexOpt()
+declare i64 @llvm.cj.get.thread.id()
 declare void @ordinary()
 
 define void @runtime(ptr addrspace(1) %ex) gc "cangjie" {
@@ -46,13 +46,13 @@ define void @runtime(ptr addrspace(1) %ex) gc "cangjie" {
 ; ISEL: BL @CJ_MCC_HandleSafepoint,
 ; ISEL: BL @CJ_Safepoint_Stub,
 ; ISEL: BL @CJ_MCC_StackCheck,
-; ISEL: BL @GetCJThreadIdForMutexOpt,
+; ISEL: CJ_GET_THREAD_ID
 ; ISEL: BL @CJ_MCC_ThrowException,
   call void @ordinary()
   call void @CJ_MCC_HandleSafepoint()
   call void @CJ_Safepoint_Stub()
   call void @CJ_MCC_StackCheck()
-  %tid = call i64 @GetCJThreadIdForMutexOpt()
+  %tid = call i64 @llvm.cj.get.thread.id()
   call void @CJ_MCC_ThrowException(ptr addrspace(1) %ex)
   unreachable
 }

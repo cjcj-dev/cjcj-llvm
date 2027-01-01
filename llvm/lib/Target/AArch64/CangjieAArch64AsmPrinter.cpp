@@ -519,32 +519,28 @@ void AArch64AsmPrinter::emitCJNewArrayFastPath(const MachineInstr &MI,
   SM.recordCJStackMap(MI);
 }
 
-void AArch64AsmPrinter::emitGetCJThreadId() {
-  int64_t cjthreadIdOffset = CangjieRuntimeLayout::ThreadIdAArch64Offset;
-  // 8: each imm represents 8 In MCInst.
-  int64_t OffsetDivisor = 8;
-  auto &Ctx = OutStreamer->getContext();
-  MCSymbol *MILabel = Ctx.createTempSymbol("cjthread_id_end", true);
-  const MCSymbolRefExpr *MILabelExpr = MCSymbolRefExpr::create(MILabel, OutContext);
-  // ldr x9, [x28, #16]
-  emitGetCJTLSData(getCJThreadOffsetInCJTLS());
-  // cbz x9, .L_cjthread_id_end
-  MCInst CbzInst;
-  CbzInst.setOpcode(AArch64::CBZX);
-  CbzInst.addOperand(MCOperand::createReg(AArch64::X9));
-  CbzInst.addOperand(MCOperand::createExpr(MILabelExpr));
-  OutStreamer->emitInstruction(CbzInst, getSubtargetInfo());
-  // ldr x9, [x9, #456]
-  MCInst LoadCJThreadInst;
-  LoadCJThreadInst.setOpcode(AArch64::LDRXui);
-  LoadCJThreadInst.addOperand(MCOperand::createReg(AArch64::X9));
-  LoadCJThreadInst.addOperand(MCOperand::createReg(AArch64::X9));
-  LoadCJThreadInst.addOperand(MCOperand::createImm(cjthreadIdOffset / OffsetDivisor));
-  LoadCJThreadInst.addOperand(MCOperand::createImm(0));
-  EmitToStreamer(*OutStreamer, LoadCJThreadInst);
-  // .L_cjthread_id_end
-  OutStreamer->emitLabel(MILabel);
-  return;
+void AArch64AsmPrinter::emitGetCJThreadId(const MachineInstr &MI) {
+  const Register Dst = MI.getOperand(0).getReg();
+  MCSymbol *Done = OutContext.createTempSymbol("cjthread_id_end", true);
+  auto EmitLoad = [&](Register Base, int64_t Offset) {
+    // LDRXui offsets are in units of eight bytes.
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXui)
+                                     .addReg(Dst)
+                                     .addReg(Base)
+                                     .addImm(Offset / 8)
+                                     .addImm(0));
+  };
+  //   ldr dst, [x28, #CJThreadOffset]
+  //   cbz dst, .Lcjthread_id_end
+  //   ldr dst, [dst, #IdOffset]
+  // .Lcjthread_id_end:
+  EmitLoad(AArch64::X28, getCJThreadOffsetInCJTLS());
+  EmitToStreamer(*OutStreamer,
+                 MCInstBuilder(AArch64::CBZX)
+                     .addReg(Dst)
+                     .addExpr(MCSymbolRefExpr::create(Done, OutContext)));
+  EmitLoad(Dst, CangjieRuntimeLayout::ThreadIdAArch64Offset);
+  OutStreamer->emitLabel(Done);
 }
 
 void AArch64AsmPrinter::emitMetadataAddress(const MachineInstr &MI) {

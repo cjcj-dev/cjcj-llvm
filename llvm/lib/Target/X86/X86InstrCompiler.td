@@ -160,6 +160,15 @@ def DYN_ALLOCA_64 : I<0, Pseudo, (outs), (ins GR64:$size),
                      Requires<[In64BitMode]>;
 } // SchedRW
 
+// Load the current Cangjie thread id through the reserved TLS register R15.
+// X86AsmPrinter expands it. The side effect keeps it ordered with TLS reloads.
+let isPseudo = 1, mayLoad = 1, hasSideEffects = 1, Defs = [EFLAGS],
+    SchedRW = [WriteLoad] in
+def CJ_GET_THREAD_ID : I<0, Pseudo, (outs GR64:$dst), (ins),
+                         "#CJ_GET_THREAD_ID $dst",
+                         [(set GR64:$dst, (int_cj_get_thread_id))]>,
+                       Requires<[In64BitMode]>;
+
 // These instructions XOR the frame pointer into a GPR. They are used in some
 // stack protection schemes. These are post-RA pseudos because we only know the
 // frame register after register allocation.

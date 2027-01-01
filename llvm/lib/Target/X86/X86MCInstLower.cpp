@@ -2801,6 +2801,10 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
         MCInstBuilder(X86::MOV64rr).addReg(X86::R10).addReg(X86::RAX));
     return;
 
+  case X86::CJ_GET_THREAD_ID:
+    emitGetCJThreadId(*MI);
+    return;
+
   case X86::SEH_PushReg:
   case X86::SEH_Push2Regs:
   case X86::SEH_SaveReg:

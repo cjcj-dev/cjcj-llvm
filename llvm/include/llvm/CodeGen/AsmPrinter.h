@@ -299,7 +299,6 @@ protected:
   virtual void emitCJThrowException(const MachineInstr *, const MachineOperand &, unsigned) {}
   const Function *tryGetCangjieStubCallNativeFunc(const MachineInstr *, const Function *) const;
   virtual void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *, const MachineOperand &, unsigned) {}
-  virtual void emitGetCJThreadId() {}
   virtual void emitCJSafepointOutlineStub() {}
   int64_t getAllocBufferOffsetInCJTLS() const;
   int64_t getProtectAddrOffsetInCJTLS() const;

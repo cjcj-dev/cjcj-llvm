@@ -229,6 +229,11 @@ public:
     if (F->isIntrinsic())
       return false;
 
+    // The stack check has to stay a statepoint callee, so it cannot be an
+    // intrinsic. It is expanded inline and its name never becomes a symbol.
+    if (F->isCangjieStackCheck())
+      return false;
+
     if (F->hasLocalLinkage() || !F->hasName())
       return true;
 

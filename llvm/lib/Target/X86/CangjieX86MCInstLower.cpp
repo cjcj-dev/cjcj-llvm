@@ -396,42 +396,35 @@ void X86AsmPrinter::emitCJSafepointOutlineStub() {
   OutStreamer->emitInstruction(JMP, STI);
 }
 
-void X86AsmPrinter::emitGetCJThreadId() {
-  auto &Ctx = OutStreamer->getContext();
-  MCSymbol *MILabel = Ctx.createTempSymbol("cjthread_id_end", true);
-  const MCSymbolRefExpr *MILabelExpr = MCSymbolRefExpr::create(MILabel, OutContext);
-  // movq 16(%r15), %rax
-  emitGetCJTLSData(getCJThreadOffsetInCJTLS());
-  int64_t cjthreadIdOffset = CangjieRuntimeLayout::ThreadIdX86Offset;
-  int64_t cjthreadIdOffsetWin = CangjieRuntimeLayout::ThreadIdWindowsX86Offset;
-  if (getSubtargetInfo().getTargetTriple().isOSWindows()) {
-    cjthreadIdOffset = cjthreadIdOffsetWin;
-  }
-  // test %rax, %rax
-  MCInst TestInst;
-  TestInst.setOpcode(X86::TEST64rr);
-  TestInst.addOperand(MCOperand::createReg(X86::RAX));
-  TestInst.addOperand(MCOperand::createReg(X86::RAX));
-  OutStreamer->emitInstruction(TestInst, getSubtargetInfo());
-  // je .L_cjthread_id_end
-  MCInst JmpInst;
-  JmpInst.setOpcode(X86::JCC_1);
-  JmpInst.addOperand(MCOperand::createExpr(MILabelExpr));
-  JmpInst.addOperand(MCOperand::createImm(X86::COND_E));
-  OutStreamer->emitInstruction(JmpInst, getSubtargetInfo());
-  // movq 336(%rax), %rax
-  MCInst LoadCJThreadInst;
-  LoadCJThreadInst.setOpcode(X86::MOV64rm);
-  LoadCJThreadInst.addOperand(MCOperand::createReg(X86::RAX));
-  LoadCJThreadInst.addOperand(MCOperand::createReg(X86::RAX));
-  LoadCJThreadInst.addOperand(MCOperand::createImm(1));
-  LoadCJThreadInst.addOperand(MCOperand::createReg(0));
-  LoadCJThreadInst.addOperand(MCOperand::createImm(cjthreadIdOffset));
-  LoadCJThreadInst.addOperand(MCOperand::createReg(0));
-  OutStreamer->emitInstruction(LoadCJThreadInst, getSubtargetInfo());
-  // .L_cjthread_id_end
-  OutStreamer->emitLabel(MILabel);
-  return;
+void X86AsmPrinter::emitGetCJThreadId(const MachineInstr &MI) {
+  const Register Dst = MI.getOperand(0).getReg();
+  const int64_t IdOffset = getSubtargetInfo().getTargetTriple().isOSWindows()
+                               ? CangjieRuntimeLayout::ThreadIdWindowsX86Offset
+                               : CangjieRuntimeLayout::ThreadIdX86Offset;
+  MCSymbol *Done = OutContext.createTempSymbol("cjthread_id_end", true);
+  auto EmitLoad = [&](Register Base, int64_t Offset) {
+    EmitAndCountInstruction(MCInstBuilder(X86::MOV64rm)
+                                .addReg(Dst)
+                                .addReg(Base)
+                                .addImm(1)
+                                .addReg(0)
+                                .addImm(Offset)
+                                .addReg(0));
+  };
+  //   movq  CJThreadOffset(%r15), %dst
+  //   testq %dst, %dst
+  //   je    .Lcjthread_id_end
+  //   movq  IdOffset(%dst), %dst
+  // .Lcjthread_id_end:
+  EmitLoad(X86::R15, getCJThreadOffsetInCJTLS());
+  EmitAndCountInstruction(
+      MCInstBuilder(X86::TEST64rr).addReg(Dst).addReg(Dst));
+  EmitAndCountInstruction(
+      MCInstBuilder(X86::JCC_1)
+          .addExpr(MCSymbolRefExpr::create(Done, OutContext))
+          .addImm(X86::COND_E));
+  EmitLoad(Dst, IdOffset);
+  OutStreamer->emitLabel(Done);
 }
 
 void X86AsmPrinter::emitMetadataAddress(const MachineInstr &MI) {

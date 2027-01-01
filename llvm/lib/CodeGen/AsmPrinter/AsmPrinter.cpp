@@ -5555,7 +5555,6 @@ bool AsmPrinter::tryEmitCangjieSpecificCallByMOSym(
       MF->getTarget().getOptLevel() != CodeGenOptLevel::None) {
     emitMccNewObjectFastPath(MI, MOSym, Opcode); return true;
   }
-  if (Callee->isGetCJThreadId()) { emitGetCJThreadId(); return true; }
   if (Callee->isVarArg())
     return false;
   if (const Function *Native = tryGetCangjieStubCallNativeFunc(MI, Callee)) {

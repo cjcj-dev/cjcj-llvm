@@ -136,8 +136,6 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
     }
     return 24 + MovkExtra + GotExtra;
   }
-  if (Callee->isGetCJThreadId())
-    return 12;
   return 0;
 }
 

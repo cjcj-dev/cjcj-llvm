@@ -403,7 +403,7 @@ public:
   void emitMetadataAddress(const MachineInstr &MI) override;
   void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *,
                                    const MachineOperand &, unsigned) override;
-  void emitGetCJThreadId() override;
+  void emitGetCJThreadId(const MachineInstr &MI);
   void emitMccNewObjectFastPath(const MachineInstr *, const MachineOperand &,
                                 unsigned) override;
   void emitCJNewArrayFastPath(const MachineInstr &, const MachineOperand &) override;

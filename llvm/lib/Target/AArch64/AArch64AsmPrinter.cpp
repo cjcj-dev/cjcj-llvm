@@ -3482,6 +3482,10 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
     LowerHWASAN_CHECK_MEMACCESS(*MI);
     return;
 
+  case AArch64::CJ_GET_THREAD_ID:
+    emitGetCJThreadId(*MI);
+    return;
+
   case AArch64::SEH_StackAlloc:
     TS->emitARM64WinCFIAllocStack(MI->getOperand(0).getImm());
     return;

@@ -10185,7 +10185,6 @@ bool AArch64TargetLowering::shouldKeepCangjieCallDirect(
   const auto *F = dyn_cast_or_null<Function>(Callee);
   return F && (F->isCangjieSafepointStub() || F->isCangjieSafePoint() ||
                F->isCangjieStackCheck() || F->isCangjieThrowException() ||
-               F->isGetCJThreadId() ||
                F->getName() == "CJ_MRT_PreInitializePackage" ||
                F->isCangjieNativeStub(Caller));
 }
