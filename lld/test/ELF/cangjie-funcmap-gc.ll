@@ -79,19 +79,19 @@
 ; RUN: llvm-readelf -S %t/zero1.aarch64.so | FileCheck %s --check-prefix=ZERO
 ; RUN: llvm-nm %t/zero1.aarch64.so | FileCheck %s --check-prefix=NM-ZERO
 
-; X86-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000013
-; A64-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000019
+; X86-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000015
+; A64-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 00001b
 ; GC-DAG: cjmeta_methodinfo PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000040
 ; GC-DAG: cjmeta_funcmap3   PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000010
 
 ; After -r the four link-order entries still follow their individual functions.
 ; The final GC drops both dead functions and their entries, and the dead COMDAT
 ; metadata. The ordinary method and stack map sections were merged by name in
-; -r, so dead_fn's 32-byte method and 16/19-byte stack map survive with live_fn.
+; -r, so dead_fn's 32-byte method and 18/21-byte stack map survive with live_fn.
 ; REL-GC-DAG: cjmeta_funcmap3 PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000010
 ; REL-GC-DAG: cjmeta_methodinfo PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000060
-; X86-REL-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000023
-; A64-REL-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 00002c
+; X86-REL-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000027
+; A64-REL-GC-DAG: cjmeta_stackmap PROGBITS {{[0-9a-f]+}} {{[0-9a-f]+}} 000030
 
 ; NM-GC-NOT: dead_comdat
 ; NM-GC-NOT: dead_fn
