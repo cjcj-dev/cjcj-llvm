@@ -21,6 +21,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Option/ArgList.h"
+#include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/CachePruning.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/Compiler.h"
@@ -34,10 +35,6 @@
 #include <mutex>
 #include <optional>
 #include <vector>
-
-namespace llvm {
-class PassPlugin;
-} // namespace llvm
 
 namespace lld::elf {
 
@@ -309,7 +306,7 @@ struct Config {
   llvm::SmallVector<llvm::StringRef, 0> filterList;
   llvm::SmallVector<llvm::StringRef, 0> passPlugins;
   // Plugins loaded up front so that their cl::opts can be set with -mllvm.
-  llvm::SmallVector<llvm::PassPlugin *, 0> loadedPassPlugins;
+  llvm::SmallVector<std::unique_ptr<llvm::PassPlugin>, 0> loadedPassPlugins;
   llvm::SmallVector<llvm::StringRef, 0> searchPaths;
   llvm::SmallVector<llvm::StringRef, 0> symbolOrderingFile;
   llvm::SmallVector<llvm::StringRef, 0> thinLTOModulesToCompile;

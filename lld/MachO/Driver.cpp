@@ -2501,7 +2501,8 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
               "': " + toString(plugin.takeError()));
         continue;
       }
-      config->loadedPassPlugins.push_back(new PassPlugin(std::move(*plugin)));
+      config->loadedPassPlugins.push_back(
+          std::make_unique<PassPlugin>(std::move(*plugin)));
     }
 
     for (const Arg *arg : args.filtered(OPT_mllvm)) {

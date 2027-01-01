@@ -82,17 +82,6 @@ using namespace lld::elf;
 static void setConfigs(Ctx &ctx, opt::InputArgList &args);
 static void readConfigs(Ctx &ctx, opt::InputArgList &args);
 
-static std::optional<StringRef> getBitcodePackageName(const BitcodeFile &file) {
-  if (!file.obj)
-    return std::nullopt;
-  StringRef package = file.obj->getSourceFileName();
-  unsigned index = 0;
-  if (package.consumeInteger(10, index) || !package.consume_front("-") ||
-      package.empty())
-    return std::nullopt;
-  return package;
-}
-
 ELFSyncStream elf::Log(Ctx &ctx) { return {ctx, DiagLevel::Log}; }
 ELFSyncStream elf::Msg(Ctx &ctx) { return {ctx, DiagLevel::Msg}; }
 ELFSyncStream elf::Warn(Ctx &ctx) { return {ctx, DiagLevel::Warn}; }
@@ -1878,7 +1867,8 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
                      << "': " << toString(plugin.takeError());
       continue;
     }
-    ctx.arg.loadedPassPlugins.push_back(new PassPlugin(std::move(*plugin)));
+    ctx.arg.loadedPassPlugins.push_back(
+        std::make_unique<PassPlugin>(std::move(*plugin)));
   }
 
   // Parse -mllvm options.

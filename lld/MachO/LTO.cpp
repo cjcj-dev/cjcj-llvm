@@ -65,8 +65,8 @@ static lto::Config createConfig() {
     c.MllvmArgs.emplace_back(C.str());
   // Plugins were loaded by the driver before -mllvm parsing; reuse them so
   // they are not loaded (and their options registered) a second time.
-  for (PassPlugin *plugin : config->loadedPassPlugins)
-    c.LoadedPassPlugins.push_back(plugin);
+  for (const std::unique_ptr<PassPlugin> &plugin : config->loadedPassPlugins)
+    c.LoadedPassPlugins.push_back(plugin.get());
   c.OptPipeline = std::string(config->ltoNewPmPasses);
   c.CodeModel = getCodeModelFromCMModel();
   c.CPU = getCPUStr();

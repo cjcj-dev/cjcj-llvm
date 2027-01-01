@@ -133,8 +133,8 @@ static lto::Config createConfig(Ctx &ctx) {
   c.StatsFile = std::string(ctx.arg.optStatsFilename);
 
   c.SampleProfile = std::string(ctx.arg.ltoSampleProfile);
-  for (PassPlugin *plugin : ctx.arg.loadedPassPlugins)
-    c.LoadedPassPlugins.push_back(plugin);
+  for (const std::unique_ptr<PassPlugin> &plugin : ctx.arg.loadedPassPlugins)
+    c.LoadedPassPlugins.push_back(plugin.get());
   c.DebugPassManager = ctx.arg.ltoDebugPassManager;
   c.DwoDir = std::string(ctx.arg.dwoDir);
 

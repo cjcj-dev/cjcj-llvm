@@ -105,7 +105,7 @@ def get_evaluated_value(expression: str):
     debugger = lldb.debugger
     target = debugger.GetSelectedTarget()
     if not target:
-        print("Error: No target selected.") # Removed for simplification, you might add logging
+        print("Error: No target selected.")
         return None
 
     process = target.GetProcess()
@@ -524,10 +524,10 @@ class CangjieSummaryDisplayTypeSyntheticProvider:
         return 0
 
     def get_child_index(self, name):
-        pass
+        return -1
 
     def has_children(self):
-        return True
+        return False
 
     def get_type_name(self):
         return self.valobj.GetTypeName().replace("const ", "").replace("::", ".")

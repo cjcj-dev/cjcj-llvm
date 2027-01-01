@@ -119,7 +119,7 @@ SBError SBCJThread::ResumeNewPlan(ExecutionContext &exe_ctx,
   // Why do we need to set the current thread by ID here???
   process->GetThreadList().SetSelectedThreadByID(cjthread->GetHostThreadID());
   process->GetCJThreadList().SetSelectedThreadByID(cjthread->GetID());
-  
+
   if (process->GetTarget().GetDebugger().GetAsyncExecution())
     sb_error.ref() = process->Resume();
   else

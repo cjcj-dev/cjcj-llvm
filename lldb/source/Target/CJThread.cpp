@@ -688,7 +688,7 @@ bool CJThread::WaitUntilCJThreadScheduled(Target &target, lldb::CJThreadSP selec
       error = Status::FromErrorString("cjthread vanished while stepping instruction");
       return false;
     }
-    
+
     lldb::CJThreadSP cjthread = std::dynamic_pointer_cast<CJThread>(thread);
     if (!cjthread) {
       error = Status::FromErrorString("unexpected thread object occurs in CJThread list");
