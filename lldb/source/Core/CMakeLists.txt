@@ -23,8 +23,14 @@ if (LLDB_ENABLE_CURSES)
   endif()
 endif()
 
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../../utils/demangle)
-link_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../../utils/demangle)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/CangjieDemangle)
+
+set_source_files_properties(
+  CangjieDemangle/CangjieDemangle.cpp
+  CangjieDemangle/DeCompression.cpp
+  CangjieDemangle/Demangler.cpp
+  PROPERTIES COMPILE_DEFINITIONS BUILD_LIB_CANGJIE_DEMANGLE
+)
 
 set(LLDB_DEMANGLE_LIBS)
 if (CMAKE_SYSTEM_NAME MATCHES "Windows")
@@ -37,6 +43,9 @@ add_lldb_library(lldbCore NO_PLUGIN_DEPENDENCIES
   AddressRangeListImpl.cpp
   AddressResolver.cpp
   AddressResolverFileLine.cpp
+  CangjieDemangle/CangjieDemangle.cpp
+  CangjieDemangle/DeCompression.cpp
+  CangjieDemangle/Demangler.cpp
   Communication.cpp
   DataFileCache.cpp
   Debugger.cpp
@@ -96,7 +105,6 @@ add_lldb_library(lldbCore NO_PLUGIN_DEPENDENCIES
     lldbValueObject
     lldbVersion
     ${LLDB_CURSES_LIBS}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../utils/demangle/libcangjie-demangle.a
     ${LLDB_DEMANGLE_LIBS}
 
   CLANG_LIBS

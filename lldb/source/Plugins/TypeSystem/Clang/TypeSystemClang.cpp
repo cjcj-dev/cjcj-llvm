@@ -59,7 +59,10 @@
 #include "Plugins/ExpressionParser/Clang/ClangUtil.h"
 #include "Plugins/ExpressionParser/Clang/ClangUtilityFunction.h"
 #include "lldb/Core/Debugger.h"
+#include "lldb/Host/Config.h"
+#if LLDB_ENABLE_CANGJIE_EXPR
 #include "Plugins/ExpressionParser/Cangjie/CangjieUserExpression.h"
+#endif
 #include "lldb/Core/DumpDataExtractor.h"
 #include "lldb/Core/Module.h"
 #include "lldb/Core/PluginManager.h"
@@ -9691,10 +9694,12 @@ UserExpression *ScratchTypeSystemClang::GetUserExpression(
   TargetSP target_sp = m_target_wp.lock();
   if (!target_sp)
     return nullptr;
+#if LLDB_ENABLE_CANGJIE_EXPR
   if (options.IsCangjieUserExpr()) {
     return new CangjieUserExpression(*target_sp.get(), expr, prefix, language,
                                   desired_type, options, ctx_obj);
   }
+#endif
 
   return new ClangUserExpression(*target_sp.get(), expr, prefix, language,
                                  desired_type, options, ctx_obj);

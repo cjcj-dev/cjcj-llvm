@@ -17,7 +17,7 @@ include_directories(${CANGJIE_ROOT}/include)
 include_directories(${CANGJIE_ROOT}/third_party/flatbuffers/include)
 include_directories(${CANGJIE_ROOT}/build/build/schema)
 
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../../../../utils/demangle)
+include_directories(${LLDB_SOURCE_DIR}/source/Core/CangjieDemangle)
 set_property(SOURCE
   CangjieUserExpression.cpp
   CangjieCompilerInstance.cpp

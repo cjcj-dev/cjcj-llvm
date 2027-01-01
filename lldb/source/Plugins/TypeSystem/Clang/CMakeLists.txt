@@ -1,3 +1,10 @@
+set(LLDB_TYPESYSTEM_CLANG_EXTRA_LIBS)
+if(LLDB_ENABLE_CANGJIE_EXPR)
+  list(APPEND LLDB_TYPESYSTEM_CLANG_EXTRA_LIBS
+    lldbPluginExpressionParserCangjie
+  )
+endif()
+
 add_lldb_library(lldbPluginTypeSystemClang PLUGIN
   TypeSystemClang.cpp
 
@@ -9,7 +16,7 @@ add_lldb_library(lldbPluginTypeSystemClang PLUGIN
     lldbTarget
     lldbUtility
     lldbPluginExpressionParserClang
-    lldbPluginExpressionParserCangjie
+    ${LLDB_TYPESYSTEM_CLANG_EXTRA_LIBS}
     lldbPluginSymbolFileDWARF
     lldbPluginSymbolFilePDB
     lldbPluginObjCRuntime
