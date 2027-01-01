@@ -14,6 +14,7 @@
 #include "Symbols.h"
 
 #include "lld/Common/CommonLinkerContext.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
@@ -557,6 +558,26 @@ Defined *macho::getBodyForThunkFoldedSym(Defined *foldedSym) {
 
   return cast<Defined>(targetSym);
 }
+
+// Each Cangjie function map entry relates the start address of a function to
+// its method descriptor, and so to its stack maps. Identical code need not have
+// the same descriptor (or any), so the runtime could not identify the method of
+// a PC in a folded function. Collect the functions which own an entry.
+static DenseSet<const InputSection *> findCangjieMappedFunctions() {
+  DenseSet<const InputSection *> functions;
+  for (const ConcatInputSection *isec : inputSections) {
+    StringRef name = isec->getName();
+    if ((name != "__cjfuncmap3" && name != "__cjfuncmap") ||
+        isec->shouldOmitFromOutput())
+      continue;
+    for (const Relocation &r : isec->relocs)
+      if (const InputSection *target = r.getReferentInputSection())
+        if (isCodeSection(target))
+          functions.insert(target);
+  }
+  return functions;
+}
+
 void macho::foldIdenticalSections(bool onlyCfStrings) {
   TimeTraceScope timeScope("Fold Identical Code Sections");
   // The ICF equivalence-class segregation algorithm relies on pre-computed
@@ -577,6 +598,9 @@ void macho::foldIdenticalSections(bool onlyCfStrings) {
   uint64_t icfUniqueID = inputSections.size();
   // Reset the thunk counter for each run of ICF.
   icfThunkCounter = 0;
+  DenseSet<const InputSection *> cangjieMappedFunctions;
+  if (!onlyCfStrings)
+    cangjieMappedFunctions = findCangjieMappedFunctions();
   for (ConcatInputSection *isec : inputSections) {
     bool isFoldableWithAddendsRemoved = isCfStringSection(isec) ||
                                         isClassRefsSection(isec) ||
@@ -612,7 +636,8 @@ void macho::foldIdenticalSections(bool onlyCfStrings) {
                       (isCodeSec || isFoldableWithAddendsRemoved ||
                        isGccExceptTabSection(isec)) &&
                       keepUniqueAllowsFolding && !isec->hasAltEntry &&
-                      !isec->shouldOmitFromOutput() && hasFoldableFlags;
+                      !isec->shouldOmitFromOutput() && hasFoldableFlags &&
+                      !cangjieMappedFunctions.contains(isec);
     if (isFoldable) {
       foldable.push_back(isec);
       for (Defined *d : isec->symbols)
