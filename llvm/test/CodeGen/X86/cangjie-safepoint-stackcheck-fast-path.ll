@@ -2,6 +2,8 @@
 ; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-apple-darwin -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,MACHO
 ; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-w64-mingw32 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,WIN
 ; RUN: llc -mtriple=x86_64-unknown-linux-gnu -cj-safepoint-outline -verify-machineinstrs < %s | FileCheck %s --check-prefix=OUTLINE
+; RUN: llc -mtriple=x86_64-unknown-linux-gnu -code-model=large -cj-safepoint-outline -verify-machineinstrs < %s | FileCheck %s --check-prefixes=LARGE,OUTLINE
+; RUN: llc -mtriple=x86_64-unknown-linux-gnu -code-model=large -relocation-model=pic -verify-machineinstrs < %s | FileCheck %s --check-prefix=PIC
 ; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-unknown-linux-gnu -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
 ; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-apple-darwin -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
 ; RUN: llc -cangjie-stack-check-size=0 -mtriple=x86_64-w64-mingw32 -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=OBJ
@@ -40,11 +42,20 @@ declare token @llvm.experimental.gc.statepoint.p0(i64 immarg, i32 immarg, ptr, i
 ; CHECK-NEXT:  {{.*tmp[0-9]+}}:
 ; CHECK-NEXT:    jmp
 
+; LARGE-LABEL: address:
+; LARGE:         movabsq $CJ_MCC_HandleSafepoint, %rax
 ; OUTLINE-LABEL: .LCJ_Safepoint_Stub:
 ; OUTLINE-NOT:     testq
 ; OUTLINE:         testb $1, 48(%r15)
 ; OUTLINE-NEXT:    jne
 ; OUTLINE-NEXT:    retq
+
+; An inline poll uses the stub slot on the slow path only. Loading the
+; runtime function address through the GOT before the poll is incorrect.
+; PIC-LABEL: stack_and_poll:
+; PIC-NOT:     _GLOBAL_OFFSET_TABLE_
+; PIC:         testb $1, 48(%r15)
+; PIC:         callq *CJ_MCC_HandleSafepoint.CJStubGV(%rip)
 
 ; OBJ-LABEL: <{{_?}}stack_and_poll>:
 ; OBJ:         cmpq {{.*}}(%r15), %rsp
@@ -56,6 +67,11 @@ entry:
   %sc = call cangjiegccc token (i64, i32, ptr, i32, i32, ...) @llvm.cj.gc.statepoint(i64 5, i32 0, ptr elementtype(void ()) @CJ_MCC_StackCheck, i32 0, i32 0)
   %sp = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 3, i32 0, ptr elementtype(void ()) @CJ_MCC_HandleSafepoint, i32 0, i32 0, i32 0, i32 0)
   ret void
+}
+
+; Unlike a poll, a real address use must materialize the handler.
+define ptr @address() {
+  ret ptr @CJ_MCC_HandleSafepoint
 }
 
 !llvm.module.flags = !{!0}

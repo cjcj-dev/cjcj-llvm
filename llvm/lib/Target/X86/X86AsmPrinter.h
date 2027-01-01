@@ -215,6 +215,7 @@ public:
   }
   void emitGetCJTLSData(int64_t Offset);
   void emitCJSafepointOutlineStub() override;
+  void emitCJSafepointHandlerCall(bool IsTailCall);
 
 private:
   void emitCangjieCallStubInstImpl(const MachineInstr *, const Function *, const MachineOperand &, unsigned) override;

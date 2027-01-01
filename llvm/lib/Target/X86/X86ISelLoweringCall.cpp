@@ -21,6 +21,7 @@
 #include "X86TargetMachine.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/ObjCARCUtil.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/MachineJumpTableInfo.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
@@ -2604,7 +2605,13 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   bool IsImpCall = false;
   bool IsCFGuardCall = false;
-  if (DAG.getTarget().getCodeModel() == CodeModel::Large) {
+  // AsmPrinter expands these calls in place. Keep the symbol on the call
+  // even when a real callee would have to go through a register or the GOT.
+  auto *GA = dyn_cast<GlobalAddressSDNode>(Callee);
+  const auto *Fn = GA ? dyn_cast<Function>(GA->getGlobal()) : nullptr;
+  if (Fn && isCangjieInlineCheck(MF.getFunction(), *Fn)) {
+    Callee = DAG.getTargetGlobalAddress(Fn, dl, Callee.getValueType());
+  } else if (DAG.getTarget().getCodeModel() == CodeModel::Large) {
     assert(Is64Bit && "Large code model is only legal in 64-bit mode.");
     // In the 64-bit large code model, we have to make all calls
     // through a register, since the call instruction's 32-bit

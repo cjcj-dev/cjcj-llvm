@@ -4041,6 +4041,35 @@ static void lowerCJMaybeLocalWriteStruct(CallInst &Call,
   Call.eraseFromParent();
 }
 
+// Only the machine expansion references the poll slot. GlobalDCE can remove
+// it before codegen, including when the input already contains the stub.
+static bool ensureSafepointSlot(Module &M) {
+  Function *Handler = M.getFunction("CJ_MCC_HandleSafepoint");
+  constexpr StringRef SlotName = "CJ_MCC_HandleSafepoint.CJStubGV";
+  if (!Handler || M.getGlobalVariable(SlotName, true))
+    return false;
+  const Triple &TT = M.getTargetTriple();
+  if (TT.getArch() != Triple::x86_64 && !TT.isAArch64())
+    return false;
+  bool Needed = llvm::any_of(Handler->users(), [Handler](User *U) {
+    if (auto *SP = dyn_cast<GCStatepointInst>(U))
+      return SP->getActualCalledFunction() == Handler &&
+             SP->getFunction()->hasCangjieGC() &&
+             (EnableSafepointOutline ||
+              SP->getID() == Cangjie::CJStatepointID::Safepoint);
+    auto *CB = dyn_cast<CallBase>(U);
+    return CB && CB->getCalledFunction() == Handler &&
+           CB->getFunction()->isCangjieSafepointStub();
+  });
+  if (!Needed)
+    return false;
+  auto *Slot = new GlobalVariable(M, Handler->getType(), false,
+                                  GlobalValue::InternalLinkage, Handler,
+                                  SlotName);
+  Slot->addAttribute("cj-native");
+  return true;
+}
+
 /// CJBarrierLowering - This pass rewrites calls to the llvm.gcread or
 /// llvm.gcwrite intrinsics, replacing them with simple loads and stores as
 /// directed by the GCStrategy. It also performs automatic root initialization
@@ -4075,7 +4104,7 @@ public:
   bool doInitialization(Module &M) override {
     CachedHelperModule = &M;
     StoreBarrierMediumSlowHelper = nullptr;
-    return false;
+    return ensureSafepointSlot(M);
   }
   bool doFinalization(Module &M) override {
     if (CachedHelperModule == &M) {
@@ -4799,7 +4828,6 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   Changed |= scalarizeManagedAS1VectorAccesses(F);
   Changed |= materializeManagedAS1Barriers(F);
 
-  const Triple TT(F.getParent()->getTargetTriple());
   // The fast paths access both TLS fields and colored reference slots as
   // 64-bit words. A 64-bit ISA can still use an ILP32 data layout (x32).
   const DataLayout &DL = F.getDataLayout();
@@ -4828,7 +4856,8 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   if (UseTaggedPointer)
     analyzeDominatingBarriers(F);
 
-  if (!Safepoints.empty() && !TT.isARM())
+  const Triple &TT = F.getParent()->getTargetTriple();
+  if (!Safepoints.empty() && (TT.getArch() == Triple::x86_64 || TT.isAArch64()))
     Changed |= combineSafepointStub(F.getParent(), Safepoints);
 
   // Independent of barrier set: bare CreateMemMove has no CJ barrier intrinsic.

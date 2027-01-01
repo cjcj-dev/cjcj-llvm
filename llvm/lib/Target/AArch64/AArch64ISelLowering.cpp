@@ -10175,18 +10175,22 @@ static bool shouldLowerTailCallStackArg(const MachineFunction &MF,
   return true;
 }
 
-// Large Mach-O calls normally go through the GOT. Keep the callee symbol
-// visible until AsmPrinter can expand the call and emit its own GOT loads.
+// Inline checks need a visible callee even for nonlazybind. Large Mach-O
+// calls also need their symbols so AsmPrinter can emit its own GOT loads.
 bool AArch64TargetLowering::shouldKeepCangjieCallDirect(
     const Value *Callee, const Function &Caller) const {
+  const auto *F = dyn_cast_or_null<Function>(Callee);
+  if (!F)
+    return false;
+  if (isCangjieInlineCheck(Caller, *F))
+    return true;
   if (getTargetMachine().getCodeModel() != CodeModel::Large ||
       !Subtarget->isTargetMachO())
     return false;
-  const auto *F = dyn_cast_or_null<Function>(Callee);
-  return F && (F->isCangjieSafepointStub() || F->isCangjieSafePoint() ||
-               F->isCangjieStackCheck() || F->isCangjieThrowException() ||
-               F->getName() == "CJ_MRT_PreInitializePackage" ||
-               F->isCangjieNativeStub(Caller));
+  return F->isCangjieSafepointStub() || F->isCangjieSafePoint() ||
+         F->isCangjieThrowException() ||
+         F->getName() == "CJ_MRT_PreInitializePackage" ||
+         F->isCangjieNativeStub(Caller);
 }
 
 /// LowerCall - Lower a call to a callseq_start + CALL + callseq_end chain,

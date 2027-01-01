@@ -3209,6 +3209,11 @@ bool X86FastISel::fastLowerCall(CallLoweringInfo &CLI) {
   bool Is64Bit        = Subtarget->is64Bit();
   bool IsWin64        = Subtarget->isCallingConvWin64(CC);
 
+  // Let DAG ISel keep inline checks direct even for nonlazybind callees.
+  if (const auto *F = dyn_cast_or_null<Function>(Callee);
+      F && isCangjieInlineCheck(MF->getFunction(), *F))
+    return false;
+
   // If the return type is illegal, check if the ABI requires a type conversion
   // that FastISel cannot handle. Fall back to DAG ISel in such cases.
   // For example, bfloat is returned as f16 in XMM0, however FastISel would

@@ -116,6 +116,10 @@ LLVM_ABI ISD::CondCode getICmpCondCode(ICmpInst::Predicate Pred);
 /// corresponding to the given ISD integer condition code.
 LLVM_ABI ICmpInst::Predicate getICmpCondCode(ISD::CondCode Pred);
 
+/// Does AsmPrinter expand this direct call into an inline Cangjie check?
+LLVM_ABI bool isCangjieInlineCheck(const Function &Caller,
+                                  const Function &Callee);
+
 /// Test if the given instruction is in a position to be optimized
 /// with a tail-call. This roughly means that it's in a block with
 /// a return and there's nothing that needs to be scheduled

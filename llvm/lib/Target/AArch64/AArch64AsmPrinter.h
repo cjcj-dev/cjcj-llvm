@@ -418,9 +418,10 @@ public:
   void emitCJReturnPollSlowPath(MCSymbol *);
   void emitCJSafepointInlineCheck(const MachineInstr &);
   void emitSafepoint(const MachineInstr &);
+  void emitCJSafepointHandlerLoad();
   void emitAddSP(unsigned);
   void emitSubSP(unsigned);
-  int emitStackOverflowCall(const MachineInstr &);
+  void emitStackOverflowCall(const MachineInstr &);
   void emitCangjieRuntimeCall(MCSymbol *, bool = false);
   void extendStackAndInsertFFIInfoForJmp(const MCOperand &, const MCOperand &,
                                          unsigned);

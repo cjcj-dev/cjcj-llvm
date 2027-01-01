@@ -837,24 +837,12 @@ static void emitX86Nops(MCStreamer &OS, unsigned NumBytes,
 // callq *CJ_MCC_HandleSafepoint.CJStubGV(%rip)
 // jmp   Label1
 int X86AsmPrinter::emitCJSafepointInlineCall(unsigned Index) {
-  auto *AddrGV = MF->getFunction().getParent()->getGlobalVariable(
-      "CJ_MCC_HandleSafepoint.CJStubGV", true);
-  MachineOperand MOAddr = MachineOperand::CreateGA(AddrGV, 0);
-  X86MCInstLower MCInstLowering(*MF, *this);
-  const MCSymbolRefExpr *Sym = MCSymbolRefExpr::create(
-      MCInstLowering.GetSymbolFromOperand(MOAddr), OutStreamer->getContext());
   auto SS = SafepointStackMap[Index];
   MCSymbol *MILabel = std::get<1>(SS);
   MCSymbol *MILabel1 = std::get<2>(SS);
   OutStreamer->emitLabel(MILabel);
 
-  MCInst CallSafepointInst = MCInstBuilder(X86::CALL64m)
-                                 .addReg(X86::RIP)
-                                 .addImm(1)
-                                 .addReg(0)
-                                 .addExpr(Sym)
-                                 .addReg(0);
-  OutStreamer->emitInstruction(CallSafepointInst, getSubtargetInfo());
+  emitCJSafepointHandlerCall(/*IsTailCall=*/false);
   SM.recordCJStackMap(*std::get<0>(SS), true);
 
   const MCSymbolRefExpr *MILabelExpr =
@@ -2703,21 +2691,6 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
     }
     return;
   }
-  case X86::MOV64ri: {
-    const MachineOperand &MOSym = MI->getOperand(1);
-    if (!MOSym.isGlobal())
-      break;
-
-    const auto *Callee = dyn_cast<const Function>(MOSym.getGlobal());
-    if (Callee == nullptr)
-      break;
-
-    if (Callee->isCangjieStackCheck() || Callee->isCangjieSafePoint()) {
-      return;
-    }
-    break;
-  }
-
   case X86::ADD32ri: {
     // Lower the MO_GOT_ABSOLUTE_ADDRESS form of ADD32ri.
     if (MI->getOperand(2).getTargetFlags() != X86II::MO_GOT_ABSOLUTE_ADDRESS)

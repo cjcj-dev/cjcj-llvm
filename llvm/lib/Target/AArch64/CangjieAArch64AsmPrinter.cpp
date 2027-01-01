@@ -190,42 +190,26 @@ void AArch64AsmPrinter::emitCangjieRuntimeCall(MCSymbol *Sym, bool IsTailCall) {
 // Ltemp
 //  sub sp, sp, #AddSize
 // <<<<<<<<<<<<<<<<<<<<<<< enable stackgrow
-int AArch64AsmPrinter::emitStackOverflowCall(const MachineInstr &MI) {
+void AArch64AsmPrinter::emitStackOverflowCall(const MachineInstr &MI) {
   using namespace AArch64;
   unsigned FrameSize = calculateFrameSize(MF, MI);
   unsigned AddSize = MI.peekCJStackSize();
   emitAddSP(AddSize);
 
-  MCContext &Ctx = MF->getContext();
   unsigned LeftSize = FrameSize - AddSize;
-  if (!EnableStackGrow) { // stack overflow
-    MCInst Mov = MCInstBuilder(MOVZXi).addReg(X0).addImm(LeftSize).addImm(0);
-    MCSymbol *Sym = nullptr;
-    if (MF->getTarget().getTargetTriple().isOSBinFormatMachO()) {
-      Sym = Ctx.getOrCreateSymbol("_CJ_MCC_ThrowStackOverflowError");
-    } else {
-      Sym = Ctx.getOrCreateSymbol("CJ_MCC_ThrowStackOverflowError");
-    }
-    EmitToStreamer(*OutStreamer, Mov);
-    emitCangjieRuntimeCall(Sym);
+  Register SizeReg = EnableStackGrow ? X9 : X0;
+  emitMOVZ(SizeReg, LeftSize & 0xffff, 0);
+  if (unsigned Hi = LeftSize >> 16)
+    emitMOVK(SizeReg, Hi, 16);
+  const char *Handler = EnableStackGrow ? "CJ_MCC_StackGrowStub"
+                                       : "CJ_MCC_ThrowStackOverflowError";
+  emitCangjieRuntimeCall(GetExternalSymbolSymbol(Handler));
+  if (!EnableStackGrow) {
     SM.recordCJEmptyStackMap(MI);
-    return 3; // 3: instruction nums.
-  } else {    // stack grow
-    MCInst MovX9 = MCInstBuilder(MOVZXi).addReg(X9).addImm(LeftSize).addImm(0);
-    MCSymbol *Sym = nullptr;
-    if (MF->getTarget().getTargetTriple().isOSBinFormatMachO()) {
-      Sym = Ctx.getOrCreateSymbol("_CJ_MCC_StackGrowStub");
-    } else {
-      Sym = Ctx.getOrCreateSymbol("CJ_MCC_StackGrowStub");
-    }
-    EmitToStreamer(*OutStreamer, MovX9);
-    emitCangjieRuntimeCall(Sym);
-    SM.recordCJStackMap(MI, true);
-
-    // revert sp
-    emitSubSP(AddSize);
-    return 6; // 6: instruction nums.
+    return;
   }
+  SM.recordCJStackMap(MI, true);
+  emitSubSP(AddSize);
 }
 
 // ldr x9, [x28, #tlsOffset]
@@ -711,8 +695,11 @@ void AArch64AsmPrinter::emitCJReturnPollSlowPath(MCSymbol *PC) {
         AArch64::S_GOT | AArch64::S_PAGEOFF | AArch64::S_NC, OutContext);
   }
   EmitToStreamer(*OutStreamer, MCInstBuilder(ADRP).addReg(X9).addExpr(PageE));
-  EmitToStreamer(*OutStreamer, MCInstBuilder(LDRXui)
-      .addReg(X9).addReg(X9).addExpr(OffE));
+  bool ILP32 = STI->isTargetILP32();
+  EmitToStreamer(*OutStreamer, MCInstBuilder(ILP32 ? LDRWui : LDRXui)
+                                   .addReg(ILP32 ? W9 : X9)
+                                   .addReg(X9)
+                                   .addExpr(OffE));
   MCSymbol *FunctionBegin = getFunctionBegin();
   if (!FunctionBegin)
     FunctionBegin = CurrentFnSym;
@@ -771,8 +758,7 @@ int AArch64AsmPrinter::emitCJSafepointInlineCall(unsigned Index) {
 
 //  adrp  x9, CJ_MCC_HandleSafepoint.CJStubGV
 //  ldr x9, [x9, :lo12:CJ_MCC_HandleSafepoint.CJStubGV]
-//  blr x9
-void AArch64AsmPrinter::emitSafepoint(const MachineInstr &MI) {
+void AArch64AsmPrinter::emitCJSafepointHandlerLoad() {
   using namespace AArch64;
 
   auto *AddrGV = MF->getFunction().getParent()->getGlobalVariable(
@@ -785,14 +771,17 @@ void AArch64AsmPrinter::emitSafepoint(const MachineInstr &MI) {
   MCInst Adrp = MCInstBuilder(ADRP).addReg(X9).addOperand(SymOriAddr);
   EmitToStreamer(*OutStreamer, Adrp);
 
-  MCInst Ldr = MCInstBuilder(LDRXui)
+  bool ILP32 = STI->isTargetILP32();
+  MCInst Ldr = MCInstBuilder(ILP32 ? LDRWui : LDRXui)
+                   .addReg(ILP32 ? W9 : X9)
                    .addReg(X9)
-                   .addReg(X9)
-                   .addOperand(SymOriAddrLo12)
-                   .addImm(0);
+                   .addOperand(SymOriAddrLo12);
   EmitToStreamer(*OutStreamer, Ldr);
+}
 
-  MCInst CallReg = MCInstBuilder(BLR).addReg(X9);
+void AArch64AsmPrinter::emitSafepoint(const MachineInstr &MI) {
+  emitCJSafepointHandlerLoad();
+  MCInst CallReg = MCInstBuilder(AArch64::BLR).addReg(AArch64::X9);
   EmitToStreamer(*OutStreamer, CallReg);
   SM.recordCJStackMap(MI, true);
 }
@@ -804,46 +793,23 @@ void AArch64AsmPrinter::emitCJSafepointOutlineStub() {
                     .addImm(getSafepointCheckAddrOffsetInCJTLS() / 8);
   MCSymbol *Label = OutContext.createTempSymbol();
   auto &STI = getSubtargetInfo();
-  auto &TT = STI.getTargetTriple();
-  if (!TT.isOSBinFormatELF() && !TT.isOSBinFormatMachO())
-    report_fatal_error("Unsupport target");
-  StringRef Name = TT.isOSBinFormatELF() ? "CJ_MCC_HandleSafepoint.CJStubGV"
-                                         : "_CJ_MCC_HandleSafepoint.CJStubGV";
-  MCSymbol *StubGV = OutContext.getOrCreateSymbol(Name);
-  MCOperand SymOriAddr;
-  MCInstLowering.lowerOperand(MachineOperand(MachineOperand::CreateMCSymbol(
-                                  StubGV, AArch64II::MO_PAGE)),
-                              SymOriAddr);
-  MCOperand SymOriAddrLo12;
-  MCInstLowering.lowerOperand(
-      MachineOperand(MachineOperand::CreateMCSymbol(
-          StubGV, AArch64II::MO_PAGEOFF | AArch64II::MO_NC)),
-      SymOriAddrLo12);
-  MCInst ADRP =
-      MCInstBuilder(AArch64::ADRP).addReg(AArch64::X9).addOperand(SymOriAddr);
   MCInst TBNZ = MCInstBuilder(AArch64::TBNZW)
                     .addReg(AArch64::W9)
                     .addImm(0)
                     .addExpr(MCSymbolRefExpr::create(Label, OutContext));
-  MCInst LDR1 = MCInstBuilder(AArch64::LDRXui)
-                    .addReg(AArch64::X9)
-                    .addReg(AArch64::X9)
-                    .addOperand(SymOriAddrLo12)
-                    .addImm(0);
   MCInst BR = MCInstBuilder(AArch64::BR).addReg(AArch64::X9);
   MCInst RET = MCInstBuilder(AArch64::RET).addReg(AArch64::LR);
-  //   ldr x9, [x9, SafepollingAddrOffsetInCJTLS]
+  //   ldr x9, [x28, SafepollingAddrOffsetInCJTLS]
   //   tbnz    w9, #0, .Ltmp0
   //   ret
   // .Ltmp0:
   //   adrp    x9, CJ_MCC_HandleSafepoint.CJStubGV
-  //   ldr x0, [x9, :lo12:CJ_MCC_HandleSafepoint.StubGV]
-  //   br  x0
+  //   ldr x9, [x9, :lo12:CJ_MCC_HandleSafepoint.CJStubGV]
+  //   br  x9
   OutStreamer->emitInstruction(LDR0, STI);
   OutStreamer->emitInstruction(TBNZ, STI);
   OutStreamer->emitInstruction(RET, STI);
   OutStreamer->emitLabel(Label);
-  OutStreamer->emitInstruction(ADRP, STI);
-  OutStreamer->emitInstruction(LDR1, STI);
+  emitCJSafepointHandlerLoad();
   OutStreamer->emitInstruction(BR, STI);
 }

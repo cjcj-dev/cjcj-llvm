@@ -83,6 +83,9 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
   // emitCangjieRuntimeCall uses ADRP+LDR+BLR/BR for large Mach-O only.
   const unsigned GotExtra =
       TM.getCodeModel() == CodeModel::Large && TT.isOSBinFormatMachO() ? 8 : 0;
+  // LDR, CMP, B.hi, MOVZ, optional MOVK and BL. A prologue check may
+  // additionally need up to four instructions per SP adjustment.
+  const unsigned StackCheckSize = 24 + GotExtra;
   if (MI.getOpcode() == TargetOpcode::STATEPOINT ||
       MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL) {
     StatepointOpers SO(&MI);
@@ -95,7 +98,7 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
       if (SO.getID() == Cangjie::CJStatepointID::NewArrayFast)
         return 44; // 11 instructions for direct TLAB array path
       if (SO.getID() == Cangjie::CJStatepointID::StackCheck)
-        return 20 + (EnableStackGrow ? 32 : 16) + GotExtra;
+        return StackCheckSize + (EnableStackGrow ? 32 : 16);
     }
     if (SO.getNumPatchBytes())
       return 0;
@@ -108,6 +111,8 @@ static unsigned getCangjieSpecificCallInstSizeInBytes(const MachineInstr &MI) {
   const auto *Callee = dyn_cast<const Function>(MOSym->getGlobal());
   if (!Callee)
     return 0;
+  if (Callee->isCangjieStackCheck())
+    return StackCheckSize;
   if (Callee->getName() == "CJ_MCC_NewObject") {
     if (MI.getOpcode() == AArch64::TCRETURNdi ||
         MI.getOpcode() == TargetOpcode::STATEPOINT_TAIL_CALL)

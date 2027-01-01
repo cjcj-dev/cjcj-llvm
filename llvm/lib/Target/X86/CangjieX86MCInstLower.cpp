@@ -360,12 +360,27 @@ void X86AsmPrinter::emitCJSafepointInlineCheck(const MachineInstr &MI) {
   SafepointStackMap.push_back(std::make_tuple(&MI, MILabel, MILabel1));
 }
 
+void X86AsmPrinter::emitCJSafepointHandlerCall(bool IsTailCall) {
+  const auto *Slot = MF->getFunction().getParent()->getGlobalVariable(
+      "CJ_MCC_HandleSafepoint.CJStubGV", true);
+  const MCExpr *Addr = MCSymbolRefExpr::create(getSymbol(Slot), OutContext);
+  // CALL64m/JMP64m always read eight bytes. Zero-extend x32 code pointers
+  // in the call-clobbered scratch register instead.
+  bool X32 = Subtarget->isTarget64BitILP32();
+  MCInstBuilder Access(X32 ? X86::MOV32rm
+                           : (IsTailCall ? X86::JMP64m : X86::CALL64m));
+  if (X32)
+    Access.addReg(X86::R11D);
+  Access.addReg(X86::RIP).addImm(1).addReg(0).addExpr(Addr).addReg(0);
+  EmitToStreamer(*OutStreamer, Access);
+  if (X32)
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(IsTailCall ? X86::JMP64r : X86::CALL64r)
+                       .addReg(X86::R11));
+}
+
 void X86AsmPrinter::emitCJSafepointOutlineStub() {
   MCSymbol *Label = OutContext.createTempSymbol();
-  StringRef Name = getSubtargetInfo().getTargetTriple().isOSBinFormatMachO()
-                       ? "_CJ_MCC_HandleSafepoint.CJStubGV"
-                       : "CJ_MCC_HandleSafepoint.CJStubGV";
-  MCSymbol *StubGV = OutContext.getOrCreateSymbol(Name);
   MCInst CMP = MCInstBuilder(X86::TEST8mi)
                    .addReg(X86::R15)
                    .addImm(1)
@@ -376,12 +391,6 @@ void X86AsmPrinter::emitCJSafepointOutlineStub() {
   MCInst JNE = MCInstBuilder(X86::JCC_1)
                    .addExpr(MCSymbolRefExpr::create(Label, OutContext))
                    .addImm(X86::COND_NE);
-  MCInst JMP = MCInstBuilder(X86::JMP64m)
-                   .addReg(X86::RIP)
-                   .addImm(1)
-                   .addReg(0)
-                   .addExpr(MCSymbolRefExpr::create(StubGV, OutContext))
-                   .addReg(0);
   MCInst RET = MCInstBuilder(X86::RET64);
   auto &STI = getSubtargetInfo();
   //   testb   $1, SafePollingAddrOffsetInCJTLS(%r15)
@@ -393,7 +402,7 @@ void X86AsmPrinter::emitCJSafepointOutlineStub() {
   OutStreamer->emitInstruction(JNE, STI);
   OutStreamer->emitInstruction(RET, STI);
   OutStreamer->emitLabel(Label);
-  OutStreamer->emitInstruction(JMP, STI);
+  emitCJSafepointHandlerCall(/*IsTailCall=*/true);
 }
 
 void X86AsmPrinter::emitGetCJThreadId(const MachineInstr &MI) {

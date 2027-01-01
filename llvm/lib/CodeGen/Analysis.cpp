@@ -530,6 +530,14 @@ static bool nextRealType(SmallVectorImpl<Type *> &SubTypes,
 }
 
 
+bool llvm::isCangjieInlineCheck(const Function &Caller, const Function &Callee) {
+  if (!Callee.isCangjieStackCheck() &&
+      !(Callee.isCangjieSafePoint() && Caller.isCangjieSafepointStub()))
+    return false;
+  const Triple &TT = Caller.getParent()->getTargetTriple();
+  return TT.getArch() == Triple::x86_64 || TT.isAArch64();
+}
+
 /// Test if the given instruction is in a position to be optimized
 /// with a tail-call. This roughly means that it's in a block with
 /// a return and there's nothing that needs to be scheduled
@@ -538,6 +546,12 @@ static bool nextRealType(SmallVectorImpl<Type *> &SubTypes,
 /// This function only tests target-independent requirements.
 bool llvm::isInTailCallPosition(const CallBase &Call, const TargetMachine &TM,
                                 bool ReturnsFirstArg) {
+  // A Cangjie stack check falls through to the caller's epilogue. It cannot
+  // replace the return, even when it is the last operation in the block.
+  if (const Function *F = Call.getCalledFunction();
+      F && isCangjieInlineCheck(*Call.getFunction(), *F))
+    return false;
+
   const BasicBlock *ExitBB = Call.getParent();
   const Instruction *Term = ExitBB->getTerminator();
   const ReturnInst *Ret = dyn_cast<ReturnInst>(Term);

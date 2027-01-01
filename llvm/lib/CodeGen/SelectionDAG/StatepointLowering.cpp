@@ -1025,11 +1025,13 @@ SDValue SelectionDAGBuilder::LowerAsSTATEPOINT(
 
   // Add call target
   SDValue CallTarget = CallNode->getOperand(1);
-  // The stack check is expanded inline and never calls its target. A target
-  // materialized in a register (e.g. by the large code model) would tie the
-  // check to an instruction that must not precede it in the prologue.
+  // Inline checks never call their IR target. Materializing its address can
+  // introduce a GOT load before a poll or a dependency in the prologue.
   if (const Function *Callee = SI.ActualCalledFunction;
-      Callee && Callee->isCangjieStackCheck())
+      Callee && (Callee->isCangjieStackCheck() ||
+                 (DAG.getMachineFunction().getFunction().hasCangjieGC() &&
+                  !EnableSafepointOutline &&
+                  SI.ID == Cangjie::CJStatepointID::Safepoint)))
     CallTarget = DAG.getTargetGlobalAddress(Callee, getCurSDLoc(),
                                             CallTarget.getValueType());
   Ops.push_back(CallTarget);
@@ -1348,7 +1350,12 @@ SelectionDAGBuilder::LowerStatepoint(const GCStatepointInst &I,
   SI.EHPadBB = EHPadBB;
   SI.ActualCalledFunction = I.getActualCalledFunction();
   const Triple &TT = DAG.getTarget().getTargetTriple();
-  SI.IsTailCall = I.isTailCall() && I.getNumPatchBytes() == 0 &&
+  // Inline checks resume in this frame, including after a slow-path call.
+  bool InlineCheck = I.getFunction()->hasCangjieGC() &&
+                     (SI.ID == Cangjie::CJStatepointID::StackCheck ||
+                      (!EnableSafepointOutline &&
+                       SI.ID == Cangjie::CJStatepointID::Safepoint));
+  SI.IsTailCall = !InlineCheck && I.isTailCall() && I.getNumPatchBytes() == 0 &&
                   (TT.isAArch64() || TT.isX86()) &&
                   !needToDisableTailCall(I, DAG.getTargetLoweringInfo(),
                                          I.isMustTailCall()) &&
