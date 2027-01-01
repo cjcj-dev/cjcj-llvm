@@ -535,8 +535,7 @@ public:
       : M(M), C(M.getContext()), GCInfo(GCInfo) {
     GCPtr = PointerType::get(Type::getInt8Ty(C), 1);
     I8Ptr = PointerType::get(Type::getInt8Ty(C), 0);
-    I64 = Type::getInt64Ty(C);
-    I32 = Type::getInt32Ty(C);
+    SizeTy = M.getDataLayout().getIntPtrType(C);
   }
 
   ~BarrierMaker() = default;
@@ -553,8 +552,7 @@ public:
       IRBuilder<> Builder(II);
       // Payload layout sizes are i32; the runtime consumes size_t.
       Value *Size = Builder.CreateZExtOrTrunc(
-          II->getArgOperand(2), M.getDataLayout().getIntPtrType(C),
-          "payload.size");
+          II->getArgOperand(2), SizeTy, "payload.size");
       replaceCallInst(Callee,
                       {II->getArgOperand(0), II->getArgOperand(1), Size}, II);
       break;
@@ -648,8 +646,7 @@ private:
   DenseMap<StringRef, Function *> RTFuncMap;
   Type *GCPtr;
   Type *I8Ptr;
-  Type *I64;
-  Type *I32;
+  Type *SizeTy;
 
   StringRef getRuntimeFuncName(IntrinsicInst *II) {
     Intrinsic::ID IID = II->getIntrinsicID();
@@ -670,14 +667,12 @@ private:
       return Itr->second;
     // add dstLen to runtime API
     FunctionType *FuncType = nullptr;
-    const Triple TT(II->getModule()->getTargetTriple());
-    auto isARM = TT.isArch32Bit();
     switch (II->getIntrinsicID()) {
     case Intrinsic::cj_gcwrite_generic_payload:
     case Intrinsic::cj_gcread_generic_payload:
       FuncType = FunctionType::get(Type::getVoidTy(C),
           {II->getArgOperand(0)->getType(), II->getArgOperand(1)->getType(),
-           M.getDataLayout().getIntPtrType(C)}, false);
+           SizeTy}, false);
       break;
     case Intrinsic::cj_gcwrite_ref:
       FuncType = FunctionType::get(Type::getVoidTy(C),
@@ -685,33 +680,25 @@ private:
            II->getArgOperand(2)->getType()}, false);
       break;
     case Intrinsic::cj_gcwrite_struct: {
-      Type *ParamType[6] = {GCPtr, GCPtr, I64, GCPtr, I64, I8Ptr};
-      if (isARM)
-        ParamType[2] = ParamType[4] = I32;
+      Type *ParamType[6] = {GCPtr, GCPtr, SizeTy, GCPtr, SizeTy, I8Ptr};
       FuncType = FunctionType::get(Type::getVoidTy(C), ParamType, false);
       break;
     }
     case Intrinsic::cj_gcread_struct: {
-      Type *ParamType[5] = {I8Ptr, GCPtr, GCPtr, I64, I8Ptr};
-      if (isARM)
-        ParamType[3] = I32;
+      Type *ParamType[5] = {I8Ptr, GCPtr, GCPtr, SizeTy, I8Ptr};
       FuncType = FunctionType::get(Type::getVoidTy(C), ParamType, false);
       break;
     }
     case Intrinsic::cj_gcread_static_struct:
     case Intrinsic::cj_gcwrite_static_struct: {
-      Type *ParamType[5] = {I8Ptr, I64, I8Ptr, I64, I8Ptr};
-      if (isARM)
-        ParamType[1] = ParamType[3] = I32;
+      Type *ParamType[5] = {I8Ptr, SizeTy, I8Ptr, SizeTy, I8Ptr};
       FuncType = FunctionType::get(Type::getVoidTy(C), ParamType, false);
       break;
     }
     case Intrinsic::cj_array_copy_ref:
     case Intrinsic::cj_array_copy_struct:
     case Intrinsic::cj_array_copy_generic: {
-      Type *ParamType[6] = {GCPtr, GCPtr, I64, GCPtr, GCPtr, I64};
-      if (isARM)
-        ParamType[2] = ParamType[5] = I32;
+      Type *ParamType[6] = {GCPtr, GCPtr, SizeTy, GCPtr, GCPtr, SizeTy};
       FuncType = FunctionType::get(Type::getVoidTy(C), ParamType, false);
       break;
     }
@@ -4813,8 +4800,12 @@ bool CJBarrierLowering::runOnFunction(Function &F) {
   Changed |= materializeManagedAS1Barriers(F);
 
   const Triple TT(F.getParent()->getTargetTriple());
-  const bool UseTaggedPointer =
-      EnableTaggedPointer && !TT.isArch32Bit() && !CangjieJIT;
+  // The fast paths access both TLS fields and colored reference slots as
+  // 64-bit words. A 64-bit ISA can still use an ILP32 data layout (x32).
+  const DataLayout &DL = F.getDataLayout();
+  const bool UseTaggedPointer = EnableTaggedPointer && !CangjieJIT &&
+                                DL.getPointerSize() == 8 &&
+                                DL.getPointerSize(1) == 8;
 
   CJStructTypeGCInfo GCInfo(*F.getParent());
   SetVector<CallInst *> Barriers;

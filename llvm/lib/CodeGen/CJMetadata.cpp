@@ -129,7 +129,7 @@ void processAggregateTypeOffsets(Type *Ty, SmallVectorImpl<uint64_t> &Refs,
                                  uint64_t BaseOff) {
   if (auto *PT = dyn_cast<PointerType>(Ty)) {
     if (*GS->isGCManagedPointer(PT)) {
-      unsigned PtrSize = DL.getPointerSize();
+      unsigned PtrSize = DL.getPointerSize(PT->getAddressSpace());
       if (BaseOff % PtrSize != 0)
         report_fatal_error(
             "Cangjie GC global root offset must be pointer-size aligned");
@@ -164,7 +164,7 @@ void processAggregateTypeOffsets(Type *Ty, SmallVectorImpl<uint64_t> &Refs,
           report_fatal_error(
               "Scalable vector of GC pointers is unsupported in Cangjie GC "
               "global roots");
-        unsigned PtrSize = DL.getPointerSize();
+        unsigned PtrSize = DL.getPointerSize(PT->getAddressSpace());
         uint64_t ElementSize = DL.getTypeAllocSize(ElementType).getFixedValue();
         for (unsigned I = 0, E = FVT->getNumElements(); I < E; ++I) {
           uint64_t Off = BaseOff + I * ElementSize;
@@ -207,7 +207,7 @@ void CJMetadataInfo::init() {
   StrPoolDictOffsetsSym = Context.getOrCreateSymbol(".Lstr_pool_dict_offsets");
   StrPoolIdx = 0;
   NextUniqueSecID = 1;
-  FuncPtrSize = (SM.isARM() || AP.TM.getTargetTriple().isArch32Bit()) ? 4 : 8; // method pc size, arm: 4 byte, other: 8 byte
+  FuncPtrSize = AP.TM.getProgramPointerSize();
 }
 
 void CJMetadataInfo::recordKlass(const GlobalVariable *GV) {

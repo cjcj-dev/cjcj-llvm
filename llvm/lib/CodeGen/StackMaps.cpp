@@ -372,8 +372,8 @@ static unsigned getDwarfRegNum(unsigned Reg, const TargetRegisterInfo *TRI) {
 }
 
 // Cangjie stack offsets and root locations use the same target word size.
-static int32_t getCJSlotSize(const StackMaps &SM) {
-  return SM.isARM() ? 4 : 8;
+static int32_t getCJSlotSize(const AsmPrinter &AP) {
+  return AP.getDataLayout().getPointerSize(1);
 }
 
 void StackMaps::processVectorType(VectorType *VT, int64_t RefOffset,
@@ -387,7 +387,7 @@ void StackMaps::processVectorType(VectorType *VT, int64_t RefOffset,
     report_fatal_error(
         "Scalable vector of GC pointers is unsupported in Cangjie stackmap");
   const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
-  int32_t SlotSize = getCJSlotSize(*this);
+  int32_t SlotSize = getCJSlotSize(AP);
   for (unsigned Index = 0, E = FVT->getNumElements(); Index < E; ++Index) {
     Locations.emplace_back(StackMaps::Location::Indirect, SlotSize,
                            getDwarfRegNum(Reg, TRI),
@@ -412,9 +412,9 @@ void StackMaps::processArrayType(ArrayType *AT, int64_t RefOffset,
       return;
     for (uint64_t Index = 0; Index < Size; Index++) {
       Locations.emplace_back(StackMaps::Location::Indirect,
-                             getCJSlotSize(*this), // size of the register
+                             getCJSlotSize(AP),
                              getDwarfRegNum(Reg, TRI),
-                             RefOffset + Index * getCJSlotSize(*this));
+                             RefOffset + Index * getCJSlotSize(AP));
     }
   } else if (StructType *ArrayStruct = dyn_cast<StructType>(ElementType)) {
     TypeSize ElemSize = DL.getTypeAllocSize(ElementType);
@@ -462,7 +462,7 @@ void StackMaps::processAllocaStructType(StructType *ST, int64_t RefOffset,
         continue;
       }
       Locations.emplace_back(StackMaps::Location::Indirect,
-                             getCJSlotSize(*this), // size of the register
+                             getCJSlotSize(AP),
                              getDwarfRegNum(Reg, TRI), Offset);
     } else if (StructType *EST = dyn_cast<StructType>(ST->getElementType(i))) {
       processAllocaStructType(EST, Offset, Locations, Reg, GS);
@@ -522,7 +522,7 @@ StackMaps::parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,
                                   LocationVec &FOLocations,
                                   unsigned Offset) const {
   assert(MOI->isImm() && "MOI is not a Imm when parseStructArgsOperand!");
-  assert((Offset % getCJSlotSize(*this) == 0) &&
+  assert((Offset % getCJSlotSize(AP) == 0) &&
          "Struct Offset should be aligned!");
   const TargetRegisterInfo *TRI = AP.MF->getSubtarget().getRegisterInfo();
   if (MOI->getImm() == StackMaps::DirectMemRefOp) {
@@ -539,11 +539,11 @@ StackMaps::parseStructArgsOperand(MachineInstr::const_mop_iterator MOI,
     assert(AllocSize && !AllocSize->isScalable() &&
            AllocSize->getFixedValue() >=
                static_cast<uint64_t>(Offset) +
-                   static_cast<uint64_t>(getCJSlotSize(*this)) &&
+                   static_cast<uint64_t>(getCJSlotSize(AP)) &&
            "Offset out of alloca bounds");
 #endif
     // 4/8:ptr size
-    FOLocations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
+    FOLocations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(AP),
                              getDwarfRegNum(Reg, TRI), Imm + Offset);
   } else if (MOI->getImm() == StackMaps::IndirectMemRefOp) {
     int64_t Size = (++MOI)->getImm();
@@ -605,7 +605,7 @@ StackMaps::parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
         if (GS && GS->isGCManagedPointer(PT).value_or(false)) {
           // 4/8:ptr size
           Locations.emplace_back(StackMaps::Location::Indirect,
-                                 getCJSlotSize(*this),
+                                 getCJSlotSize(AP),
                                  getDwarfRegNum(Reg, TRI), ElemOffset);
         }
       }
@@ -614,7 +614,7 @@ StackMaps::parseAllocaOperand(MachineInstr::const_mop_iterator MOI,
     // The FI of alloca may be modify in tryToElideArgumentCopy.
     // In this case, alloca type must be a pointer type.
     // 4/8:ptr size
-    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
+    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(AP),
                            getDwarfRegNum(Reg, TRI), Imm);
   }
   return ++MOI;
@@ -629,7 +629,7 @@ StackMaps::parseStackPtrOperand(MachineInstr::const_mop_iterator MOI,
     int64_t Size = (++MOI)->getImm();
     Register Reg = (++MOI)->getReg();
     int64_t Imm = (++MOI)->getImm();
-    assert((Imm % getCJSlotSize(*this) == 0) && "Stack Offset align error!");
+    assert((Imm % getCJSlotSize(AP) == 0) && "Stack Offset align error!");
     Locations.emplace_back(StackMaps::Location::Indirect, Size,
                            getDwarfRegNum(Reg, TRI), Imm);
   } else if (MOI->getImm() == StackMaps::DirectMemRefOp) {
@@ -637,8 +637,8 @@ StackMaps::parseStackPtrOperand(MachineInstr::const_mop_iterator MOI,
     int64_t Imm = (++MOI)->getImm();
     int64_t FI = (++MOI)->getImm();
     (void)FI;
-    assert((Imm % getCJSlotSize(*this) == 0) && "Stack Offset align error!");
-    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(*this),
+    assert((Imm % getCJSlotSize(AP) == 0) && "Stack Offset align error!");
+    Locations.emplace_back(StackMaps::Location::Indirect, getCJSlotSize(AP),
                            getDwarfRegNum(Reg, TRI), Imm); // 4/8: pointer size
   } else {
     report_fatal_error("MOI is error when parseStackPtrOperand!");
@@ -1205,7 +1205,8 @@ void StackMaps::recordCJReturnMap(const MCSymbol &PC) {
   Info.RecordAllRefInReg = true;
   const auto *TRI = AP.MF->getSubtarget().getRegisterInfo();
   for (unsigned Reg : AP.MF->getCJReturnRootRegs()) {
-    Location Root(Location::Register, 8, getDwarfRegNum(Reg, TRI), 0);
+    Location Root(Location::Register, getCJSlotSize(AP),
+                  getDwarfRegNum(Reg, TRI), 0);
     Info.RefPairs.push_back(Root);
     Info.RefPairs.push_back(Root);
   }
@@ -1494,7 +1495,7 @@ void StackMaps::emitCangjieCompressedStackMaps(MCStreamer &OS) {
         (IsWindows && isX86_64()) ? X86WinCalleeSavedReg
             : isX86_64() ? X86CalleeSavedReg
             : isAArch64() ? AArch64CalleeSavedReg : ARMCalleeSavedReg,
-        getCJSlotSize(*this));
+        getCJSlotSize(AP));
     prepareCompressedData(Data, FR.second, CSIdxStart, CSIdxEnd);
     CSIdxStart = CSIdxEnd;
 
