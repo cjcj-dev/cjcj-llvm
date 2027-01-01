@@ -250,7 +250,9 @@ struct alignas(SANITIZER_CACHE_LINE_SIZE) ThreadState {
 #if !SANITIZER_GO
 #if SANITIZER_CJ
 extern "C" {
-ThreadState *CJ_MCC_TsanGetThreadState(void) __attribute__((weak));
+// Required runtime provider: must be linked strongly so missing runtime
+// integration fails at link time rather than branching through a null weak ref.
+ThreadState *CJ_MCC_TsanGetThreadState(void);
 }
 inline ThreadState *cur_thread() {
   return CJ_MCC_TsanGetThreadState();

@@ -945,6 +945,7 @@ private:
   PointerType *PtrTy;
   ShadowMapping Mapping;
   FunctionCallee AsanHandleNoReturnFunc;
+  FunctionCallee CjAsanHandleNoReturnFunc;
   FunctionCallee AsanPtrCmpFunction, AsanPtrSubFunction;
   Constant *AsanShadowGlobal;
 
@@ -1094,6 +1095,11 @@ private:
 // compiler hoists the load of the shadow value somewhere too high.
 // This causes asan to report a non-existing bug on 453.povray.
 // It sounds like an LLVM bug.
+static bool isCangjieManagedAsanFunction(const Function &F) {
+  return ClEnableCjAsan &&
+         (F.hasCangjieGC() || F.hasFnAttribute("address_sanitize_stack"));
+}
+
 struct FunctionStackPoisoner : public InstVisitor<FunctionStackPoisoner> {
   Function &F;
   AddressSanitizer &ASan;
@@ -1144,7 +1150,8 @@ struct FunctionStackPoisoner : public InstVisitor<FunctionStackPoisoner> {
 
   bool runOnFunction() {
     if (!PoisonStack ||
-        (ClEnableCjAsan && !F.hasFnAttribute("address_sanitize_stack")))
+        (isCangjieManagedAsanFunction(F) &&
+         !F.hasFnAttribute("address_sanitize_stack")))
       return false;
 
     if (ClRedzoneByvalArgs)
@@ -1496,7 +1503,8 @@ bool AddressSanitizer::isInterestingAlloca(const AllocaInst &AI) {
        !(SSGI && SSGI->isSafe(AI)) &&
        // Cangjie managed references are relocated by safepoints and must not
        // be passed through ordinary ASan stack instrumentation.
-       !(ClEnableCjAsan && containsGCPtrType(AI.getAllocatedType())));
+       !(isCangjieManagedAsanFunction(*AI.getFunction()) &&
+         containsGCPtrType(AI.getAllocatedType())));
 
   It->second = IsInteresting;
   return IsInteresting;
@@ -2984,12 +2992,11 @@ void AddressSanitizer::initializeCallbacks(const TargetLibraryInfo *TLI) {
                                                /*Signed=*/false),
                               PtrTy, PtrTy, IRB.getInt32Ty(), IntptrTy);
 
+  AsanHandleNoReturnFunc =
+      Inserter.insertFunction(kAsanHandleNoReturnName, IRB.getVoidTy());
   if (ClEnableCjAsan)
-    AsanHandleNoReturnFunc = Inserter.insertFunction(
+    CjAsanHandleNoReturnFunc = Inserter.insertFunction(
         kCjAsanHandleNoReturnName, IRB.getVoidTy(), PtrTy);
-  else
-    AsanHandleNoReturnFunc =
-        Inserter.insertFunction(kAsanHandleNoReturnName, IRB.getVoidTy());
 
   AsanPtrCmpFunction =
       Inserter.insertFunction(kAsanPtrCmp, IRB.getVoidTy(), IntptrTy, IntptrTy);
@@ -3118,13 +3125,15 @@ bool AddressSanitizer::instrumentFunction(Function &F,
   if (maybeInsertAsanInitAtFunctionEntry(F))
     FunctionModified = true;
 
-  // Cangjie marks only functions whose stack objects need redzones. Ordinary
-  // accesses are already covered by frontend CJ_MCC_AsanRead/Write hooks.
-  if (!ClEnableCjAsan && !F.hasFnAttribute(Attribute::SanitizeAddress))
+  if (F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation))
     return FunctionModified;
 
-  if (!ClEnableCjAsan &&
-      F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation))
+  // In Cangjie ASan mode, only managed functions bypass LLVM's memory-access
+  // checks in favor of frontend CJ_MCC_AsanRead/Write hooks and opt into
+  // stack redzones via "address_sanitize_stack". Unmanaged functions with
+  // sanitize_address retain standard LLVM ASan instrumentation.
+  const bool IsCjManagedAsan = isCangjieManagedAsanFunction(F);
+  if (!IsCjManagedAsan && !F.hasFnAttribute(Attribute::SanitizeAddress))
     return FunctionModified;
 
   LLVM_DEBUG(dbgs() << "ASAN instrumenting:\n" << F << "\n");
@@ -3163,7 +3172,7 @@ bool AddressSanitizer::instrumentFunction(Function &F,
       // Skip instructions inserted by another instrumentation.
       if (Inst.hasMetadata(LLVMContext::MD_nosanitize))
         continue;
-      if (!ClEnableCjAsan) {
+      if (!IsCjManagedAsan) {
         SmallVector<InterestingMemoryOperand, 1> InterestingOperands;
         getInterestingMemoryOperands(&Inst, InterestingOperands, TTI);
 
@@ -3206,7 +3215,7 @@ bool AddressSanitizer::instrumentFunction(Function &F,
     }
   }
 
-  if (!ClEnableCjAsan) {
+  if (!IsCjManagedAsan) {
     bool UseCalls = (InstrumentationWithCallsThreshold >= 0 &&
                      OperandsToInstrument.size() + IntrinToInstrument.size() >
                          (unsigned)InstrumentationWithCallsThreshold);
@@ -3234,16 +3243,15 @@ bool AddressSanitizer::instrumentFunction(Function &F,
   // See e.g. https://github.com/google/sanitizers/issues/37
   for (auto *CI : NoReturnCalls) {
     IRBuilder<> IRB(CI);
-    Value *Stack = ClEnableCjAsan
-                       ? IRB.CreateIntrinsic(Intrinsic::stacksave, {PtrTy}, {})
-                       : nullptr;
-    if (Stack)
-      RTCI.createRuntimeCall(IRB, AsanHandleNoReturnFunc, {Stack});
-    else
+    if (IsCjManagedAsan) {
+      Value *Stack = IRB.CreateIntrinsic(Intrinsic::stacksave, {PtrTy}, {});
+      RTCI.createRuntimeCall(IRB, CjAsanHandleNoReturnFunc, {Stack});
+    } else {
       RTCI.createRuntimeCall(IRB, AsanHandleNoReturnFunc, {});
+    }
   }
 
-  if (!ClEnableCjAsan) {
+  if (!IsCjManagedAsan) {
     for (auto *Inst : PointerComparisonsOrSubtracts) {
       instrumentPointerComparisonOrSubtraction(Inst, RTCI);
       FunctionModified = true;

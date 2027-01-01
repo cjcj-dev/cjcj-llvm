@@ -15,7 +15,9 @@
 #include "tsan_interface.h"
 
 extern "C" {
-__tsan::Processor *CJ_MCC_TsanGetRaceProc(void) __attribute__((weak));
+// Required runtime provider: must be linked strongly so missing runtime
+// integration fails at link time rather than branching through a null weak ref.
+__tsan::Processor *CJ_MCC_TsanGetRaceProc(void);
 }
 
 namespace __tsan {
