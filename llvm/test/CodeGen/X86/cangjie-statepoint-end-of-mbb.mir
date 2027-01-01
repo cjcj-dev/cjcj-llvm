@@ -1,0 +1,72 @@
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -run-pass=cangjie-stack-pointer-inserter -verify-machineinstrs %s -o - | FileCheck %s
+
+# Verify that CJStackPointerInserter::rewriteStatepoint inserts rewritten
+# STATEPOINT instructions safely when a non-terminator STATEPOINT (e.g. at the
+# end of a fallthrough block) or a STATEPOINT_TAIL_CALL terminator is the last
+# instruction in its MachineBasicBlock.
+
+--- |
+  declare void @callee(ptr)
+  declare void @use_ptr(ptr)
+  declare token @llvm.experimental.gc.statepoint.p0(i64, i32, ptr, i32, i32, ...)
+
+  define void @end_of_mbb_statepoint(i1 %cond, ptr %p) gc "cangjie" {
+  entry:
+    br i1 %cond, label %call_bb, label %merge
+  call_bb:
+    br label %merge
+  merge:
+    ret void
+  }
+
+  define void @end_of_mbb_tail_statepoint(ptr %p) gc "cangjie" {
+  entry:
+    ret void
+  }
+...
+---
+# CHECK-LABEL: name: end_of_mbb_statepoint
+# CHECK: bb.1.call_bb:
+# CHECK: $rdi = COPY renamable $rbx
+# CHECK-NEXT: STATEPOINT 1, 0, 1, target-flags(x86-plt) @callee, $rdi, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rbx,
+name:            end_of_mbb_statepoint
+tracksRegLiveness: true
+liveins:
+  - { reg: '$edi' }
+  - { reg: '$rsi' }
+body:             |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $edi, $rsi
+    renamable $rbx = COPY $rsi
+    TEST8ri renamable $dil, 1, implicit-def $eflags, implicit killed $edi
+    JCC_1 %bb.2, 4, implicit killed $eflags
+
+  bb.1.call_bb:
+    successors: %bb.2
+    liveins: $rbx
+    $rdi = COPY renamable $rbx
+    STATEPOINT 1, 0, 1, target-flags(x86-plt) @callee, $rdi, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+
+  bb.2.merge:
+    liveins: $rbx
+    $rdi = COPY killed renamable $rbx
+    CALL64pcrel32 target-flags(x86-plt) @use_ptr, csr_64, implicit $rsp, implicit $ssp, implicit $rdi, implicit-def $rsp, implicit-def $ssp
+    RET 0
+...
+---
+# CHECK-LABEL: name: end_of_mbb_tail_statepoint
+# CHECK: bb.0.entry:
+# CHECK: $rdi = COPY renamable $rbx
+# CHECK-NEXT: STATEPOINT_TAIL_CALL 2, 0, 1, target-flags(x86-plt) @callee, $rdi, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 1, $rbx,
+name:            end_of_mbb_tail_statepoint
+tracksRegLiveness: true
+liveins:
+  - { reg: '$rdi' }
+body:             |
+  bb.0.entry:
+    liveins: $rdi
+    renamable $rbx = COPY $rdi
+    $rdi = COPY renamable $rbx
+    STATEPOINT_TAIL_CALL 2, 0, 1, target-flags(x86-plt) @callee, $rdi, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, csr_64, implicit-def $rsp, implicit-def $ssp
+...

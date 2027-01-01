@@ -1971,16 +1971,13 @@ bool CJStackPointerInserter::rewriteStatepoint(MachineFunction &MF,
       MIB.add(MO);
     }
   }
-  // STATEPOINT_TAIL_CALL is a terminator (isTerminator/isReturn) and is the
-  // last instruction in its block, so MI.getNextNode() is null. Insert the
-  // rewritten MI before MI; MI itself is erased later, leaving the rewritten
-  // MI in MI's original position. For a regular STATEPOINT (non-terminator)
-  // we preserve the original "insert after MI" behavior.
-  MachineBasicBlock::iterator InsertPt;
-  if (MI.isTerminator())
-    InsertPt = MI.getIterator();
-  else
-    InsertPt = MI.getNextNode();
+  // Insert the rewritten MI at MI's position (before MI for terminators such
+  // as STATEPOINT_TAIL_CALL, or immediately after MI for non-terminator
+  // STATEPOINTs). Use std::next(MI.getIterator()) rather than MI.getNextNode()
+  // so a non-terminator STATEPOINT at the end of a basic block yields
+  // MBB->end() instead of nullptr.
+  MachineBasicBlock::iterator InsertPt =
+      MI.isTerminator() ? MI.getIterator() : std::next(MI.getIterator());
   MI.getParent()->insert(InsertPt, MIB);
   return true;
 }
