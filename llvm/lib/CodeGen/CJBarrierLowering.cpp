@@ -1431,49 +1431,76 @@ static void elideDominatedBarrier(CallInst *Access) {
 
 // ZGC barrierSetC2.cpp:1066-1159. An access needs no barrier if a barrier on
 // the same slot dominates it without a safepoint in between.
+//
+// All dominators of an access are on one chain of the dominator tree. Each path
+// from a farther one to the access passes through the closest one. So if a
+// safepoint can follow the closest one, it can follow all others as well, and
+// only the closest one needs the walk over the CFG.
 static void elideDominatedBarriers(ArrayRef<CallInst *> Accesses,
                                    ArrayRef<CallInst *> Dominators,
                                    DominatorTree &DT) {
-  for (CallInst *Access : Accesses) {
-    APInt AccessOffset;
-    bool AccessUnknown;
-    Value *AccessBase = getBaseAndOffset(Access, AccessOffset, AccessUnknown);
-    if (!AccessBase)
+  if (Accesses.empty())
+    return;
+  // Index the dominators by slot, as most accesses in a large function are to
+  // other slots. An allocation covers all slots of its object.
+  SmallPtrSet<Value *, 16> Allocations;
+  DenseMap<std::pair<Value *, APInt>, SmallVector<CallInst *, 2>> ConstantSlots;
+  DenseMap<Value *, SmallVector<CallInst *, 2>> VariableSlots;
+  for (CallInst *Mem : Dominators) {
+    if (isAllocation(Mem)) {
+      Allocations.insert(Mem);
       continue;
-    BasicBlock *AccessBlock = Access->getParent();
-    for (CallInst *Mem : Dominators) {
-      bool Allocation = isAllocation(Mem);
-      Instruction *MemInst = Mem;
-      if (Allocation) {
-        MemInst = cast<Instruction>(Mem->getArgOperand(0));
-        if (Mem != AccessBase || (AccessUnknown && !isArrayAllocation(Mem)))
-          continue;
-      } else {
-        APInt MemOffset;
-        bool MemUnknown;
-        Value *MemBase = getBaseAndOffset(Mem, MemOffset, MemUnknown);
-        if (!MemBase || MemBase != AccessBase || MemUnknown != AccessUnknown)
-          continue;
-        if (AccessUnknown
-                ? !hasSameVariableOffset(getAccessAddress(Mem),
-                                         getAccessAddress(Access),
-                                         Access->getModule()->getDataLayout())
-                : MemOffset != AccessOffset)
-          continue;
-      }
-      BasicBlock *MemBlock = MemInst->getParent();
-      const bool Dominates =
-          MemBlock == AccessBlock
-              ? MemInst != Access && MemInst->comesBefore(Access)
-              : DT.dominates(MemBlock, AccessBlock);
-      // For an allocation, MemInst is the statepoint itself. The interval
-      // starts after it, like C2's allocation phi in the successor of the slow
-      // call.
-      if (Dominates && !hasSafepointBetween(MemInst, Access)) {
-        elideDominatedBarrier(Access);
-        break;
-      }
     }
+    APInt Offset;
+    bool UnknownOffset;
+    Value *Base = getBaseAndOffset(Mem, Offset, UnknownOffset);
+    if (!Base)
+      continue;
+    if (UnknownOffset)
+      VariableSlots[Base].push_back(Mem);
+    else
+      ConstantSlots[{Base, Offset}].push_back(Mem);
+  }
+
+  auto Dominates = [&DT](Instruction *A, Instruction *B) {
+    return A->getParent() == B->getParent()
+               ? A->comesBefore(B)
+               : DT.dominates(A->getParent(), B->getParent());
+  };
+  for (CallInst *Access : Accesses) {
+    APInt Offset;
+    bool UnknownOffset;
+    Value *Base = getBaseAndOffset(Access, Offset, UnknownOffset);
+    if (!Base)
+      continue;
+    Instruction *Closest = nullptr;
+    // For an allocation, the dominator is the statepoint itself. The interval
+    // starts after it, like C2's allocation phi in the successor of the slow
+    // call.
+    if (Allocations.contains(Base) &&
+        (!UnknownOffset || isArrayAllocation(cast<CallInst>(Base)))) {
+      auto *Statepoint =
+          cast<Instruction>(cast<CallInst>(Base)->getArgOperand(0));
+      if (Dominates(Statepoint, Access))
+        Closest = Statepoint;
+    }
+    const DataLayout &DL = Access->getModule()->getDataLayout();
+    ArrayRef<CallInst *> SameSlot;
+    if (UnknownOffset) {
+      if (auto It = VariableSlots.find(Base); It != VariableSlots.end())
+        SameSlot = It->second;
+    } else if (auto It = ConstantSlots.find({Base, Offset});
+               It != ConstantSlots.end()) {
+      SameSlot = It->second;
+    }
+    for (CallInst *Mem : SameSlot)
+      if (Dominates(Mem, Access) && (!Closest || Dominates(Closest, Mem)) &&
+          (!UnknownOffset || hasSameVariableOffset(getAccessAddress(Mem),
+                                                   getAccessAddress(Access),
+                                                   DL)))
+        Closest = Mem;
+    if (Closest && !hasSafepointBetween(Closest, Access))
+      elideDominatedBarrier(Access);
   }
 }
 
