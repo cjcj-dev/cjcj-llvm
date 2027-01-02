@@ -22,6 +22,8 @@
 
 #include "llvm/TargetParser/Triple.h"
 
+#include <cstring>
+
 using namespace lldb;
 using namespace lldb_private;
 

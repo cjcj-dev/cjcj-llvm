@@ -15,7 +15,6 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
-#include "llvm/Support/FileSystem.h"
 
 #include "lldb/Host/ConnectionFileDescriptor.h"
 #include "lldb/Host/FileSystem.h"
@@ -27,28 +26,25 @@
 #include "lldb/Utility/DataExtractor.h"
 
 #if defined(_WIN32)
-#include <winsock.h>
+#include <winsock2.h>
 #else
 #include <arpa/inet.h>
 #endif
 
-#include <limits>
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
-#include <sstream>
-#include <utility>
-#include <cstring>
+#include <optional>
 #include <regex>
-
-// On Windows, transitive dependencies pull in <Windows.h>, which defines a
-// macro that clashes with a method name.
-#ifdef SendMessage
-#undef SendMessage
-#endif
+#include <sstream>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 using namespace lldb;
 using namespace lldb_private;
@@ -175,7 +171,7 @@ Status HdcClient::Connect() {
 Status HdcClient::GetDevices(DeviceIDList &device_list) {
   device_list.clear();
 
-  auto error = SendMessage("list targets");
+  auto error = SendHdcMessage("list targets");
   if (error.Fail()) {
     return error;
   }
@@ -201,7 +197,7 @@ Status HdcClient::SetPortForwarding(const uint16_t local_port,
   std::stringstream cmd;
   cmd << "fport tcp:" << local_port << " tcp:" << remote_port;
 
-  auto error = SendMessage(cmd.str());
+  auto error = SendHdcMessage(cmd.str());
   if (error.Fail()) {
     return error;
   }
@@ -238,7 +234,7 @@ Status HdcClient::SetPortForwarding(const uint16_t local_port,
   std::stringstream cmd;
   cmd << "fport tcp:" << local_port << " " << sock_namespace_str
       << ":" << remote_socket_name.str().c_str();
-  auto error = SendMessage(cmd.str());
+  auto error = SendHdcMessage(cmd.str());
   if (error.Fail()) {
     return error;
   }
@@ -249,7 +245,7 @@ Status HdcClient::DeletePortForwarding(std::pair<uint16_t, uint16_t> fwd) {
   std::stringstream cmd;
   cmd << "fport rm tcp:" << fwd.first << " tcp:" << fwd.second;
 
-  auto error = SendMessage(cmd.str());
+  auto error = SendHdcMessage(cmd.str());
   if (error.Fail()) {
     return error;
   }
@@ -265,7 +261,7 @@ Status HdcClient::DeletePortForwarding(const uint16_t local_port,
   std::stringstream cmd;
   cmd << "fport rm tcp:" << local_port << " " << sock_namespace_str
       << ":" << remote_socket_name.c_str();
-  auto error = SendMessage(cmd.str());
+  auto error = SendHdcMessage(cmd.str());
   if (error.Fail()) {
     return error;
   }
@@ -296,7 +292,7 @@ Status HdcClient::LocalTransferFile(const char *direction, const FileSpec &src,
   cmd << "file " << direction << " -cwd ";
   cmd.write(cwd.data(), cwd.size());
   cmd << " " << EscapeHdcPath(src.GetPath()) << " " << EscapeHdcPath(dst.GetPath());
-  Status error = SendMessage(cmd.str());
+  Status error = SendHdcMessage(cmd.str());
   if (error.Fail())
     return error;
 
@@ -610,7 +606,7 @@ Status HdcClient::RecvFile(const FileSpec &src, const FileSpec &dst) {
   std::stringstream cmd;
   cmd << "file recv remote -m";
   cmd << " " << EscapeHdcPath(src.GetPath()) << " " << EscapeHdcPath(dst.GetPath());
-  Status error = SendMessage(cmd.str());
+  Status error = SendHdcMessage(cmd.str());
   if (error.Fail())
     return error;
 
@@ -727,7 +723,7 @@ Status HdcClient::SendFile(const FileSpec &src, const FileSpec &dst) {
 
   std::stringstream cmd;
   cmd << "file send remote -m " << EscapeHdcPath(src.GetPath()) << " " << EscapeHdcPath(dst.GetPath());
-  Status error = SendMessage(cmd.str());
+  Status error = SendHdcMessage(cmd.str());
   if (error.Fail())
     return error;
 
@@ -778,7 +774,7 @@ Status HdcClient::SendFile(const FileSpec &src, const FileSpec &dst) {
   return ReadResponseStatus("FileTransfer finish");
 }
 
-Status HdcClient::SendMessage(llvm::StringRef packet, const bool reconnect) {
+Status HdcClient::SendHdcMessage(llvm::StringRef packet, const bool reconnect) {
   Status error;
   if (!m_conn || reconnect) {
     error = Connect();
@@ -787,7 +783,7 @@ Status HdcClient::SendMessage(llvm::StringRef packet, const bool reconnect) {
     }
   }
   if (packet.size() >= MAX_PACKET_SIZE) {
-    return Status::FromErrorStringWithFormat("Send message packet too large: %lu", packet.size());
+    return Status::FromErrorStringWithFormat("Send message packet too large: %zu", packet.size());
   }
 
   unsigned msg_len = packet.size() + 1;
@@ -814,7 +810,7 @@ Status HdcClient::SendCommandMessage(uint16_t command, llvm::ArrayRef<char> pack
   llvm::SmallVector<char> buf(sizeof(command) + packet.size());
   std::copy_n(reinterpret_cast<char *>(&command), sizeof(command), buf.begin());
   std::copy_n(packet.begin(), packet.size(), buf.begin() + sizeof(command));
-  return SendMessage(llvm::StringRef(buf.data(), buf.size()), false);
+  return SendHdcMessage(llvm::StringRef(buf.data(), buf.size()), false);
 }
 
 Status HdcClient::ReadMessage(std::vector<char> &message) {
@@ -932,7 +928,7 @@ Status HdcClient::Shell(const char *command, milliseconds timeout,
                         std::string *output) {
   std::string cmd = "shell ";
   cmd += command;
-  Status error = SendMessage(cmd);
+  Status error = SendHdcMessage(cmd);
   if (error.Fail()) {
     return error;
   }

@@ -12,10 +12,12 @@
 #define LLDB_SOURCE_PLUGINS_PLATFORM_OHOS_HDCCLIENT_H
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "lldb/Utility/Status.h"
@@ -89,7 +91,7 @@ private:
 
   void SetDeviceID(const std::string &device_id);
 
-  Status SendMessage(llvm::StringRef packet, const bool reconnect = true);
+  Status SendHdcMessage(llvm::StringRef packet, const bool reconnect = true);
 
   Status SendDeviceMessage(const std::string &packet);
 

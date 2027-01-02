@@ -18,7 +18,13 @@
 
 #include "PlatformOHOSRemoteGDBServer.h"
 
+#include <cinttypes>
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <sstream>
+#include <string>
+#include <utility>
 
 using namespace lldb;
 using namespace lldb_private;

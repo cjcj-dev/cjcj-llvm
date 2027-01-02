@@ -11,6 +11,9 @@
 #ifndef LLDB_TARGET_CJDYNAMICREGISTERINFO_H
 #define LLDB_TARGET_CJDYNAMICREGISTERINFO_H
 
+#include <cstdint>
+#include <map>
+#include <memory>
 #include <vector>
 
 #include "lldb/Utility/RegisterValue.h"

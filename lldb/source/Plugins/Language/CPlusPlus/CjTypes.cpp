@@ -10,7 +10,10 @@
 
 #include "CjTypes.h"
 #include <cinttypes>
+#include <cstdint>
+#include <string>
 #include <tuple>
+#include <vector>
 #include "lldb/DataFormatters/StringPrinter.h"
 #include "lldb/DataFormatters/FormattersHelpers.h"
 #include "lldb/Target/Process.h"

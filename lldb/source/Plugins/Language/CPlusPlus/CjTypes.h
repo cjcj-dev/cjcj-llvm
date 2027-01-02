@@ -15,6 +15,8 @@
 #include "lldb/DataFormatters/TypeSummary.h"
 #include "lldb/Utility/Stream.h"
 
+#include <string>
+
 namespace lldb_private {
 namespace formatters {
 bool BasicSummaryProvider(ValueObject &valobj, Stream &stream, const TypeSummaryOptions &options);

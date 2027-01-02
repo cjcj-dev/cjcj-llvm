@@ -41,8 +41,12 @@
 
 #include "lldb/Utility/RegisterValue.h"
 #include "lldb/Target/RegisterContext.h"
+#include <cinttypes>
+#include <cstring>
 #include <iostream>
+#include <mutex>
 #include <sstream>
+#include <vector>
 
 #include "CommandObjectThread.h"
 #include "CommandObjectFrame.h"
@@ -131,8 +135,9 @@ protected:
       } else {
         Log *log = GetLog(LLDBLog::Process);
         if (log) {
-          LLDB_LOGF(log, "Process::GetThreadStatus - cjthread 0x" PRIu64
-                         " vanished while running Thread::GetStatus.");
+          LLDB_LOGF(log, "Process::GetThreadStatus - cjthread 0x%" PRIx32
+                         " vanished while running Thread::GetStatus.",
+                    thread_id);
         }
       }
     }

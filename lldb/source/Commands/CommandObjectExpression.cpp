@@ -26,6 +26,8 @@
 #include "lldb/lldb-forward.h"
 #include "lldb/lldb-private-enumerations.h"
 
+#include <cstring>
+
 using namespace lldb;
 using namespace lldb_private;
 

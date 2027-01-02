@@ -14,6 +14,11 @@
 #include "lldb/Utility/LLDBLog.h"
 #include "lldb/Utility/DataExtractor.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+
 using namespace lldb;
 using namespace lldb_private;
 

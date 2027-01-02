@@ -15,10 +15,6 @@
 #include "ItaniumABIRuntime.h"
 
 #include "Plugins/TypeSystem/Clang/TypeSystemClang.h"
-#include "lldb/DataFormatters/FormattersHelpers.h"
-#include "lldb/Expression/DiagnosticManager.h"
-#include "lldb/Expression/FunctionCaller.h"
-#include "lldb/Utility/LLDBLog.h"
 #include "lldb/Core/PluginManager.h"
 #include "lldb/DataFormatters/FormattersHelpers.h"
 #include "lldb/Expression/DiagnosticManager.h"
@@ -34,6 +30,9 @@
 
 #include "UGTypeKind.h"
 
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 using namespace lldb;

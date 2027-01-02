@@ -6,6 +6,7 @@
 
 #include "Demangler.h"
 #include <charconv>
+#include <initializer_list>
 #include <limits>
 #ifdef BUILD_LIB_CANGJIE_DEMANGLE // to reuse the code to compile CangjieDemangle.cpp
 #include <cstring>

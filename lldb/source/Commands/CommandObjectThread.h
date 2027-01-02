@@ -10,9 +10,13 @@
 #define LLDB_SOURCE_COMMANDS_COMMANDOBJECTTHREAD_H
 
 #include "lldb/Interpreter/CommandObjectMultiword.h"
+#include <cinttypes>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <string>
+#include <vector>
 #include "CommandObjectThreadUtil.h"
 #include "CommandObjectTrace.h"
 #include "lldb/Core/PluginManager.h"

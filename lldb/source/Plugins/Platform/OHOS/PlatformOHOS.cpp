@@ -21,6 +21,13 @@
 #include "HdcClient.h"
 #include "PlatformOHOSRemoteGDBServer.h"
 
+#include <chrono>
+#include <cinttypes>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
 #if defined(__OHOS__)
 #include <sys/mman.h>
 #else

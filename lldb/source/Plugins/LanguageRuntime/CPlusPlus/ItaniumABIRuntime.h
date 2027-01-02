@@ -20,6 +20,10 @@
 #include "clang/Sema/Sema.h"
 #include "lldb/ValueObject/ValueObject.h"
 
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
 #include <vector>
 
 namespace lldb_private {

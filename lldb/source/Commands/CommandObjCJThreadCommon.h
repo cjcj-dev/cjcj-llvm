@@ -11,9 +11,13 @@
 #ifndef LLDB_SOURCE_COMMANDS_OBJCJTHREADCOMMON_H
 #define LLDB_SOURCE_COMMANDS_OBJCJTHREADCOMMON_H
 
-#include "lldb/ValueObject/ValueObject.h"
 #include "lldb/Target/ExecutionContext.h"
 #include "lldb/ValueObject/ValueObject.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
 
 namespace lldb_private {
 class  CommandObjCJThreadCommon {

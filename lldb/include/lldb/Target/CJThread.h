@@ -16,6 +16,10 @@
 #include "lldb/Target/CJDynamicRegisterInfo.h"
 #include "lldb/Target/RegisterContextUnwind.h"
 
+#include <cstdint>
+#include <map>
+#include <memory>
+
 namespace lldb_private {
 
 enum class CJThreadState {

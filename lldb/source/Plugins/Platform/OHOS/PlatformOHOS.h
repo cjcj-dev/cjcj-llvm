@@ -11,6 +11,7 @@
 #ifndef LLDB_SOURCE_PLUGINS_PLATFORM_OHOS_PLATFORMOHOS_H
 #define LLDB_SOURCE_PLUGINS_PLATFORM_OHOS_PLATFORMOHOS_H
 
+#include <cstdint>
 #include <memory>
 #include <string>
 

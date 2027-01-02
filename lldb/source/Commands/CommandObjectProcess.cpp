@@ -262,10 +262,10 @@ protected:
 
     if (error.Success()) {
       ProcessSP process_sp(target->GetProcessSP());
-#if defined(__APPLE__)
-      SetSigBusvForCangjie(process_sp);
-#endif
       if (process_sp) {
+#if defined(__APPLE__)
+        SetSigBusvForCangjie(process_sp);
+#endif
         // There is a race condition where this thread will return up the call
         // stack to the main command handler and show an (lldb) prompt before
         // HandlePrivateEvent (from PrivateStateThread) has a chance to call

@@ -6,6 +6,7 @@
 
 
 #include "DeCompression.h"
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <limits>

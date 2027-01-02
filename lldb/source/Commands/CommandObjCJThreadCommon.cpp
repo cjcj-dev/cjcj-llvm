@@ -14,6 +14,12 @@
 #include "lldb/Interpreter/CommandReturnObject.h"
 #include "lldb/DataFormatters/DumpValueObjectOptions.h"
 
+#include <cinttypes>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+
 using namespace lldb;
 using namespace lldb_private;
 
@@ -240,7 +246,7 @@ bool CommandObjCJThreadCommon::GetDescription(Stream &strm, Status &error, Value
     if (id == UINT64_MAX) {
       return false;
     }
-    strm.Printf("cjthread #%lu state: %s name: %s\n", id, state.c_str(), name.c_str());
+    strm.Printf("cjthread #%" PRIu64 " state: %s name: %s\n", id, state.c_str(), name.c_str());
 
     return true;
 }

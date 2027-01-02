@@ -9,16 +9,16 @@
 #define CANGJIE_DEMANGLER_H
 
 #include <array>
-#ifndef BUILD_LIB_CANGJIE_DEMANGLE
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <vector>
+#ifndef BUILD_LIB_CANGJIE_DEMANGLE
 #include "Base/CString.h"
-#endif
-#ifdef BUILD_LIB_CANGJIE_DEMANGLE
+#else
 #include <string>
 #endif
-#include <functional>
-#include <cassert>
-#include <cstdint>
 
 namespace Cangjie {
 

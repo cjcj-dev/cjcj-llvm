@@ -19,7 +19,7 @@
 using namespace lldb;
 using namespace lldb_private;
 
-SBMixedArkTSDebugger::SBMixedArkTSDebugger() {
+SBMixedArkTSDebugger::SBMixedArkTSDebugger() : m_opaque_ptr(nullptr) {
   LLDB_INSTRUMENT_VA(this);
 }
 

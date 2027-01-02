@@ -8,9 +8,10 @@
 #ifndef CANGJIE_DECOMPRESS_H
 #define CANGJIE_DECOMPRESS_H
 
+#include <cstddef>
 #include <string>
-#include <vector>
 #include <tuple>
+#include <vector>
 
 namespace Cangjie {
 constexpr size_t NPOS = static_cast<size_t>(-1);

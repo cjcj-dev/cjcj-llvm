@@ -11,7 +11,9 @@
 #ifndef liblldb_PlatformOHOSRemoteGDBServer_h_
 #define liblldb_PlatformOHOSRemoteGDBServer_h_
 
+#include <cstdint>
 #include <map>
+#include <string>
 #include <utility>
 
 #include "Plugins/Platform/gdb-server/PlatformRemoteGDBServer.h"

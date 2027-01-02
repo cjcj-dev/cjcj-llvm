@@ -11,6 +11,12 @@
 #include "LibCj.h"
 #include "lldb/DataFormatters/FormattersHelpers.h"
 
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <string>
+
 using namespace lldb;
 using namespace lldb_private;
 using namespace lldb_private::formatters;

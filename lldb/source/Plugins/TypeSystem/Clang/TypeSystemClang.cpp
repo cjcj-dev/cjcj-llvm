@@ -90,6 +90,7 @@
 #include "Plugins/SymbolFile/PDB/PDBASTParser.h"
 
 #include <cstdio>
+#include <cstring>
 
 #include <optional>
 

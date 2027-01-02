@@ -8,6 +8,7 @@
 #ifndef CANGJIE_DEMANGLER_STD_STRING_H
 #define CANGJIE_DEMANGLER_STD_STRING_H
 
+#include <cstddef>
 #include <string>
 
 namespace Cangjie {
